@@ -5,6 +5,7 @@ mod aliases;
 mod bucket_cache;
 mod localized;
 mod model;
+mod store_index;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -325,6 +326,7 @@ struct Gate {
     next: Option<Instant>,
     blocked: Option<Instant>,
     title_cache: bucket_cache::BucketCache,
+    store_index: store_index::StoreIndex,
 }
 
 enum Recovery {
@@ -335,7 +337,21 @@ enum Recovery {
 
 impl Gate {
     fn json<T: DeserializeOwned>(&mut self, ctx: &SourceContext<'_>, path: &str, limit: u64) -> Result<Option<T>> {
-        if self.blocked.is_some_and(|until| until > Instant::now()) {
+        self.json_route(ctx, path, limit, false)
+    }
+
+    /// Discovery is optional: a bad route or payload must not block the
+    /// working title routes. Transport failures and host backoff still do.
+    fn optional_json<T: DeserializeOwned>(&mut self, ctx: &SourceContext<'_>, path: &str, limit: u64) -> Result<Option<T>> {
+        self.json_route(ctx, path, limit, true)
+    }
+
+    fn cooling_down(&self) -> bool {
+        self.blocked.is_some_and(|until| until > Instant::now())
+    }
+
+    fn json_route<T: DeserializeOwned>(&mut self, ctx: &SourceContext<'_>, path: &str, limit: u64, optional: bool) -> Result<Option<T>> {
+        if self.cooling_down() {
             bail!("GameDB cooldown");
         }
         if let Some(wait) = self.next.and_then(|next| next.checked_duration_since(Instant::now())) {
@@ -352,12 +368,29 @@ impl Gate {
                 if response.status == 404 {
                     Ok(None)
                 } else if response.ok() {
-                    response.json().map(Some)
+                    match response.json() {
+                        Err(e) if optional => {
+                            log::debug!("GameDB optional discovery payload: {e:#}");
+                            Ok(None)
+                        }
+                        result => result.map(Some),
+                    }
                 } else {
-                    Err(response.error())
+                    let error = response.error();
+                    if optional && !crate::http::is_busy(&error) {
+                        log::debug!("GameDB optional discovery route: {error:#}");
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
                 }
             });
         self.next = Some(Instant::now() + GAP);
+        // A payload exceeding the optional route's own size bound is not
+        // evidence that the rest of the host needs to be left alone.
+        if optional && result.as_ref().err().is_some_and(|e| e.is::<crate::http::BodyTooLarge>()) {
+            return Ok(None);
+        }
         if let Err(e) = &result {
             log::warn!("GameDB lookup: {e:#}");
             self.blocked = Some(Instant::now() + crate::http::busy_for(e).unwrap_or(Duration::from_secs(30)));
@@ -661,6 +694,43 @@ impl Gate {
         self.recover_in(ctx, own, hits, seen, MAX_EXACT_NATIVE, exact)
     }
 
+    /// A pointer is not identity proof. Verify the entire bounded set via
+    /// the ordinary detail cache and never pass its rejected rows to the
+    /// title resolver. A stale singleton may fall back; a missing sibling
+    /// in a shared UID cannot establish uniqueness.
+    fn verify_index(&mut self, ctx: &SourceContext<'_>, own: OwnId, ids: Vec<u64>) -> Result<Recovery> {
+        let singleton = ids.len() == 1;
+        let mut found = None;
+        let mut ambiguous = false;
+        let mut incomplete = None;
+        for id in ids {
+            match self.detail(ctx, id) {
+                Ok(Some(row)) if own.matches(&row) => {
+                    if found.is_some() {
+                        ambiguous = true;
+                    } else {
+                        found = Some(Box::new(row));
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) if singleton => {}
+                Ok(None) => {
+                    incomplete = Some(anyhow::anyhow!("GameDB store index lists missing sibling {id}"));
+                }
+                // A detail whose returned ID disagrees with its path is a
+                // stale singleton pointer, not proof against legacy recovery.
+                Err(e) if singleton && !self.cooling_down() => {
+                    log::debug!("GameDB stale store index pointer: {e:#}");
+                }
+                Err(e) => incomplete = Some(e),
+            }
+        }
+        if let Some(error) = incomplete {
+            return Err(error);
+        }
+        Ok(if ambiguous { Recovery::Ambiguous } else { found.map_or(Recovery::Missing, Recovery::Found) })
+    }
+
     fn resolve(
         &mut self,
         ctx: &SourceContext<'_>,
@@ -669,7 +739,6 @@ impl Gate {
         steam_title: Option<&str>,
         language: &str,
     ) -> Result<Option<(Game, MatchedBy)>> {
-        let title = normalize_title(&game.title);
         let known_id = game.igdb_id.and_then(|id| u64::try_from(id).ok()).filter(|id| *id > 0);
         let mut rows = Vec::new();
         if let Some(id) = known_id {
@@ -684,6 +753,47 @@ impl Gate {
                 rows.push(row);
             }
         }
+        let mut index_error = None;
+        if let Some(own) = own {
+            use store_index::Candidates;
+            match self.index_candidates(ctx, own) {
+                Ok(Candidates::Missing) => {}
+                Ok(Candidates::Invalid) => bail!("GameDB store index has an incomplete candidate set"),
+                Ok(Candidates::Ids(ids)) => {
+                    let singleton = ids.len() == 1;
+                    match self.verify_index(ctx, own, ids) {
+                        Ok(Recovery::Found(row)) => return Ok(Some((*row, own.matched_by()))),
+                        Ok(Recovery::Ambiguous) => return Ok(None),
+                        Ok(Recovery::Missing) => {}
+                        Err(e) if singleton => index_error = Some(e),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => index_error = Some(e),
+            }
+        }
+        // A throttled optional route may still have an independent answer
+        // in the existing discovery/detail caches. Never persist a weak
+        // result or a miss when the native discovery was interrupted.
+        let result = self.resolve_titles(ctx, game, own, steam_title, language, rows)?;
+        if let Some(error) = index_error {
+            if !result.as_ref().is_some_and(|(_, how)| own.is_some_and(|own| *how == own.matched_by()) || *how == MatchedBy::SourceId) {
+                return Err(error);
+            }
+        }
+        Ok(result)
+    }
+
+    fn resolve_titles(
+        &mut self,
+        ctx: &SourceContext<'_>,
+        game: &SourceGame,
+        own: Option<OwnId>,
+        steam_title: Option<&str>,
+        language: &str,
+        mut rows: Vec<Game>,
+    ) -> Result<Option<(Game, MatchedBy)>> {
+        let title = normalize_title(&game.title);
         if title.is_empty() {
             return Ok(
                 choose(game, own, &rows).and_then(|chosen| rows.into_iter().find(|row| row.id == chosen.id).map(|row| (row, chosen.how)))
@@ -937,5 +1047,7 @@ impl MetadataSource for GameDbSource {
 mod overlay_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod store_index_tests;
 #[cfg(test)]
 mod tests;

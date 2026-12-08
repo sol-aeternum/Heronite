@@ -1,3 +1,4 @@
+use super::store_index_tests::empty_index;
 use super::*;
 use crate::http::{Endpoints, Http};
 use heronite_data::paths::DataPaths;
@@ -45,6 +46,7 @@ fn crowded_exact_titles_search_the_complete_native_set() {
     let ctx = SourceContext::new(&paths, &http);
     let game = owned("DOOM");
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     let entries: Vec<_> = (1..=16).map(|id| (id, game.title.clone())).collect();
     empty_buckets(&ctx, &game.title);
     empty_buckets(&ctx, "Different Title");
@@ -76,6 +78,7 @@ fn oversized_exact_titles_are_neither_truncated_nor_guessed() {
     let ctx = SourceContext::new(&paths, &http);
     let game = owned("DOOM");
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
 
     let entries: Vec<_> = (1..=16).map(|id| (id, game.title.clone())).collect();
@@ -104,6 +107,7 @@ fn crowded_related_titles_scan_only_the_complete_delimited_subset() {
     let ctx = SourceContext::new(&paths, &http);
     let game = owned("DOOM II");
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
     let mut entries: Vec<_> = (1..=30).map(|id| (id, format!("DOOM II Pack {id}"))).collect();
     entries.extend([(31, "DOOM II: Extra A".into()), (32, "DOOM II: Extra B".into()), (33, "DOOM II - Extra C".into())]);
@@ -135,6 +139,7 @@ fn cached_native_decision_is_rechecked_when_detail_loses_store_link() {
     let ctx = SourceContext::new(&paths, &http);
     let game = owned("DOOM");
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
     seed_bucket(&ctx, "do", &[(1, game.title.clone())]);
     seed_game(&ctx, 1, &game.title, true, Some(123));
