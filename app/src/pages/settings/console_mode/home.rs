@@ -273,7 +273,14 @@ pub(super) fn open_create(d: &mut SettingsPage, window: &mut Window, cx: &mut Co
 pub(super) fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<SettingsPage>) -> Div {
     let Some(st) = Status::of(d) else { return div() };
     let col_w = column_width(window);
-    div().flex().flex_col().child(themes(d, &st, col_w, window, cx)).child(in_use(d, &st, col_w, window, cx)).child(startup(d, window, cx))
+    div()
+        .flex()
+        .flex_col()
+        .child(themes(d, &st, col_w, window, cx))
+        .child(in_use(d, &st, col_w, window, cx))
+        .child(caption(tr!("Adaptive Covers")))
+        .child(super::super::adaptive::desktop(d, cx))
+        .child(startup(d, window, cx))
 }
 
 /// Which themes the gallery shows.

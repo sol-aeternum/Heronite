@@ -33,6 +33,7 @@
 
 mod about;
 mod achievements;
+mod adaptive;
 mod advanced;
 pub(crate) mod appearance;
 mod backup;
@@ -182,6 +183,7 @@ pub struct SettingsPage {
     /// Last write error of the Collection sections.
     error: Option<SharedString>,
     appearance: appearance::State,
+    adaptive: adaptive::State,
     screenshots: screenshots::State,
     achievements: achievements::State,
     metadata: metadata::State,
@@ -258,7 +260,9 @@ impl SettingsPage {
             None => (store::load(&ctx.data_paths).unwrap_or_default(), Vec::new(), None),
         };
         let mut storage = storage::State::new(&ctx);
+        let mut adaptive = adaptive::State::default();
         if let Some(l) = library {
+            adaptive.set_library(&l.lib);
             storage.set_library(l.lib, l.chains, l.stages, l.wide);
         }
         let appearance = appearance::State::new(&ctx, &settings, chain, window, cx);
@@ -292,6 +296,7 @@ impl SettingsPage {
             settings,
             error: None,
             appearance,
+            adaptive,
             screenshots,
             achievements,
             metadata: Default::default(),
@@ -406,6 +411,7 @@ impl SettingsPage {
             let offer = cx.remove_global::<Offer>();
             self.appearance.set_chain(offer.chain);
             if let Some(l) = offer.library {
+                self.adaptive.set_library(&l.lib);
                 self.storage.set_library(l.lib, l.chains, l.stages, l.wide);
                 console_mode::library_changed(self);
             }
@@ -444,6 +450,7 @@ impl SettingsPage {
     /// The Collection reloaded its library while the page is on screen (a
     /// game was uninstalled from Storage): Storage looks again.
     pub fn set_library(&mut self, offer: LibraryOffer, cx: &mut Context<Self>) {
+        self.adaptive.set_library(&offer.lib);
         let changed = self.storage.set_library(offer.lib, offer.chains, offer.stages, offer.wide);
         console_mode::library_changed(self);
         if changed {
@@ -836,6 +843,13 @@ impl SettingsPage {
         }
         if section == Section::Metadata {
             metadata::reveal(self, setting.label);
+        }
+        if section == Section::ConsoleMode && matches!(setting.label, "Adaptive Covers" | "Default cover shape" | "System cover shapes") {
+            // These are library-wide settings on Console mode's Home page,
+            // rather than options of the theme editor or its packages.
+            if let Some(state) = self.console_mode.as_mut() {
+                state.view = console_mode::View::Home;
+            }
         }
         crate::ui::find::set_target(tr(setting.label).to_string());
         self.find_frames = FIND_FRAMES;

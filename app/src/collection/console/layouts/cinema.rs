@@ -82,6 +82,7 @@ const LOGO_SLIDE: f32 = -30.;
 /// The focus of a Cinema tab.
 pub(crate) struct Nav {
     index: usize,
+    adaptive_focus: Option<super::adaptive_row::Focus>,
     row: Glide,
     /// The focus moved; the game's block stays away until then.
     moving_until: Option<Instant>,
@@ -101,6 +102,7 @@ impl Default for Nav {
     fn default() -> Self {
         Self {
             index: 0,
+            adaptive_focus: None,
             row: Glide::new(Axis::X),
             moving_until: None,
             returns: 0,
@@ -419,7 +421,13 @@ impl CollectionView {
         let width = crate::ui::content_size(window).width;
 
         // The main row: one scrolling line of covers, the ones out of sight empty boxes.
-        let seen = super::in_sight(glide.handle().offset().x, tw + GAP, width);
+        let offset = glide.handle().offset().x;
+        let seen = super::in_sight(offset, tw + GAP, width);
+        let adaptive = self.adaptive_row(&all, th, GAP, vw - 2. * side, None);
+        if !deep {
+            let focus = adaptive.as_ref().map(|row| row.focus(0, index, side, vw));
+            super::adaptive_row::Focus::update(&mut self.tab_nav(tab).cinema.adaptive_focus, focus, &glide, index, tw * 0.6);
+        }
         let mut row = div()
             .id(("console-cinema-row", tab))
             .absolute()
@@ -434,10 +442,15 @@ impl CollectionView {
             .overflow_x_scroll()
             .track_scroll(glide.handle());
         for (i, key) in all.iter().enumerate() {
-            let visible = super::loads(&seen, i, index);
-            row = row.child(
-                self.console_tile(key, tw, th, !deep && i == index, visible, window).on_pads(super::shelf_click(level, &cols, 0, i)),
-            );
+            let on = !deep && i == index;
+            let tile = if let Some(row) = &adaptive {
+                let visible = row.loads(i, -f32::from(offset) / kit::scale(), vw, side, index);
+                self.console_adaptive_tile(key, row.width(i), th, on, visible, window)
+            } else {
+                let visible = super::loads(&seen, i, index);
+                self.console_tile(key, tw, th, on, visible, window)
+            };
+            row = row.child(tile.on_pads(super::shelf_click(level, &cols, 0, i)));
         }
         row = row.child(div().flex_none().w(u(side))).child(glide.driver());
         let row = motion::spring(("cinema-main-row", tab), row, motion::SOFT, deep, |d, k| d.opacity(1. - k.clamp(0., 1.)));
@@ -497,15 +510,34 @@ impl CollectionView {
                 .overflow_x_scroll()
                 .track_scroll(shelf_glides[si].handle());
             if near {
-                let seen = super::in_sight(shelf_glides[si].handle().offset().x, sw + SHELF_GAP, width);
+                let offset = shelf_glides[si].handle().offset().x;
+                let seen = super::in_sight(offset, sw + SHELF_GAP, width);
+                let adaptive = self.adaptive_row(&shelf.keys, sh, SHELF_GAP, vw - 2. * side, shelf.cut().then_some(sh));
+                if level == lv {
+                    let focus = adaptive.as_ref().map(|row| row.focus(lv, cols[lv], side, vw));
+                    super::adaptive_row::Focus::update(
+                        &mut self.tab_nav(tab).cinema.adaptive_focus,
+                        focus,
+                        &shelf_glides[si],
+                        cols[lv],
+                        sw * 0.6,
+                    );
+                }
                 for (c, key) in shelf.keys.iter().enumerate() {
-                    let visible = super::loads(&seen, c, cols[lv]);
-                    let tile = self.console_tile(key, sw, sh, level == lv && cols[lv] == c, visible, window);
+                    let on = level == lv && cols[lv] == c;
+                    let tile = if let Some(row) = &adaptive {
+                        let visible = row.loads(c, -f32::from(offset) / kit::scale(), vw, side, cols[lv]);
+                        self.console_adaptive_tile(key, row.width(c), sh, on, visible, window)
+                    } else {
+                        let visible = super::loads(&seen, c, cols[lv]);
+                        self.console_tile(key, sw, sh, on, visible, window)
+                    };
                     line = line.child(tile.on_pads(super::shelf_click(level, &cols, lv, c)));
                 }
                 if shelf.cut() {
                     let c = shelf.keys.len();
-                    let tile = super::shelves::more_tile(("cinema-more", si), level == lv && cols[lv] == c, shelf, sw, sh);
+                    let more_w = adaptive.as_ref().map_or(sw, |row| row.width(c));
+                    let tile = super::shelves::more_tile(("cinema-more", si), level == lv && cols[lv] == c, shelf, more_w, sh);
                     line = line.child(tile.on_pads(super::shelf_click(level, &cols, lv, c)));
                 }
             }
@@ -577,6 +609,12 @@ impl CollectionView {
         let geo = Geo::new(body_h, th, self.cover_aspect, shelves.len());
         let view = super::body_width(window);
         let k = kit::scale();
+        let level = self.tab_nav(tab).cinema.level.min(shelves.len());
+        let adaptive = if let Some(shelf) = level.checked_sub(1).and_then(|si| shelves.get(si)) {
+            self.adaptive_row(&shelf.keys, geo.shelf_h, SHELF_GAP, view - 2. * side(view), shelf.cut().then_some(geo.shelf_h))
+        } else {
+            self.adaptive_row(&all, th, GAP, view - 2. * side(view), None)
+        };
         let nav = &mut self.tab_nav(tab).cinema;
         nav.fit(&shelves);
         let level = nav.level.min(shelves.len());
@@ -592,7 +630,10 @@ impl CollectionView {
                 Pad::Left | Pad::Right => super::step(c, count, pad.dir(), false),
                 Pad::LT | Pad::RT => {
                     let page = ((view / (geo.shelf_w + SHELF_GAP)).floor() as isize - 1).max(1);
-                    super::step(c, count, if pad == Pad::LT { -page } else { page }, false)
+                    adaptive.as_ref().map_or_else(
+                        || super::step(c, count, if pad == Pad::LT { -page } else { page }, false),
+                        |row| row.page(c, pad == Pad::LT, view),
+                    )
                 }
                 Pad::Up | Pad::Down => {
                     let to = if pad == Pad::Up { level - 1 } else { (level + 1).min(shelves.len()) };
@@ -623,7 +664,11 @@ impl CollectionView {
             if to != c {
                 nav.cols[si] = to;
                 let current = -f32::from(nav.glides[si].handle().offset().x) / k;
-                let goal = Goal::Offset(row_offset_with(to, geo.shelf_w, SHELF_GAP, side(view), view, current) * k);
+                let target = adaptive.as_ref().map_or_else(
+                    || row_offset_with(to, geo.shelf_w, SHELF_GAP, side(view), view, current),
+                    |row| row.reveal(to, side(view), view, current),
+                );
+                let goal = Goal::Offset(target * k);
                 nav.glides[si].go(goal);
             }
             return true;
@@ -634,7 +679,10 @@ impl CollectionView {
             Pad::Left | Pad::Right => super::step(i, n, pad.dir(), wrap),
             Pad::LT | Pad::RT => {
                 let page = ((view / (th / self.cover_aspect + GAP)).floor() as isize - 1).max(1);
-                super::step(i, n, if pad == Pad::LT { -page } else { page }, false)
+                adaptive.as_ref().map_or_else(
+                    || super::step(i, n, if pad == Pad::LT { -page } else { page }, false),
+                    |row| row.page(i, pad == Pad::LT, view),
+                )
             }
             Pad::Down if !shelves.is_empty() => {
                 nav.level = 1;
@@ -661,7 +709,10 @@ impl CollectionView {
             // bounds), so the focused cover is always whole in view. Round the
             // end of the row: there at once, not a glide past every cover.
             let current = -f32::from(nav.row.handle().offset().x) / k;
-            let goal = Goal::Offset(row_offset(to, tw, side(view), view, current) * k);
+            let target = adaptive
+                .as_ref()
+                .map_or_else(|| row_offset(to, tw, side(view), view, current), |row| row.reveal(to, side(view), view, current));
+            let goal = Goal::Offset(target * k);
             if to.abs_diff(i) > 1 {
                 nav.row.jump(goal);
             } else {

@@ -256,6 +256,20 @@ impl CoverOrigin {
     }
 }
 
+/// A cover explicitly set by the user for this family, without fetched
+/// art mixed in. Adaptive shape preferences can honor a matching custom
+/// image while still preserving the primary box front over provider art.
+pub fn custom_family_art(ctx: &ArtContext<'_>, game: &CollectionGame, family: CoverFamily) -> Option<ImageRef> {
+    let custom = game.art.as_deref()?;
+    let value = present(match family {
+        CoverFamily::Tall => custom.cover_url.as_deref(),
+        CoverFamily::Square => custom.cover_square_url.as_deref(),
+        CoverFamily::Wide => custom.cover_wide_url.as_deref(),
+    })?;
+    let item = if ArtContext::is_local(value) { ctx.resolve(value)? } else { format_remote(value, &game.runner) };
+    (item != ImageRef::Fallback).then_some(item)
+}
+
 /// The game's own pictures of `family`: the one set by hand (`art.json`),
 /// then the fetched one (`metadata.json`); missing local files left out.
 /// Empty for [`CoverFamily::Tall`], whose pictures are [`card_cover`].
@@ -506,6 +520,8 @@ mod tests {
             ]
         );
         assert_eq!(square.chain[2..], card_cover(&ctx, &own)[..]);
+        assert_eq!(custom_family_art(&ctx, &own, CoverFamily::Square), square.chain.first().cloned());
+        assert!(custom_family_art(&ctx, &own, CoverFamily::Wide).is_none(), "provider art is not a custom override");
         let wide = family_cover(&ctx, &own, CoverFamily::Wide);
         assert_eq!(wide.origin, CoverOrigin::Own);
         assert_eq!(wide.chain[0], ImageRef::Url("https://cdn/wide.jpg?h=400&resize=1&w=300".into()));
@@ -513,6 +529,7 @@ mod tests {
         // A custom file that is gone is not a picture of the family.
         let gone = game_with("z", "sideload", |_, art, _, _, _| art.cover_square_url = Some("localart://art/z/none.png".into()));
         assert_eq!(family_cover(&ctx, &gone, CoverFamily::Square).origin, CoverOrigin::Tall);
+        assert!(custom_family_art(&ctx, &gone, CoverFamily::Square).is_none());
     }
 
     #[test]

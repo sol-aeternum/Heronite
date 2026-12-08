@@ -9,10 +9,30 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use gpui_kit::{RenderImage, SharedString, Window};
 use heronite_data::AppPaths;
-use heronite_images::{Decoded, ImageError, Loader, LoaderConfig, Opts, Request, Variant};
+use heronite_images::{Decoded, ImageError, ImageRef, Loader, LoaderConfig, Opts, Request, Variant};
 
-/// A finished load: texture id, request generation, result.
-pub type Loaded = (SharedString, u64, Result<Arc<Decoded>, ImageError>);
+/// The source of a whole-cover texture and its original dimensions.
+pub type OriginalSize = (ImageRef, (u32, u32));
+
+/// A finished load: texture id, request generation, result, optional original
+/// image dimensions (adaptive cover requests only).
+pub type Loaded = (SharedString, u64, Result<Arc<Decoded>, ImageError>, Option<OriginalSize>);
+
+/// The original bytes are either a local image or the download already kept
+/// by the loader. This never downloads anything or reads a resized thumb.
+pub fn original_path(source: &ImageRef, cache: &std::path::Path) -> Option<std::path::PathBuf> {
+    match source {
+        ImageRef::Url(url) => Some(heronite_images::cache_path(cache, url)),
+        _ => source.local_path(),
+    }
+}
+
+pub fn original_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    heronite_metadata::picture_size::file_size(path)
+        // Also handle local artwork in formats beyond the metadata sources'
+        // common PNG/JPEG/WebP/AVIF (e.g. GIF or BMP).
+        .or_else(|| image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok())
+}
 
 /// Converts the data layer's chain (which ends with the bundled placeholder
 /// marker) to the loader's.
@@ -114,6 +134,34 @@ impl ImageStore {
         variant: Variant,
         priority: i32,
     ) -> Option<Arc<RenderImage>> {
+        self.request(id, chain, width, height, variant, priority, None)
+    }
+
+    /// An uncropped adaptive cover, reporting the successful source's
+    /// dimensions as soon as it loads. A known measurement of that source
+    /// is reused instead of reading its original bytes again.
+    pub fn get_or_request_original(
+        &mut self,
+        id: &SharedString,
+        chain: impl FnOnce() -> Vec<ImageRef>,
+        width: u32,
+        height: u32,
+        priority: i32,
+        known: Option<OriginalSize>,
+    ) -> Option<Arc<RenderImage>> {
+        self.request(id, chain, width, height, Variant::Fit { ink: None }, priority, Some(known))
+    }
+
+    fn request(
+        &mut self,
+        id: &SharedString,
+        chain: impl FnOnce() -> Vec<ImageRef>,
+        width: u32,
+        height: u32,
+        variant: Variant,
+        priority: i32,
+        original: Option<Option<OriginalSize>>,
+    ) -> Option<Arc<RenderImage>> {
         if let Some((img, _)) = self.ready.get(id) {
             self.used.insert(id.clone(), Instant::now());
             if self.order.back() != Some(id) {
@@ -138,16 +186,42 @@ impl ImageStore {
         log::debug!("image request {id}");
         let tx = self.tx.clone();
         let key = id.clone();
-        self.loader.submit(Request { chain, width, height, variant, priority }, move |res| {
-            let _ = tx.unbounded_send((key, generation, res));
-        });
+        let request = Request { chain, width, height, variant, priority };
+        if let Some(known) = original {
+            let cache = self.loader.opts().images_cache_dir.clone();
+            self.loader.submit_with_source(request, move |res| {
+                let mut size = None;
+                let res = res.map(|(decoded, source)| {
+                    let dimensions = known
+                        .filter(|(previous, _)| previous == &source)
+                        .map(|(_, size)| size)
+                        .or_else(|| original_path(&source, &cache).and_then(|p| original_size(&p)))
+                        // A whole-cover thumb still has its proportions when
+                        // the original bytes have been purged or are a video.
+                        .unwrap_or((decoded.width, decoded.height));
+                    size = Some((source, dimensions));
+                    decoded
+                });
+                let _ = tx.unbounded_send((key, generation, res, size));
+            });
+        } else {
+            self.loader.submit(request, move |res| {
+                let _ = tx.unbounded_send((key, generation, res, None));
+            });
+        }
         None
     }
 
-    pub fn on_loaded(&mut self, (id, generation, res): Loaded) {
+    pub fn on_loaded(&mut self, item: Loaded) {
+        let _ = self.on_loaded_with_original(item);
+    }
+
+    /// Returns the adaptive measurement only for a current, successful
+    /// request. Invalidated in-flight art cannot restore stale dimensions.
+    pub fn on_loaded_with_original(&mut self, (id, generation, res, original): Loaded) -> Option<(SharedString, OriginalSize)> {
         log::debug!("image loaded {id}: {}", if res.is_ok() { "ok" } else { "err" });
         if self.pending.get(&id) != Some(&generation) {
-            return;
+            return None;
         }
         self.pending.remove(&id);
         match res {
@@ -163,12 +237,14 @@ impl ImageStore {
                 }
                 self.bytes += size;
                 self.used.insert(id.clone(), Instant::now());
-                self.order.push_back(id);
+                self.order.push_back(id.clone());
                 self.evict();
+                original.map(|size| (id, size))
             }
             Err(err) => {
                 log::debug!("image {id}: {err}");
                 self.failed.insert(id);
+                None
             }
         }
     }
@@ -282,9 +358,30 @@ mod tests {
         s.next_gen += 1;
         let generation = s.next_gen;
         s.pending.insert(id.into(), generation);
-        s.on_loaded((id.into(), generation, Ok(Arc::new(decoded))));
+        s.on_loaded((id.into(), generation, Ok(Arc::new(decoded)), None));
         // Not on screen (unless a test says so).
         s.used.insert(id.into(), Instant::now() - IN_USE * 2);
+    }
+
+    #[test]
+    fn adaptive_result_reports_the_actual_fallback_source_and_its_original_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut rx) = store(dir.path());
+        let missing = ImageRef::File(dir.path().join("missing.png"));
+        let path = dir.path().join("original.png");
+        image::RgbImage::new(701, 503).save(&path).unwrap();
+        let original = ImageRef::File(path);
+        let id = "ac:sideload_test:23x34".into();
+        store.get_or_request_original(&id, || vec![missing, original.clone()], 23, 34, 1, None);
+        let item = futures::executor::block_on(rx.next()).unwrap();
+        assert_eq!(item.3, Some((original.clone(), (701, 503))));
+        assert_eq!(store.on_loaded_with_original(item), Some((id.clone(), (original.clone(), (701, 503)))));
+
+        let id = "ac:sideload_test:42x42".into();
+        store.get_or_request_original(&id, || vec![original.clone()], 42, 42, 1, None);
+        let item = futures::executor::block_on(rx.next()).unwrap();
+        store.invalidate(&["ac:sideload_test:".into()]);
+        assert!(store.on_loaded_with_original(item).is_none(), "stale adaptive dimensions cannot restore an old layout");
     }
 
     #[test]

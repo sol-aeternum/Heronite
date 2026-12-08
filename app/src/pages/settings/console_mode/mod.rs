@@ -332,6 +332,9 @@ impl Host for SettingsPage {
 /// shows an error the way the other sections do. The editor's picture turns
 /// to the screen the option changes.
 pub(super) fn send(d: &mut SettingsPage, outcome: Outcome, window: &mut Window, cx: &mut Context<SettingsPage>) {
+    if super::adaptive::apply(d, &outcome, cx) {
+        return;
+    }
     if matches!(&outcome, Outcome::Changed(id, _) if id.as_ref() == "bg-animated") {
         super::appearance::console_apply(d, outcome, window, cx);
         cx.notify();
@@ -474,6 +477,10 @@ pub(super) fn console_rows(d: &SettingsPage) -> Vec<Row> {
             // goes with the theme's background.
             let at = rows.iter().position(|r| r.id.as_ref() == "background.motion").map_or(rows.len(), |i| i + 1);
             rows.insert(at, super::appearance::console_animated_row(d));
+            // This is a library preference, not a theme edit: it belongs
+            // next to the theme's tile options without saving to the theme.
+            let at = rows.iter().position(|r| r.id.as_ref() == "tiles.shape").map_or(rows.len(), |i| i + 1);
+            rows.splice(at..at, super::adaptive::console_rows(d));
             group_tabs(rows)
         }
         None => Vec::new(),

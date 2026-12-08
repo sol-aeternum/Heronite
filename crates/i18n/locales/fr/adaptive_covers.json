@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "Jaquettes adaptatives",
+  "Adaptive cover shape": "Format de jaquette adaptatif",
+  "Default cover shape": "Format de jaquette par défaut",
+  "Enable Adaptive Covers": "Activer les jaquettes adaptatives",
+  "Game settings can override the shape for individual games.": "Les paramètres de jeu permettent de remplacer le format pour chaque jeu.",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "Mélange les jaquettes portrait, carrées et paysage dans les dispositions Grille, Étagères et Cinéma du mode console. Si cette option est désactivée, les formats fixes sont conservés.",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "S’applique uniquement en mode Jaquettes adaptatives. Utilisez la préférence du système ou globale, ou choisissez un format pour ce jeu.",
+  "Original Aspect": "Proportions originales",
+  "System cover shapes": "Formats de jaquette par système",
+  "Use global default": "Utiliser le réglage global",
+  "Use system or global default": "Utiliser le réglage du système ou global",
+  "Used unless a system or an individual game has its own preference.": "Utilisé sauf si un système ou un jeu dispose d’une préférence propre."
+}

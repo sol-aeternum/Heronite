@@ -23,7 +23,9 @@ impl CollectionView {
                 let alive = this
                     .update(cx, |this, cx| {
                         for item in batch {
-                            this.images.on_loaded(item);
+                            if let Some((id, original)) = this.images.on_loaded_with_original(item) {
+                                this.adaptive_art_loaded(&id, original);
+                            }
                         }
                         cx.notify();
                     })

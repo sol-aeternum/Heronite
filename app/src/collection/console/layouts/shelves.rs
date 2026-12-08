@@ -22,10 +22,18 @@ use crate::icons::Icon;
 use crate::theme;
 use crate::ui::icon;
 
-const GAP: f32 = 18.;
+pub(super) const GAP: f32 = 18.;
 const SIDE: f32 = 46.;
 /// Room around a row of covers for the lifted one and its ring.
 const PAD: f32 = 10.;
+
+pub(super) fn adaptive_view_width(window: &Window) -> f32 {
+    (super::body_width(window) - 2. * (SIDE - PAD)).max(1.)
+}
+
+pub(super) fn adaptive_cover_room(window: &Window) -> f32 {
+    (adaptive_view_width(window) - 2. * PAD).max(1.)
+}
 /// How far the focused game's text slides in from the side the focus came
 /// from (design px, across / down).
 const SLIDE: (f32, f32) = (18., 12.);
@@ -114,7 +122,11 @@ impl CollectionView {
             return super::no_games();
         }
         let theme = look::theme();
-        let (tw, th) = self.console_tile_size();
+        let (mut tw, mut th) = self.console_tile_size();
+        if self.adaptive_covers_enabled() {
+            th = self.console_adaptive_height();
+            tw = th; // Neutral square "View all" tile.
+        }
         let nav = &mut self.tab_nav(tab).shelves;
         let (focused, on_more) = nav.sync_more(&shelves);
         let (si, rows, shelves_glide, cols) = (nav.shelf, nav.lines.glides.clone(), nav.shelves.clone(), nav.lines.cols.clone());
@@ -143,15 +155,29 @@ impl CollectionView {
             // On screen: the shelves around the focused one, the columns
             // each is scrolled to (and the focus, while it glides there).
             let near = i + 1 >= si && i <= si + 2;
-            let seen = super::in_sight(rows[i].handle().offset().x, tw + GAP, crate::ui::content_size(window).width);
+            let offset = rows[i].handle().offset().x;
+            let seen = super::in_sight(offset, tw + GAP, crate::ui::content_size(window).width);
+            let adaptive = self.adaptive_row(&shelf.keys, th, GAP, adaptive_cover_room(window), shelf.cut().then_some(tw));
+            let view = adaptive_view_width(window);
+            if i == si {
+                let focus = adaptive.as_ref().map(|row| row.focus(i, cols[i], PAD, view));
+                super::adaptive_row::Focus::update(&mut self.tab_nav(tab).shelves.adaptive_focus, focus, &rows[i], cols[i], tw * 0.6);
+            }
             for (c, key) in shelf.keys.iter().enumerate() {
-                let visible = near && super::loads(&seen, c, cols[i]);
-                let tile = self.console_tile(key, tw, th, i == si && c == cols[i], visible, window);
+                let on = i == si && c == cols[i];
+                let tile = if let Some(row) = &adaptive {
+                    let visible = near && row.loads(c, -f32::from(offset) / kit::scale(), view, PAD, cols[i]);
+                    self.console_adaptive_tile(key, row.width(c), th, on, visible, window)
+                } else {
+                    let visible = near && super::loads(&seen, c, cols[i]);
+                    self.console_tile(key, tw, th, on, visible, window)
+                };
                 row = row.child(tile.on_pads(super::shelf_click(si, &cols, i, c)));
             }
             if shelf.cut() {
                 let c = shelf.keys.len();
-                let tile = more_tile(("shelf-more", i), i == si && cols[i] == c, shelf, tw, th);
+                let w = adaptive.as_ref().map_or(tw, |row| row.width(c));
+                let tile = more_tile(("shelf-more", i), i == si && cols[i] == c, shelf, w, th);
                 row = row.child(tile.on_pads(super::shelf_click(si, &cols, i, c)));
             }
             row = row.child(rows[i].driver());

@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use anyhow::Result;
 use serde_json::json;
 
+use crate::adaptive_covers::{AdaptiveCoverPreference, AdaptiveCoverSettings};
 use crate::json_store;
 use crate::models::{
     BackgroundSettings, BackupSettings, CollectionSettingsFile, LudusaviSettings, MetadataSettings, ScreenshotsSettings, SourcePrefs,
@@ -180,6 +181,7 @@ pub struct EffectiveSettings {
     pub metadata: MetadataSettings,
     /// Parsed `metadata.coverAspect`.
     pub cover_aspect: CoverAspect,
+    pub adaptive_covers: AdaptiveCoverSettings,
     /// `keep` is always `Some` here.
     pub backup: BackupSettings,
     pub ludusavi: LudusaviSettings,
@@ -232,6 +234,7 @@ impl EffectiveSettings {
                 extra: Default::default(),
             },
             cover_aspect: CoverAspect::parse(&metadata.cover_aspect),
+            adaptive_covers: file.adaptive_covers.clone().unwrap_or_default(),
             metadata,
             backup: BackupSettings {
                 folder: backup.folder,
@@ -486,6 +489,66 @@ pub fn update_metadata(paths: &DataPaths, edit: impl FnOnce(&mut MetadataSetting
 }
 
 // Setters (read-modify-write of local_library/settings.json)
+
+/// Replaces only the adaptive cover section. For individual settings controls,
+/// prefer the single-value setters below so concurrent preference edits survive.
+pub fn save_adaptive_covers(paths: &DataPaths, prefs: &AdaptiveCoverSettings) -> Result<EffectiveSettings> {
+    update_adaptive_covers(paths, |current| *current = prefs.clone())
+}
+
+fn update_adaptive_covers(paths: &DataPaths, edit: impl FnOnce(&mut AdaptiveCoverSettings)) -> Result<EffectiveSettings> {
+    // Leave unrelated JSON values (including provider policy and unknown
+    // fields) unchanged.
+    json_store::update_value_if_changed(&paths.collection_settings(), |doc| {
+        let mut prefs: AdaptiveCoverSettings = doc
+            .get("adaptiveCovers")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        edit(&mut prefs);
+        doc["adaptiveCovers"] = serde_json::to_value(prefs)?;
+        Ok(())
+    })?;
+    load(paths)
+}
+
+pub fn save_adaptive_enabled(paths: &DataPaths, enabled: bool) -> Result<EffectiveSettings> {
+    update_adaptive_covers(paths, |prefs| prefs.enabled = enabled)
+}
+
+pub fn save_adaptive_global_cover(paths: &DataPaths, preference: AdaptiveCoverPreference) -> Result<EffectiveSettings> {
+    update_adaptive_covers(paths, |prefs| prefs.global = preference)
+}
+
+/// `None` removes the system override so it inherits the global preference.
+pub fn save_adaptive_system_cover(
+    paths: &DataPaths,
+    system_id: &str,
+    preference: Option<AdaptiveCoverPreference>,
+) -> Result<EffectiveSettings> {
+    update_adaptive_covers(paths, |prefs| {
+        if let Some(preference) = preference {
+            prefs.systems.insert(system_id.to_owned(), preference);
+        } else {
+            prefs.systems.remove(system_id);
+        }
+    })
+}
+
+/// `None` removes the game override so it inherits the system or global
+/// preference. Re-read the current file rather than writing a stale dialog
+/// snapshot over other games' overrides.
+pub fn save_adaptive_game_cover(paths: &DataPaths, key: &str, preference: Option<AdaptiveCoverPreference>) -> Result<EffectiveSettings> {
+    update_adaptive_covers(paths, |prefs| {
+        if let Some(preference) = preference {
+            prefs.games.insert(key.to_owned(), preference);
+        } else {
+            prefs.games.remove(key);
+        }
+    })
+}
 
 /// `setCollectionUiSettings`.
 pub fn save_ui(
@@ -818,6 +881,54 @@ mod tests {
         let v = json_store::read_value(&paths.collection_settings()).unwrap();
         assert_eq!(v["zzz"]["keep"], 1);
         assert_eq!(v["background"]["blur"], 8);
+    }
+
+    #[test]
+    fn adaptive_preferences_persist_and_leave_other_settings_intact() {
+        use AdaptiveCoverPreference::*;
+        let (_d, paths) = temp();
+        json_store::write(
+            &paths.collection_settings(),
+            &json!({
+                "metadata": {"coverAspect":"banner", "fieldPriority":{"cover":["manual", "igdb"]}},
+                "futureSetting":{"unrelated":42}
+            }),
+        )
+        .unwrap();
+        let before_doc = json_store::read_value(&paths.collection_settings()).unwrap();
+        let before_families = crate::cover_family::CoverFamilies::load(&paths);
+        let before = load(&paths).unwrap();
+        assert!(!before.adaptive_covers.enabled);
+        assert_eq!(before.cover_aspect, CoverAspect::Banner);
+        save_adaptive_enabled(&paths, true).unwrap();
+        save_adaptive_global_cover(&paths, Square).unwrap();
+        save_adaptive_system_cover(&paths, "nintendo_64", Some(Landscape)).unwrap();
+        save_adaptive_game_cover(&paths, "sideload_mario_jp", Some(OriginalAspect)).unwrap();
+        let s = load(&paths).unwrap();
+        assert!(s.adaptive_covers.enabled);
+        assert_eq!(s.adaptive_covers.preference("sideload_mario_jp", Some("nintendo_64")), OriginalAspect);
+        assert_eq!(s.adaptive_covers.preference("sideload_mario_us", Some("nintendo_64")), Landscape);
+        assert_eq!(s.adaptive_covers.preference("sideload_pc", None), Square);
+        assert_eq!(s.cover_aspect, before.cover_aspect);
+        assert_eq!(s.metadata.field_priority, before.metadata.field_priority);
+        assert_eq!(
+            crate::cover_family::CoverFamilies::load(&paths),
+            before_families,
+            "enabling adaptation must not request more art families"
+        );
+        save_adaptive_enabled(&paths, false).unwrap();
+        assert!(!load(&paths).unwrap().adaptive_covers.enabled);
+        assert_eq!(load(&paths).unwrap().adaptive_covers.games, s.adaptive_covers.games);
+        save_adaptive_game_cover(&paths, "sideload_mario_jp", None).unwrap();
+        save_adaptive_system_cover(&paths, "nintendo_64", None).unwrap();
+        let s = load(&paths).unwrap();
+        assert!(s.adaptive_covers.games.is_empty());
+        assert!(!s.adaptive_covers.systems.contains_key("nintendo_64"));
+        assert_eq!(s.adaptive_covers.preference("sideload_mario_jp", Some("nintendo_64")), Square);
+        let doc = json_store::read_value(&paths.collection_settings()).unwrap();
+        assert_eq!(doc["metadata"], before_doc["metadata"]);
+        assert_eq!(doc["futureSetting"]["unrelated"], 42);
+        assert_eq!(doc["adaptiveCovers"]["global"], "square");
     }
 
     #[test]

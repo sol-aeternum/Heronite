@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "Capas adaptáveis",
+  "Adaptive cover shape": "Formato de capa adaptável",
+  "Default cover shape": "Formato de capa padrão",
+  "Enable Adaptive Covers": "Ativar capas adaptáveis",
+  "Game settings can override the shape for individual games.": "As configurações de jogo podem substituir o formato de cada jogo.",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "Mistura artes em retrato, quadradas e em paisagem nos layouts Grade, Prateleiras e Cinema do modo console. Quando desativado, os formatos fixos são mantidos.",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "Aplica-se apenas no modo Capas adaptáveis. Herde a preferência do sistema ou global, ou escolha um formato para este jogo.",
+  "Original Aspect": "Proporção original",
+  "System cover shapes": "Formatos de capa por sistema",
+  "Use global default": "Usar padrão global",
+  "Use system or global default": "Usar padrão do sistema ou global",
+  "Used unless a system or an individual game has its own preference.": "Usado quando um sistema ou jogo não tem uma preferência própria."
+}

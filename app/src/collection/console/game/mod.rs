@@ -177,6 +177,14 @@ impl CollectionView {
                 .icon(Icon::Image)
                 .desc(tr!("Covers, backgrounds and logos, from the web or a file")),
         );
+        // Uninstalled games do not have the installed-only Game settings
+        // action. Still let their cover shape be edited from the game page
+        // when the opt-in mode is enabled, without exposing launch settings.
+        if let Some(prefs) = self.lib.as_ref().map(|lib| &lib.settings.adaptive_covers).filter(|p| p.enabled && !g.installed) {
+            use crate::ui::adaptive_covers::{game_choices, game_description, game_title, override_index};
+            let current = prefs.games.get(&g.key).copied();
+            manage.push(Row::choice("adaptive.cover", game_title(), game_choices(), override_index(current)).desc(game_description()));
+        }
         manage.push(
             Row::action("x:background", tr!("Change background\u{2026}"))
                 .icon(Icon::Image)
@@ -604,6 +612,13 @@ impl CollectionView {
                 ("status", Value::Choice { index, .. }) => {
                     if let Some(st) = self.lib.as_ref().and_then(|l| l.statuses.get(index)).cloned() {
                         self.set_status(key, st.id, cx);
+                    }
+                }
+                ("adaptive.cover", Value::Choice { index, .. }) => {
+                    use crate::ui::adaptive_covers::override_at;
+                    match heronite_data::settings::save_adaptive_game_cover(&self.data_paths, &g.key, override_at(index)) {
+                        Ok(_) => self.reload(cx),
+                        Err(err) => self.show_toast(format!("{err:#}"), true, cx),
                     }
                 }
                 ("copy-default", Value::Choice { index, .. }) => {
