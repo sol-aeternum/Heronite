@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "自适应封面",
+  "Adaptive cover shape": "自适应封面形状",
+  "Default cover shape": "默认封面形状",
+  "Enable Adaptive Covers": "启用自适应封面",
+  "Game settings can override the shape for individual games.": "可在单个游戏的设置中覆盖封面形状。",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "在主机模式的网格、货架和影院布局中混合显示纵向、方形和横向封面。关闭后保留固定形状。",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "仅在自适应封面模式下生效。继承系统或全局偏好，或为此游戏选择形状。",
+  "Original Aspect": "原始宽高比",
+  "System cover shapes": "各系统封面形状",
+  "Use global default": "使用全局默认值",
+  "Use system or global default": "使用系统或全局默认值",
+  "Used unless a system or an individual game has its own preference.": "当系统或单个游戏没有设置专属偏好时使用。"
+}

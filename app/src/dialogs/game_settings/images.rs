@@ -429,7 +429,7 @@ impl GameSettingsDialog {
             .flex_col()
             .gap(px(6.))
             .child(caption(tr!("Cover")))
-            .child(card([cover.into_any_element()]))
+            .child(card([cover.into_any_element(), self.adaptive_cover_row(cx)]))
             .child(caption(tr!("Background")))
             .child(card([hero.into_any_element()]))
             .child(caption(tr!("Logo")))

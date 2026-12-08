@@ -2,6 +2,7 @@
 //! one game, plus Heroic's own settings tabs.
 
 mod actions;
+mod adaptive;
 mod console;
 mod console_actions;
 mod details;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use heronite_data::adaptive_covers::AdaptiveCoverPreference;
 use heronite_data::collection::Game;
 use heronite_data::cover_family::CoverFamilies;
 use heronite_data::models::{CollectionGameArt, CollectionGameMetadata};
@@ -127,6 +129,8 @@ pub struct GameSettingsDialog {
     title: String,
     tab: Tab,
     art: CollectionGameArt,
+    adaptive_override: Option<AdaptiveCoverPreference>,
+    adaptive_open: bool,
     /// Whether the background picked moves (it then says it shows still
     /// while Animated backgrounds is off).
     hero_moves: crate::dialogs::animated_art::Moves,
@@ -236,6 +240,8 @@ impl GameSettingsDialog {
             metadata: game.metadata.clone(),
             tab,
             art: game.art.as_deref().cloned().unwrap_or_default(),
+            adaptive_override: ctx.lib.settings.adaptive_covers.games.get(&game.key).copied(),
+            adaptive_open: false,
             hero_moves: Default::default(),
             default_cover,
             default_hero,

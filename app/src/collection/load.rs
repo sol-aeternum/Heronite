@@ -28,7 +28,12 @@ struct Loaded {
     families: super::family_art::FamilyChains,
 }
 
-fn load_all(data_paths: &DataPaths, cache: &std::path::Path, include_hidden: bool) -> anyhow::Result<Loaded> {
+fn load_all(
+    data_paths: &DataPaths,
+    cache: &std::path::Path,
+    include_hidden: bool,
+    previous: &super::family_art::AdaptiveDimensions,
+) -> anyhow::Result<Loaded> {
     let t = Instant::now();
     let lib = Library::load_with(data_paths, include_hidden)?;
     let wiki = WikiCache::load(data_paths);
@@ -45,8 +50,11 @@ fn load_all(data_paths: &DataPaths, cache: &std::path::Path, include_hidden: boo
     for g in &lib.games {
         let key: SharedString = g.key.clone().into();
         covers.insert(key.clone(), to_chain(&art::card_cover(&ctx, g)));
-        families.add(&ctx, &key, g);
+        families.add(&ctx, &key, g, lib.settings.adaptive_covers.enabled);
         stages.insert(key, to_chain(&art::stage_art(&ctx, g)));
+    }
+    if lib.settings.adaptive_covers.enabled {
+        families.read_adaptive(&lib, &covers, &data_paths.images_cache_dir(), cache, previous);
     }
     log::info!("library: {} games loaded in {:?}", lib.games.len(), t.elapsed());
     Ok(Loaded { lib, wiki, categories, smart_groups, extras, actions, ask_on_play, covers, stages, families })
@@ -72,7 +80,7 @@ pub fn preload_library(cx: &App) {
     let saved = heronite_data::ui_state::UiState::load(&app_paths).show_hidden;
     let include_hidden = crate::services::hidden_lock::shown(saved, &app_paths);
     let (paths, cache) = (data_paths.clone(), app_paths.cache);
-    let task = cx.background_spawn(async move { load_all(&paths, &cache, include_hidden) });
+    let task = cx.background_spawn(async move { load_all(&paths, &cache, include_hidden, &Default::default()) });
     PRELOAD.with(|p| *p.borrow_mut() = Some(Preload { root: data_paths.root, include_hidden, task }));
 }
 
@@ -94,10 +102,11 @@ impl CollectionView {
         let cache = self.app_paths.cache.clone();
         let include_hidden = self.ui.show_hidden;
         let preloaded = if self.lib.is_none() { take_preload(&data_paths, include_hidden) } else { None };
+        let previous = self.family_chains.adaptive.clone();
         cx.spawn(async move |this, cx| {
             let loaded = match preloaded {
                 Some(task) => task.await,
-                None => cx.background_spawn(async move { load_all(&data_paths, &cache, include_hidden) }).await,
+                None => cx.background_spawn(async move { load_all(&data_paths, &cache, include_hidden, &previous) }).await,
             };
             this.update(cx, |this, cx| {
                 this.refreshing = false;
@@ -139,7 +148,7 @@ impl CollectionView {
         cx.notify();
     }
 
-    fn apply_loaded(&mut self, l: Loaded, cx: &mut Context<Self>) {
+    fn apply_loaded(&mut self, mut l: Loaded, cx: &mut Context<Self>) {
         let first = self.lib.is_none();
         let s = &l.lib.settings;
         let bg = &s.background;
@@ -169,6 +178,7 @@ impl CollectionView {
         }
         self.cover_chains = std::rc::Rc::new(l.covers);
         self.stage_chains = l.stages;
+        l.families.keep_new_measurements(&self.family_chains);
         self.family_chains = l.families;
         self.wiki = Arc::new(l.wiki);
         self.categories = l.categories;

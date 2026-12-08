@@ -100,6 +100,59 @@ fn the_platform_of_real_entries() {
 }
 
 #[test]
+fn adaptive_system_keys_follow_platform_resolution_not_emulator_names() {
+    use heronite_data::adaptive_covers::{AdaptiveCoverPreference as Pref, AdaptiveCoverSettings};
+    let p = AdaptiveCoverSettings::default();
+    let snes = entry(Some("nintendo_super_nes"), Some("RetroArch"), "/roms/Chrono Trigger (Japan).sfc", None);
+    let gba = entry(Some("nintendo_gameboyadvance"), Some("RetroArch"), "/roms/Metroid Fusion (USA).gba", None);
+    assert_eq!(p.preference("snes", resolved_system_id(&snes, &[])), Pref::Landscape);
+    assert_eq!(p.preference("gba", resolved_system_id(&gba, &[])), Pref::Square);
+    let imported = entry(Some("other"), Some("My emulator"), "/roms/Super Metroid.sfc", None);
+    assert_eq!(resolved_system_id(&imported, &[]), Some("nintendo_super_nes"));
+    let imported = entry(None, Some("RetroArch"), "/roms/Metal Gear Solid.chd", None);
+    assert_eq!(resolved_system_id(&imported, &["PlayStation".into()]), Some("sony_playstation"));
+    assert_eq!(resolved_system_id(&imported, &[]), None);
+    let ambiguous = entry(Some("other"), Some("RetroArch"), "/roms/Generic.iso", None);
+    assert_eq!(resolved_system_id(&ambiguous, &[]), Some("other"));
+}
+
+#[test]
+fn console_metadata_on_a_pc_port_does_not_supply_an_emulated_system() {
+    use heronite_data::{json_store, DataPaths, Library};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path());
+    json_store::write(
+        &paths.sideload_library(),
+        &json!({"games": [
+            {"runner":"sideload", "app_name":"pc", "title":"A PC port"},
+            {"runner":"sideload", "app_name":"rom", "title":"An emulated game"}
+        ]}),
+    )
+    .unwrap();
+    json_store::write(
+        &paths.local_meta(),
+        &json!({"games": {
+            "pc":{"appName":"pc", "runner":"sideload", "launchKind":"executable", "source":"manual"},
+            "rom":{"appName":"rom", "runner":"sideload", "launchKind":"emulator", "source":"emulator", "platformId":"other"}
+        }}),
+    )
+    .unwrap();
+    json_store::write(
+        &paths.metadata(),
+        &json!({"games": {
+            "sideload:pc":{"appName":"pc", "runner":"sideload", "platforms":["PlayStation"]},
+            "sideload:rom":{"appName":"rom", "runner":"sideload", "platforms":["PlayStation"]}
+        }}),
+    )
+    .unwrap();
+    let lib = Library::load(&paths).unwrap();
+    assert_eq!(emulated_system_id(lib.get("sideload_pc").unwrap()), None);
+    assert_eq!(emulated_system_id(lib.get("sideload_rom").unwrap()), Some("sony_playstation"));
+}
+
+#[test]
 fn the_file_a_dump_is_matched_by() {
     let file = |rom: &str, dir: Option<&str>| rom_file(&entry(None, None, rom, dir));
     assert_eq!(file("/roms/snes/Super Metroid (Japan, USA) (En,Ja).sfc", None).as_deref(), Some("Super Metroid (Japan, USA) (En,Ja).sfc"));

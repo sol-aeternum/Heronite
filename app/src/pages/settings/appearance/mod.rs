@@ -671,6 +671,8 @@ pub fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<Settin
         .child(footer(tr!("The game's art, a screenshot or a picture of your own, and how much of it shows.").into(), reset))
         .child(caption(tr!("Covers")))
         .child(covers)
+        .child(caption(tr!("Adaptive Covers")))
+        .child(super::adaptive::desktop(d, cx))
         .child(caption(tr!("Categories on covers")))
         .child(categories)
         .child(caption(tr!("Text and motion")))

@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "Адаптивные обложки",
+  "Adaptive cover shape": "Форма адаптивной обложки",
+  "Default cover shape": "Форма обложки по умолчанию",
+  "Enable Adaptive Covers": "Включить адаптивные обложки",
+  "Game settings can override the shape for individual games.": "В настройках отдельных игр можно переопределить форму обложки.",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "Смешивает вертикальные, квадратные и горизонтальные обложки в макетах «Сетка», «Полки» и «Кинотеатр» консольного режима. При отключении сохраняются фиксированные формы.",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "Применяется только в режиме адаптивных обложек. Используйте настройку системы или общее значение либо выберите форму для этой игры.",
+  "Original Aspect": "Исходные пропорции",
+  "System cover shapes": "Формы обложек по системам",
+  "Use global default": "Использовать общее значение",
+  "Use system or global default": "Использовать значение системы или общее",
+  "Used unless a system or an individual game has its own preference.": "Применяется, если у системы или отдельной игры нет собственной настройки."
+}

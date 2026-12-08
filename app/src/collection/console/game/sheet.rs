@@ -41,7 +41,7 @@ const RADIUS: f32 = 26.;
 /// "Change pictures…"), the player's screenshots when there are some
 /// (`shots`), then "Full page".
 fn sheet_rows(all: Vec<Row>, shots: usize) -> Vec<Row> {
-    let mut rows: Vec<Row> = ["primary", "copy-default", "status", "favourite", "settings", "x:pictures", "achievements"]
+    let mut rows: Vec<Row> = ["primary", "copy-default", "status", "favourite", "settings", "x:pictures", "adaptive.cover", "achievements"]
         .into_iter()
         .filter_map(|id| all.iter().find(|r| r.id.as_ref() == id).cloned())
         .collect();
@@ -249,5 +249,16 @@ mod tests {
         // The player's screenshots, when there are some, before "Full page".
         let ids: Vec<_> = sheet_rows(all, 3).iter().map(|r| r.id.to_string()).collect();
         assert_eq!(ids, ["primary", "favourite", "x:pictures", "achievements", "shots", "full"]);
+    }
+
+    #[test]
+    fn the_sheet_includes_the_adaptive_choice_when_game_settings_are_unavailable() {
+        let all = vec![
+            Row::action("primary", "Install"),
+            Row::action("x:pictures", "Change pictures"),
+            Row::choice("adaptive.cover", "Adaptive cover shape", crate::ui::adaptive_covers::game_choices(), 0),
+        ];
+        let ids: Vec<_> = sheet_rows(all, 0).iter().map(|r| r.id.to_string()).collect();
+        assert_eq!(ids, ["primary", "x:pictures", "adaptive.cover", "full"]);
     }
 }
