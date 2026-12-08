@@ -934,15 +934,17 @@ impl Default for ConsolePrefs {
 
 /// The console filters that outlast console mode. The Grid's (and the
 /// Filters panel's) Show (index in All / Installed / Not installed), Sort
-/// (Title / Last played / Playtime) and Favourites only; Status and Category
-/// are left out, as they point into statuses and categories that change.
+/// (Title / Last played / Playtime / Recently added / Series then release
+/// date) and Favourites only; Status and Category are left out, as they
+/// point into statuses and categories that change.
 /// `carousel`: the Carousel's pill, by what it shows, whatever order the pills
 /// are drawn in: 0 All, 1 Installed (the default), 2 Favourites, 3 Playing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct KeptFilters {
     pub show: usize,
-    /// Title, Last played (the default: what was played last first) or Playtime.
+    /// Title (0), Last played (1, the default), Playtime (2),
+    /// Recently added (3), Series then release date (4).
     pub sort: usize,
     pub favourites: bool,
     pub carousel: usize,
@@ -950,6 +952,8 @@ pub struct KeptFilters {
 
 /// [`KeptFilters::sort`]: by when it was last played.
 pub const SORT_LAST_PLAYED: usize = 1;
+/// [`KeptFilters::sort`]: series A–Z, then release date within a series.
+pub const SORT_SERIES_RELEASE: usize = 4;
 /// [`KeptFilters::carousel`]: the installed games.
 pub const CAROUSEL_INSTALLED: usize = 1;
 
