@@ -13,7 +13,7 @@ heronite-i18n = { path = "../i18n" }
 # public internet, shared with the pictures it names.
 heronite-images = { path = "../images" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 sha2 = "0.10"
 anyhow = "1"
 log = "0.4"

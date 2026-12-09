@@ -143,8 +143,10 @@ impl Writer<'_> {
         let seq = self.seq;
         let inserted = self
             .tx
-            .prepare_cached("INSERT OR IGNORE INTO games (id, platform, name, released, steam, seq) VALUES (?, ?, ?, ?, ?, ?)")?
-            .execute(params![id, platform, name, released, steam, seq])?;
+            .prepare_cached(
+                "INSERT OR IGNORE INTO games (id, platform, name, released, release_type, steam, seq) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )?
+            .execute(params![id, platform, name, released, r.text("ReleaseType"), steam, seq])?;
         if inserted == 0 {
             return Ok(());
         }
@@ -337,7 +339,7 @@ pub fn build(archive: &Path, out: &Path, progress: &DownloadProgress) -> Result<
         w.built.skipped = skipped;
         let Writer { tx, built, .. } = w;
         tx.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", [SCHEMA_VERSION])?;
-        tx.execute("INSERT INTO meta (key, value) VALUES ('physical_media', '1')", [])?;
+        tx.execute("INSERT INTO meta (key, value) VALUES ('physical_media', '1'), ('release_types', '1')", [])?;
         tx.execute("INSERT INTO meta (key, value) VALUES ('games', ?)", [built.games.to_string()])?;
         tx.commit()?;
         built

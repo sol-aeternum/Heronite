@@ -1,7 +1,7 @@
 //! The local index of the LaunchBox Games Database: one SQLite file the
 //! lookups query in place (nothing is loaded whole).
 //!
-//! - `games`: id (LaunchBox's DatabaseID), platform, name, release date,
+//! - `games`: id (LaunchBox's DatabaseID), platform, name, release date and type,
 //!   Steam app id, and the game's place among the `details` blocks.
 //! - `details`: the long texts and numbers (overview, developer, publisher,
 //!   genres, players, rating), 64 games per block, JSON deflated: the
@@ -32,7 +32,7 @@ pub(super) const BLOCK: i64 = 64;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE platforms (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-CREATE TABLE games (id INTEGER PRIMARY KEY, platform INTEGER NOT NULL, name TEXT NOT NULL, released TEXT, steam INTEGER, seq INTEGER NOT NULL);
+CREATE TABLE games (id INTEGER PRIMARY KEY, platform INTEGER NOT NULL, name TEXT NOT NULL, released TEXT, release_type TEXT, steam INTEGER, seq INTEGER NOT NULL);
 CREATE TABLE details (block INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE names (platform INTEGER NOT NULL, key TEXT NOT NULL, game INTEGER NOT NULL, alt INTEGER NOT NULL, PRIMARY KEY (platform, key, game)) WITHOUT ROWID;
 CREATE TABLE files (platform INTEGER NOT NULL, file TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (platform, file)) WITHOUT ROWID;
@@ -204,6 +204,15 @@ pub struct LbGame {
     pub images: Vec<LbImage>,
 }
 
+/// Identity of a game listed by LaunchBox as a released game, read without artwork.
+#[derive(Debug, Clone)]
+pub(crate) struct ReleaseIdentity {
+    pub id: i64,
+    pub platform: String,
+    pub name: String,
+    pub released: Option<String>,
+}
+
 /// A name of a game found in `names`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameHit {
@@ -215,8 +224,9 @@ pub struct NameHit {
 
 pub struct Index {
     conn: Connection,
-    /// Earlier indexes have the same schema and can serve every original lookup.
+    /// Optional index capabilities. Earlier indexes can serve every original lookup.
     pub(super) physical_media: bool,
+    pub(super) release_types: bool,
 }
 
 fn placeholders(n: usize) -> String {
@@ -228,10 +238,11 @@ impl Index {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        let mut index = Self { conn, physical_media: false };
+        let mut index = Self { conn, physical_media: false, release_types: false };
         let version = index.meta("schema")?;
         anyhow::ensure!(version.as_deref() == Some(SCHEMA_VERSION), "the index is of another version ({version:?})");
         index.physical_media = index.meta("physical_media")?.as_deref() == Some("1");
+        index.release_types = index.meta("release_types")?.as_deref() == Some("1");
         Ok(index)
     }
 
@@ -354,6 +365,16 @@ impl Index {
         let mut stmt = self.conn.prepare_cached("SELECT key, alt FROM names WHERE game = ? ORDER BY alt")?;
         let rows = stmt.query_map([game], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Identity only, from an existing match. The indexed release type distinguishes
+    /// a retail game from a same-name homebrew or ROM hack.
+    pub(super) fn released_game(&self, id: i64) -> Result<Option<ReleaseIdentity>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.name, g.name, g.released FROM games g JOIN platforms p ON p.id = g.platform
+             WHERE g.id = ? AND g.release_type = 'Released'",
+        )?;
+        Ok(stmt.query_row([id], |r| Ok(ReleaseIdentity { id, platform: r.get(0)?, name: r.get(1)?, released: r.get(2)? })).optional()?)
     }
 
     /// One game with its details and pictures.

@@ -153,8 +153,20 @@ struct Rating {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Release {
+    platform: Option<u32>,
     date: Option<i64>,
     y: Option<i32>,
+}
+
+/// A platform release in LaunchBox's year. A full day can distinguish two
+/// such releases if the other one's regional dates rule that day out.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum DateEvidence {
+    Unknown,
+    OtherYear,
+    YearOnly,
+    SameDay,
+    OtherDay,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -298,6 +310,58 @@ impl Game {
         release_year(self.original_release().as_deref())
     }
 
+    /// Match a regional release year on this platform. Old typed detail caches
+    /// dropped the platform on each release row. Such a date is usable only
+    /// when this record lists a single platform.
+    pub(super) fn release_evidence(&self, platform: u32, year: i32, day: Option<NaiveDate>) -> DateEvidence {
+        use DateEvidence::*;
+        let single = self.platforms.as_slice() == [platform];
+        let dates =
+            self.release_dates.iter().filter(|r| r.platform == Some(platform) || (single && r.platform.is_none())).filter_map(|r| {
+                let y = r.y.filter(|y| known_year(*y));
+                match r.date.and_then(utc_date) {
+                    Some(d) => y.is_none_or(|y| y == d.year()).then_some((d.year(), Some(d))),
+                    None => Some((y?, None)),
+                }
+            });
+        // The global first release of a multi-platform record cannot vouch
+        // for the release on the local console.
+        let first =
+            self.first_release_date.and_then(utc_date).filter(|_| single && self.release_dates.is_empty()).map(|d| (d.year(), Some(d)));
+        let mut result = Unknown;
+        for (y, date) in dates.chain(first) {
+            if y != year {
+                if result == Unknown {
+                    result = OtherYear;
+                }
+            } else if let Some((actual, expected)) = date.zip(day) {
+                if actual == expected {
+                    return SameDay;
+                }
+                if result != YearOnly {
+                    result = OtherDay;
+                }
+            } else {
+                result = YearOnly;
+            }
+        }
+        result
+    }
+
+    pub(super) fn needs_release_platforms(&self, platform: u32) -> bool {
+        self.platforms.len() > 1 && self.platforms.contains(&platform) && self.release_dates.iter().any(|r| r.platform.is_none())
+    }
+
+    /// GameDB publishes no game type or version-parent column. A slug can
+    /// explicitly distinguish a same-name port/remake from the original.
+    pub(super) fn different_edition(&self) -> bool {
+        let title = normalize_title(&self.name);
+        let slug = normalize_title(self.slug.as_deref().unwrap_or_default());
+        slug.split_whitespace().any(|word| {
+            matches!(word, "port" | "remake" | "remaster" | "remastered" | "demake") && !title.split_whitespace().any(|w| w == word)
+        })
+    }
+
     pub(super) fn ratings(&self) -> Vec<AgeRating> {
         let rows: Vec<_> = self
             .age_ratings
@@ -332,7 +396,7 @@ impl Game {
         series.filter(|_| !review)
     }
 
-    fn series(&self) -> (Option<String>, Vec<String>, bool) {
+    pub(super) fn series(&self) -> (Option<String>, Vec<String>, bool) {
         let collections = labels(self.collections.iter().chain(self.collection.iter()));
         if let [only] = collections.as_slice() {
             return (Some(only.clone()), collections, false);

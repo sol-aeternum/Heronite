@@ -1,0 +1,189 @@
+<LaunchBox>
+  <Game>
+    <DatabaseID>160205</DatabaseID>
+    <Name>4 in 1 Volume 7</Name>
+    <Platform>Nintendo Game Boy</Platform>
+    <ReleaseType>Unlicensed</ReleaseType>
+  </Game>
+  <Game>
+    <DatabaseID>167088</DatabaseID>
+    <Name>Pocket Family GB</Name>
+    <Platform>Nintendo Game Boy</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1998-08-09</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>452984</DatabaseID>
+    <Name>Pokémon PureRed</Name>
+    <Platform>Nintendo Game Boy</Platform>
+    <ReleaseType>ROM Hack</ReleaseType>
+    <ReleaseDate>2022-07-26</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>21670</DatabaseID>
+    <Name>Mighty Morphin Power Rangers: The Movie</Name>
+    <Platform>Nintendo Game Boy</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1995-08-01</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>22244</DatabaseID>
+    <Name>All-Star Baseball 2004</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2003-02-23</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>172066</DatabaseID>
+    <Name>Pokémon: Fire Red 20XX</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>ROM Hack</ReleaseType>
+    <ReleaseDate>2019-03-01</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>178544</DatabaseID>
+    <Name>Mahjong Keiji</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2001-07-12</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>196835</DatabaseID>
+    <Name>Game Boy Advance Video: Disney Channel Collection: Volume 2</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2005-04-04</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>458191</DatabaseID>
+    <Name>Decline</Name>
+    <Platform>Nintendo Game Boy Color</Platform>
+    <ReleaseType>Homebrew</ReleaseType>
+    <ReleaseDate>2022-05-29</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>22117</DatabaseID>
+    <Name>Wacky Races</Name>
+    <Platform>Nintendo Game Boy Color</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2000-06-09</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>167495</DatabaseID>
+    <Name>Pocket Color Mahjong</Name>
+    <Platform>Nintendo Game Boy Color</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1999-12-22</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>132458</DatabaseID>
+    <Name>Moorhuhn 3: ...Es Gibt Huhn!</Name>
+    <Platform>Nintendo Game Boy Color</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2002-07-11</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>2650</DatabaseID>
+    <Name>Journey from Darkness: Strider Returns</Name>
+    <Platform>Sega Genesis</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1993-08-01</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>286</DatabaseID>
+    <Name>John Madden Football</Name>
+    <Platform>Sega Genesis</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1990-11-01</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>446842</DatabaseID>
+    <Name>Zombies Ate My Roguelike</Name>
+    <Platform>Sega Genesis</Platform>
+    <ReleaseType>ROM Hack</ReleaseType>
+    <ReleaseDate>2022-06-29</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>34391</DatabaseID>
+    <Name>WildSnake</Name>
+    <Platform>Sega Genesis</Platform>
+    <ReleaseType>Unreleased</ReleaseType>
+  </Game>
+  <Game>
+    <DatabaseID>21244</DatabaseID>
+    <Name>Dave Mirra Freestyle BMX</Name>
+    <Platform>Sony Playstation</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2000-09-14</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>185712</DatabaseID>
+    <Name>Kaze no Oka Kouen Nite</Name>
+    <Platform>Sony Playstation</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1998-09-03</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>12823</DatabaseID>
+    <Name>R/C Stunt Copter</Name>
+    <Platform>Sony Playstation</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1999-10-05</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>30578</DatabaseID>
+    <Name>NASCAR 2000</Name>
+    <Platform>Sony Playstation</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1999-09-27</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>3633</DatabaseID>
+    <Name>Gods</Name>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1992-12-01</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>5848</DatabaseID>
+    <Name>SimAnt: The Electronic Ant Colony</Name>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1993-02-26</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>457873</DatabaseID>
+    <Name>Romancing Mario</Name>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <ReleaseType>ROM Hack</ReleaseType>
+    <ReleaseDate>2012-03-07</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>133463</DatabaseID>
+    <Name>Super F1 Circus 3</Name>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>1994-07-15</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>3349</DatabaseID>
+    <Name>Castlevania: Aria of Sorrow</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2003-05-06</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>3350</DatabaseID>
+    <Name>Castlevania: Circle of the Moon</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2001-03-21</ReleaseDate>
+  </Game>
+  <Game>
+    <DatabaseID>5476</DatabaseID>
+    <Name>Castlevania: Harmony of Dissonance</Name>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseType>Released</ReleaseType>
+    <ReleaseDate>2002-09-17</ReleaseDate>
+  </Game>
+</LaunchBox>

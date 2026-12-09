@@ -142,6 +142,17 @@ impl LaunchBox {
         answer(self.with_index(paths, |index| index.game(id)), &id.to_string())
     }
 
+    /// An older index still serves normal lookups, but cannot identify ROM hacks.
+    pub(crate) fn require_release_types(&self, paths: &DataPaths) -> Result<()> {
+        let available = self.with_index(paths, |i| Ok(i.release_types)).transpose()?.unwrap_or(false);
+        anyhow::ensure!(available, "Download or refresh the LaunchBox database in Metadata settings to identify released games.");
+        Ok(())
+    }
+
+    pub(crate) fn released_game(&self, paths: &DataPaths, id: i64) -> Result<Option<index::ReleaseIdentity>> {
+        Ok(self.with_index(paths, |i| i.released_game(id)).transpose()?.flatten())
+    }
+
     /// Only an already downloaded, readable legacy database needs the
     /// one-time rebuild on demand. Honor the source's normal failure backoff.
     pub fn physical_media_upgrade_due(&self, paths: &DataPaths, id: &str, platform_id: &str) -> bool {
@@ -229,7 +240,7 @@ impl LaunchBox {
 
     fn refresh(&self, files: &Files, http: &Http, progress: &DownloadProgress) -> Result<()> {
         // An archive with the same ETag can still produce a more capable index.
-        let current = files.stored().filter(|_| Index::open(&files.index()).is_ok_and(|i| i.physical_media));
+        let current = files.stored().filter(|_| Index::open(&files.index()).is_ok_and(|i| i.physical_media && i.release_types));
         let url = format!("{}/{ARCHIVE}", http.endpoints.launchbox.trim_end_matches('/'));
         let (etag, last_modified) = match fetch_archive(files, http, &url, current.as_ref().and_then(|s| s.etag.as_deref()), progress)? {
             Archive::Unchanged => {

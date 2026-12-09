@@ -111,6 +111,19 @@ fn path_lock(path: &Path) -> Arc<Mutex<()>> {
     LOCKS.get_or_init(Default::default).lock().entry(path.to_path_buf()).or_default().clone()
 }
 
+/// Edit the original UTF-8 text of an existing store under the same lock as
+/// ordinary updates. Returning `None` leaves the file and its mtime alone.
+pub fn update_existing_text<R>(path: &Path, edit: impl FnOnce(&str) -> Result<(Option<String>, R)>) -> Result<R> {
+    let lock = path_lock(path);
+    let _guard = lock.lock();
+    let current = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (changed, result) = edit(&current)?;
+    if let Some(text) = changed {
+        crate::temps::write_atomic(path, text.as_bytes(), None).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(result)
+}
+
 /// Read-modify-write of the raw JSON document. The closure gets the current
 /// on-disk value (an empty object when the file is missing). Serialized per
 /// path inside this process.

@@ -106,6 +106,8 @@ The Windows files are not code-signed yet, so SmartScreen may warn about them: c
 - **Add any game:** programs, browser games, scripts, or ROM folders, with art from Steam, SteamGridDB, IGDB, and more.
 - **Experimental PC metadata:** opt-in, keyless PC metadata and artwork from IGDB via LizardByte GameDB, with verified store IDs where available.
 
+For emulated games with a confirmed LaunchBox match, run `heronite-rs fill-emulated-series --limit 50` to preview GameDB series assignments. Enable GameDB and its Series field in Metadata settings. Refresh an older LaunchBox index there once to include release types. Use `--system nintendo_gameboyadvance` to select one system, `--offline` to use cached GameDB data, or `--after 'runner:appName'` to continue after the last inspected library key. Close Heronite and add `--apply` to save missing series. Ctrl+C stops the scan. Rerunning skips completed entries.
+
 <table>
   <tr>
     <td width="50%" align="center"><a href="assets/screenshots/collection.webp"><img src="assets/screenshots/collection.webp" width="100%" alt="Collection in Focus view with ELDEN RING selected, showing screenshots, overview, details, and the play timeline over the game's art" /></a><br /><sub><b>Collection</b></sub></td>

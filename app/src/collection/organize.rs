@@ -48,6 +48,16 @@ pub(crate) fn system_extras(lib: &Library) -> GameExtras {
     extras
 }
 
+/// Systems independently corroborated by local emulator or ROM information.
+pub(crate) fn rom_series_systems(lib: &Library) -> HashMap<String, String> {
+    let systems = Systems::load(&lib.paths);
+    lib.games
+        .iter()
+        .filter(|g| g.launch_kind.as_deref() == Some("emulator"))
+        .filter_map(|g| Some((g.key.clone(), systems.rom_series_system(g.meta.as_deref()?)?)))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedSystem {
     id: String,
@@ -139,14 +149,40 @@ impl Systems {
         extras.system_ids.insert(g.key.clone(), system.id);
     }
 
+    fn linked_system(&self, meta: &LocalGameMeta) -> Option<&ResolvedSystem> {
+        self.profiles.get(meta.emulator_id.as_deref()?)?.get(meta.emulator_profile_id.as_deref()?)
+    }
+
+    fn rom_series_system(&self, meta: &LocalGameMeta) -> Option<String> {
+        let snapshot = match concrete_id(meta.platform_id.as_deref()) {
+            Some(id) => Some(self.recognized(id)?),
+            None => None,
+        };
+        let linked = self.linked_system(meta);
+        if snapshot.as_ref().zip(linked).is_some_and(|(s, p)| s.id != p.id) {
+            return None;
+        }
+        // Do not reuse a LaunchBox-derived record platform as local evidence
+        // for the very same LaunchBox match. The ordinary Collection display
+        // can still use it as a fallback.
+        let system = self.system_of(meta, &[]).id;
+        if snapshot.is_none()
+            && linked.is_none()
+            && system == "nintendo_gameboy"
+            && heronite_metadata::platforms::rom_file(meta).is_some_and(|s| s.to_ascii_lowercase().ends_with(".gbc"))
+        {
+            return Some("nintendo_gameboycolor".into());
+        }
+        (system != "other").then_some(system)
+    }
+
     /// Recognised import snapshots keep their system. An unresolved snapshot
     /// follows its exact profile, else the conservative ROM/record resolver.
     fn system_of(&self, meta: &LocalGameMeta, record: &[String]) -> ResolvedSystem {
         if let Some(system) = concrete_id(meta.platform_id.as_deref()).and_then(|id| self.recognized(id)) {
             return system;
         }
-        let linked = meta.emulator_id.as_deref().zip(meta.emulator_profile_id.as_deref()).and_then(|(e, p)| self.profiles.get(e)?.get(p));
-        if let Some(system) = linked {
+        if let Some(system) = self.linked_system(meta) {
             return system.clone();
         }
         resolve(meta, record).map_or_else(ResolvedSystem::other, |p| self.platform_system(p))
@@ -306,6 +342,18 @@ mod tests {
         // The catalog id is not a user profile id and must not select it.
         meta.emulator_profile_id = Some("wii".into());
         assert_eq!(systems.system_of(&meta, &record), ResolvedSystem::new("sega_saturn", "Sega Saturn"));
+    }
+
+    #[test]
+    fn rom_series_uses_independent_local_evidence() {
+        let systems = Systems::new(vec![player("one", vec![profile("p", Some("sony_playstation"), "PlayStation")])]);
+        let unknown = rom("other", "/roms/example.chd");
+        assert_eq!(systems.system_of(&unknown, &["PlayStation".into()]).id, "sony_playstation");
+        assert_eq!(systems.rom_series_system(&unknown), None);
+        assert_eq!(systems.rom_series_system(&rom("unknown-machine", "/roms/example.gba")), None);
+        let conflict = linked_rom(Some("sega_saturn"), "/roms/example.chd", Some("one"), Some("p"));
+        assert_eq!(systems.rom_series_system(&conflict), None);
+        assert_eq!(systems.rom_series_system(&rom("other", "/roms/example.gbc")).as_deref(), Some("nintendo_gameboycolor"));
     }
 
     #[test]

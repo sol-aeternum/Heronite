@@ -5,6 +5,7 @@ mod aliases;
 mod bucket_cache;
 mod localized;
 mod model;
+pub(crate) mod rom;
 mod store_index;
 
 use std::borrow::Cow;
@@ -209,7 +210,7 @@ fn compatible_year(game: &SourceGame, candidate: &Game) -> bool {
 /// Unlike decorative punctuation, '+' can distinguish a port or collection
 /// from its base game (Cave Story+, DOOM + DOOM II). Without an ID, preserve
 /// those boundaries even when the shared title key regards them as spaces.
-fn compatible_plus(a: &str, b: &str) -> bool {
+pub(crate) fn compatible_plus(a: &str, b: &str) -> bool {
     let parts =
         |title: &str| title.split(['+', '＋']).map(|part| numeral_key(&normalize_title(part), false).into_owned()).collect::<Vec<_>>();
     !(a.contains(['+', '＋']) || b.contains(['+', '＋'])) || parts(a) == parts(b)
