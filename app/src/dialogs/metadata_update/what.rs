@@ -451,7 +451,8 @@ impl MetadataUpdate {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{gamedb_artwork_upgrade_available, selected_update_args};
+    use heronite_metadata::UpdateMode;
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
