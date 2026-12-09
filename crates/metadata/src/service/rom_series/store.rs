@@ -92,7 +92,7 @@ pub(super) fn flush(path: &Path, changes: &mut Vec<Change<'_>>) -> Result<usize>
             if md.app_name == change.game.app_name
                 && change.key == metadata_key(&md.runner, &md.app_name)
                 && launchbox_match(&md).as_ref() == Some(&change.matched)
-                && same_release(&md, &change.matched, &change.release)
+                && same_release(&md, &change.matched, &change.release, change.game)
                 && agrees_with_saved_ids(&md, change.id)
             {
                 series_edits(text, row, &change.series, &mut edits)?;

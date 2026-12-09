@@ -5,7 +5,6 @@
 mod store;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{ensure, Result};
@@ -18,6 +17,7 @@ use self::store::flush;
 use super::MetadataService;
 use crate::gamedb::{self, rom::RomSeries};
 use crate::launchbox::{self, index::ReleaseIdentity};
+use crate::platforms::{rom_file, rom_series_extension_system, GAME_BOY, GAME_BOY_COLOR};
 use crate::record::{self, SourceMatch};
 use crate::sources::SourceContext;
 use crate::types::{release_year, Lookup};
@@ -69,13 +69,30 @@ fn launchbox_match(md: &CollectionGameMetadata) -> Option<SourceMatch> {
     record::source_match(md, launchbox::SOURCE).filter(|m| m.is_sure() && m.id.parse::<i64>().is_ok_and(|id| id > 0))
 }
 
-fn same_release(md: &CollectionGameMetadata, matched: &SourceMatch, lb: &ReleaseIdentity) -> bool {
+fn same_release(md: &CollectionGameMetadata, matched: &SourceMatch, lb: &ReleaseIdentity, game: &CollectionGame) -> bool {
     let Some(year) = release_year(lb.released.as_deref()) else { return false };
     let platform = launchbox::map::platform_name(&lb.platform);
+    let compatible_platform = |p: &str| {
+        if lb.platform == "Nintendo Game Boy Color" {
+            // The LaunchBox mapper itself saved "Game Boy" for Color. The
+            // combined import profile also seeded that singleton as "manual".
+            // A monochrome override from a dedicated profile is a conflict.
+            return p == lb.platform
+                || p == "Game Boy Color"
+                || (p == "Game Boy"
+                    && md.platforms.len() == 1
+                    && !record::is_locked(md, "platforms")
+                    && md.field_sources.get("platforms").is_some_and(|source| {
+                        source == launchbox::SOURCE
+                            || (source == "manual" && game.meta.as_deref().is_some_and(|m| m.platform_id.as_deref() == Some(GAME_BOY)))
+                    }));
+        }
+        p == platform || p == lb.platform
+    };
     matched.title.as_ref().is_none_or(|s| normalize_title(s) == normalize_title(&lb.name) && gamedb::compatible_plus(s, &lb.name))
         && matched.year.is_none_or(|y| y == year)
         && md.release_date.as_deref().filter(|d| !d.trim().is_empty()).is_none_or(|date| release_year(Some(date)) == Some(year))
-        && md.platforms.iter().all(|p| p == &platform || p == &lb.platform)
+        && md.platforms.iter().all(|p| compatible_platform(p))
 }
 
 fn agrees_with_saved_ids(md: &CollectionGameMetadata, id: u64) -> bool {
@@ -85,10 +102,7 @@ fn agrees_with_saved_ids(md: &CollectionGameMetadata, id: u64) -> bool {
 
 fn system_for_rom<'a>(game: &CollectionGame, resolved: &'a str) -> Option<&'a str> {
     let local = game.meta.as_deref()?;
-    if local.platform_id.as_deref().map(str::trim).is_some_and(|id| !id.is_empty() && id != "other" && id != resolved) {
-        return None;
-    }
-    let file = crate::platforms::rom_file(local);
+    let file = rom_file(local);
     // Check the dump before stripping tags: a retail LaunchBox title can
     // otherwise also be the cleaned name of a patched ROM.
     let modified =
@@ -96,10 +110,19 @@ fn system_for_rom<'a>(game: &CollectionGame, resolved: &'a str) -> Option<&'a st
     if [&local.title, &game.game.title].iter().any(|s| modified.is_match(s)) || file.as_deref().is_some_and(|f| modified.is_match(f)) {
         return None;
     }
-    let ext = file.as_deref().and_then(|f| Path::new(f).extension()?.to_str()).unwrap_or("").to_ascii_lowercase();
-    // The shared legacy GB catalog row includes .gbc. A known extension must
-    // agree with the resolved system; .gbc requires the distinct GBC identity.
-    let extension_id = if ext == "gbc" { Some("nintendo_gameboycolor") } else { crate::platforms::by_extension(&ext).map(|p| p.id) };
+    let extension_id = file.as_deref().and_then(rom_series_extension_system);
+    let combined_color = resolved == GAME_BOY_COLOR
+        && extension_id == Some(GAME_BOY_COLOR)
+        && local.emulator_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && local.emulator_profile_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if local
+        .platform_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty() && id != "other" && id != resolved && !(id == GAME_BOY && combined_color))
+    {
+        return None;
+    }
     if extension_id.is_some_and(|id| id != resolved) {
         return None;
     }
@@ -160,7 +183,8 @@ impl MetadataService {
             }
             let key = game.metadata_key();
             report.inspected += 1;
-            let Some(release) = self.launchbox.released_game(&self.paths, matched.id.parse()?)?.filter(|lb| same_release(md, &matched, lb))
+            let Some(release) =
+                self.launchbox.released_game(&self.paths, matched.id.parse()?)?.filter(|lb| same_release(md, &matched, lb, game))
             else {
                 report.skipped += 1;
                 report.resume_after = Some(key);
