@@ -9,10 +9,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use heronite_data::{json_store, paths::DataPaths};
 use serde_json::Value;
 
-use crate::model::{AchievementSet, Source};
+use crate::model::{AchievementSet, GameAchievements, Source};
 use crate::store::{safe_component, Summary};
 
-const MARKER: &str = ".retro-warnings-v1";
+// V1 could leave 0/0 RA index lines; those libraries need the repair too.
+const MARKER: &str = ".retro-warnings-v2";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetroWarningsReport {
@@ -74,12 +75,22 @@ pub fn retro_warnings(paths: &DataPaths) -> Result<RetroWarningsReport> {
         }
     }
 
+    // Most games still have RA achievements, or no achievements at all.
+    // Read the Collection and preferences only if a fallback is possible.
+    let mut orders = None;
+    let mut source_order = |key: &str| -> Result<Vec<Source>> {
+        let orders = orders.get_or_insert_with(|| crate::target::library_orders(paths));
+        let orders = orders.as_ref().map_err(|e| anyhow!("reading the Collection's achievement sources: {e:#}"))?;
+        // A game no longer in the Collection has no current targets. Its
+        // cache remains intact; the obsolete RA index line can be removed.
+        Ok(orders.get(key).cloned().unwrap_or_default())
+    };
     let mut failures = Vec::new();
     for (key, file) in files {
         let result = if keys.contains_key(&key) && ambiguous.contains(&key) {
             Err(anyhow!("ambiguous achievements index key {key}"))
         } else {
-            repair_file(&file, keys.get(&key).map(String::as_str), &mut index, &mut report)
+            repair_file(&file, keys.get(&key).map(String::as_str), &mut index, &mut report, &mut source_order)
         };
         if let Err(e) = result {
             failures.push(e.context(format!("repairing {}", file.display())));
@@ -128,42 +139,47 @@ fn cache_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 
-fn repair_file(file: &Path, key: Option<&str>, index: &mut Value, report: &mut RetroWarningsReport) -> Result<()> {
+fn repair_file(
+    file: &Path,
+    key: Option<&str>,
+    index: &mut Value,
+    report: &mut RetroWarningsReport,
+    source_order: &mut impl FnMut(&str) -> Result<Vec<Source>>,
+) -> Result<()> {
     let mut doc = json_store::read_value(file)?;
     if !doc.is_null() && !doc.is_object() {
         bail!("achievement cache is not an object");
     }
-    let Some(sets) = doc.get_mut("sets") else { return Ok(()) };
-    let sets = sets.as_array_mut().context("achievement sets is not an array")?;
     let mut removed = 0;
-    let mut summary = None;
-    for set in sets {
-        if set.get("source").and_then(Value::as_str) != Some("retroachievements") {
-            continue;
-        }
-        let achievements = set.get_mut("achievements").and_then(Value::as_array_mut).context("RA achievements is not an array")?;
-        let before = achievements.len();
-        achievements.retain(|a| !a.get("id").and_then(Value::as_str).is_some_and(|id| Source::RetroAchievements.is_client_warning(id)));
-        removed += before - achievements.len();
+    let mut ra_set = None;
+    if let Some(sets) = doc.get_mut("sets") {
+        let sets = sets.as_array_mut().context("achievement sets is not an array")?;
+        for set in sets {
+            if set.get("source").and_then(Value::as_str) != Some("retroachievements") {
+                continue;
+            }
+            let achievements = set.get_mut("achievements").and_then(Value::as_array_mut).context("RA achievements is not an array")?;
+            let before = achievements.len();
+            achievements.retain(|a| !a.get("id").and_then(Value::as_str).is_some_and(|id| Source::RetroAchievements.is_client_warning(id)));
+            removed += before - achievements.len();
 
-        if key.is_some() && summary.is_none() {
-            // Use the same computations as Summary::of; don't round-trip the
-            // stored set through the typed model, which could normalize fields.
-            let set: AchievementSet = serde_json::from_value(set.clone())?;
-            summary = Some(Summary {
-                source: set.source,
-                total: set.total(),
-                unlocked: set.unlocked(),
-                points: set.points(),
-                last_unlocked_at: set.last_unlocked_at(),
-            });
+            // The first set of the source is the one the normal model uses.
+            if key.is_some() && ra_set.is_none() {
+                ra_set = Some(serde_json::from_value::<AchievementSet>(set.clone())?);
+            }
         }
     }
     // Stage the index update until this file has been repaired successfully.
     // An invalid index line or a failed cache write leaves its original line.
-    let updated_line = if let (Some(key), Some(summary)) = (key, summary) {
-        let mut line = index["games"][key].clone();
-        repair_summary(&mut line, &summary)?.then_some((key, line))
+    // Without a cached RA set, only a legacy 0/0 line is evidence of the
+    // warning-accounting defect. Leave other stale summaries alone.
+    let key = key.filter(|key| {
+        let line = &index["games"][*key];
+        ra_set.is_some() || (line["total"].as_u64() == Some(0) && line["unlocked"].as_u64() == Some(0))
+    });
+    let updated_line = if let Some(key) = key {
+        let summary = repaired_summary(&doc, ra_set, key, source_order)?;
+        repair_summary_line(&index["games"][key], summary.as_ref())?.map(|change| (key, change))
     } else {
         None
     };
@@ -172,27 +188,67 @@ fn repair_file(file: &Path, key: Option<&str>, index: &mut Value, report: &mut R
         report.games_changed += 1;
         report.warnings_removed += removed;
     }
-    if let Some((key, line)) = updated_line {
-        index["games"][key] = line;
+    if let Some((key, change)) = updated_line {
+        match change {
+            IndexChange::Replace(line) => index["games"][key] = line,
+            IndexChange::Remove => {
+                index["games"].as_object_mut().expect("validated index games").shift_remove(key);
+            }
+        }
         report.summaries_changed += 1;
     }
     Ok(())
 }
 
-fn repair_summary(line: &mut Value, summary: &Summary) -> Result<bool> {
-    let old: Summary = serde_json::from_value(line.clone())?;
-    if old == *summary {
-        return Ok(false);
+fn repaired_summary(
+    doc: &Value,
+    ra_set: Option<AchievementSet>,
+    key: &str,
+    source_order: &mut impl FnMut(&str) -> Result<Vec<Source>>,
+) -> Result<Option<Summary>> {
+    // RA was the selected source of this index line. If it still has
+    // achievements, repair its derived counts rather than changing sources.
+    if let Some(set) = ra_set.filter(|s| !s.achievements.is_empty()) {
+        let game = GameAchievements { sets: vec![set], ..Default::default() };
+        return Ok(Summary::of(&game, &[Source::RetroAchievements]));
     }
+
+    // With no real RA achievements, the existing index line is obsolete.
+    // The normal model never indexes an empty set. If there are any other
+    // known nonempty sets, apply the same configured targets/order as the
+    // Collection; don't choose a provider merely because it is cached.
+    let game: GameAchievements = if doc.is_null() { GameAchievements::default() } else { serde_json::from_value(doc.clone())? };
+    if game.sets.iter().all(|set| set.achievements.is_empty()) {
+        return Ok(None);
+    }
+    let order = source_order(key)?;
+    Ok(Summary::of(&game, &order))
+}
+
+enum IndexChange {
+    Replace(Value),
+    Remove,
+}
+
+fn repair_summary_line(line: &Value, summary: Option<&Summary>) -> Result<Option<IndexChange>> {
+    let old: Summary = serde_json::from_value(line.clone())?;
+    let Some(summary) = summary else { return Ok(Some(IndexChange::Remove)) };
+    if old == *summary {
+        return Ok(None);
+    }
+    let mut line = line.clone();
     let out = line.as_object_mut().context("achievement index line is not an object")?;
+    if old.source != summary.source {
+        out.insert("source".into(), serde_json::to_value(summary.source)?);
+    }
     if old.total != summary.total {
         out.insert("total".into(), summary.total.into());
     }
     if old.unlocked != summary.unlocked {
         out.insert("unlocked".into(), summary.unlocked.into());
     }
-    // Even for an empty RA set, leave the line in place rather than
-    // discarding its unknown fields or guessing another primary source.
+    // Preserve all fields the model does not know, even when another
+    // source becomes primary. Remove computed fields that no longer apply.
     for (key, changed, value) in [
         ("points", old.points != summary.points, serde_json::to_value(summary.points)?),
         ("lastUnlockedAt", old.last_unlocked_at != summary.last_unlocked_at, serde_json::to_value(summary.last_unlocked_at)?),
@@ -205,7 +261,7 @@ fn repair_summary(line: &mut Value, summary: &Summary) -> Result<bool> {
             }
         }
     }
-    Ok(true)
+    Ok(Some(IndexChange::Replace(line)))
 }
 
 #[cfg(test)]
@@ -283,7 +339,7 @@ mod tests {
         assert_eq!(json_store::read_value(&other_primary).unwrap(), other_primary_doc);
         assert_eq!(fs::read(&non_ra).unwrap(), non_ra_bytes);
         index["games"]["sideload_A/B"] = index_line(RA, 2, 1, json!([0, 5]), AT);
-        index["games"]["sideload_warning-only"] = json!({"source": RA, "total": 0, "unlocked": 0, "futureSummary": {"keep": true}});
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_warning-only");
         assert_eq!(json_store::read_value(&index_file).unwrap(), index);
 
         let game = read(&paths, "sideload", "A/B");
@@ -293,7 +349,7 @@ mod tests {
         assert_eq!(ra.recent()[0].unlocked_at.unwrap().to_rfc3339(), "2026-01-02T03:04:05+00:00");
         assert_eq!(game.retro_game_id, Some(55));
         assert!(read(&paths, "sideload", "warning-only").primary(&[Source::RetroAchievements]).is_none());
-        assert_eq!(read_index(&paths).games["sideload_warning-only"].unlocked, 0);
+        assert!(!read_index(&paths).games.contains_key("sideload_warning-only"));
 
         let files = [mixed, only, other_primary, non_ra, index_file];
         let before: Vec<_> = files.iter().map(|f| (fs::read(f).unwrap(), fs::metadata(f).unwrap().modified().unwrap())).collect();
@@ -376,8 +432,7 @@ mod tests {
         assert_eq!(json_store::read_value(&bad_summary).unwrap(), doc);
         let repaired = json!({"sets": [set(RA, json!([]))]});
         assert_eq!(json_store::read_value(&safe).unwrap(), repaired);
-        let empty_line = json!({"source": RA, "total": 0, "unlocked": 0, "futureSummary": {"keep": true}});
-        index["games"]["sideload_safe"] = empty_line.clone();
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_safe");
         assert_eq!(json_store::read_value(&index_file).unwrap(), index);
 
         // Retrying repairs the newly resolvable pairs and not the safe file.
@@ -393,8 +448,227 @@ mod tests {
             assert_eq!(json_store::read_value(file).unwrap(), repaired);
         }
         for key in ["sideload_A?B", "sideload_invalid", "sideload_bad-summary"] {
-            index["games"][key] = empty_line.clone();
+            index["games"].as_object_mut().unwrap().shift_remove(key);
         }
+        assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+    }
+
+    #[test]
+    fn repairs_zero_count_rows_left_by_v1_and_pin_only_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let clean = game_file(&paths, "sideload", "clean");
+        let pin_only = game_file(&paths, "sideload", "pin-only");
+        let unrelated = game_file(&paths, "sideload", "other-stale");
+        let clean_doc = json!({"sets":[set(RA,json!([]))], "retroGameId":55, "future":1});
+        let pin_doc = json!({"retroGameId":55, "local":{"off":true}});
+        json_store::write(&clean, &clean_doc).unwrap();
+        json_store::write(&pin_only, &pin_doc).unwrap();
+        json_store::write(&unrelated, &pin_doc).unwrap();
+        let zero = json!({"source": RA, "total":0, "unlocked":0, "futureSummary": {"keep": true}});
+        let mut index = json!({"games":{
+            "sideload_clean":zero, "sideload_pin-only":zero,
+            "sideload_other-stale":index_line(RA,3,1,json!([5,15]),AT),
+            "sideload_orphan":index_line(RA,1,1,json!([0,0]),AT)
+        }, "future":42});
+        let index_file = paths.achievements_dir().join("index.json");
+        json_store::write(&index_file, &index).unwrap();
+        json_store::write(&paths.achievements_dir().join(".retro-warnings-v1"), &true).unwrap();
+        let clean_bytes = fs::read(&clean).unwrap();
+        let pin_bytes = fs::read(&pin_only).unwrap();
+        let unrelated_bytes = fs::read(&unrelated).unwrap();
+
+        assert!(needs_retro_warnings(&paths), "the old marker cannot skip v2");
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport { games_changed: 0, warnings_removed: 0, summaries_changed: 2 });
+        assert!(!needs_retro_warnings(&paths));
+        assert!(paths.achievements_dir().join(MARKER).is_file());
+        assert_eq!(fs::read(&clean).unwrap(), clean_bytes);
+        assert_eq!(fs::read(&pin_only).unwrap(), pin_bytes);
+        assert_eq!(fs::read(&unrelated).unwrap(), unrelated_bytes);
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_clean");
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_pin-only");
+        assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport::default());
+    }
+
+    fn rom_collection(paths: &DataPaths, name: &str, rom: &Path) {
+        json_store::write(&paths.sideload_library(), &json!({"games":[{"runner":"sideload","app_name":name,"title":"ROM","install":{}}]}))
+            .unwrap();
+        json_store::write(
+            &paths.local_meta(),
+            &json!({"games":{(name):{"appName":name,"runner":"sideload","source":"emulator","launchKind":"emulator",
+                "emulatorName":"RPCS3","platformId":"sony_playstation3","selectedRomPath":rom}}}),
+        )
+        .unwrap();
+    }
+
+    fn with_secondary_sets(ra: Value) -> Value {
+        json!({"sets":[
+            // These sets deliberately appear before the eligible fallback.
+            set("steam",json!([{"id":"s","name":"Steam","unlocked":true}])),
+            set(RA,ra),
+            set("rpcs3",json!([{"id":"p","name":"Trophy","unlocked":true,"unlockedAt":AT},
+                {"id":"q","name":"Locked trophy"}])),
+            set("future-provider",json!([warning()]))
+        ],"retroGameId":55,"future":42})
+    }
+
+    #[test]
+    fn warning_only_index_uses_the_actual_collection_fallback_or_is_removed() {
+        use crate::prefs::{self, Prefs};
+        use heronite_data::paths::AppPaths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("data"));
+        rom_collection(&paths, "eligible", &dir.path().join("game.chd"));
+        let eligible = game_file(&paths, "sideload", "eligible");
+        let absent = game_file(&paths, "sideload", "absent");
+        let doc = with_secondary_sets(json!([warning()]));
+        let clean_doc = with_secondary_sets(json!([]));
+        // The eligible game is already cleaned, as after an interrupted
+        // migration or an old run leaving a zero-count summary.
+        json_store::write(&eligible, &clean_doc).unwrap();
+        json_store::write(&absent, &doc).unwrap();
+        let mut index = json!({"games":{
+            "sideload_eligible":{"source":RA,"total":0,"unlocked":0,"futureSummary":{"keep":true}},
+            "sideload_absent":index_line(RA,1,1,json!([0,0]),LATER),
+            "future":{"source":"future-provider","unknown":1}
+        }, "futureIndex":42});
+        let index_file = paths.achievements_dir().join("index.json");
+        json_store::write(&index_file, &index).unwrap();
+        let eligible_bytes = fs::read(&eligible).unwrap();
+        json_store::write(&paths.achievements_dir().join(".retro-warnings-v1"), &true).unwrap();
+        assert!(needs_retro_warnings(&paths));
+
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport { games_changed: 1, warnings_removed: 1, summaries_changed: 2 });
+        let selected =
+            Summary::of(&read(&paths, "sideload", "eligible"), &crate::target::library_orders(&paths).unwrap()["sideload_eligible"])
+                .unwrap();
+        assert_eq!(selected.source, Source::Rpcs3);
+        assert_eq!(read_index(&paths).games["sideload_eligible"], selected);
+        index["games"]["sideload_eligible"] =
+            json!({"source":"rpcs3","total":2,"unlocked":1,"lastUnlockedAt":AT,"futureSummary":{"keep":true}});
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_absent");
+        assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+        assert_eq!(fs::read(&eligible).unwrap(), eligible_bytes);
+        assert_eq!(json_store::read_value(&absent).unwrap(), clean_doc);
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport::default());
+
+        // If the eligible fallback is disabled, retain the cached trophies
+        // and Steam achievement without indexing either one.
+        prefs::write(&AppPaths::for_data(&paths), &Prefs { emulator_trophies: false, ..Prefs::default() }).unwrap();
+        index["games"]["sideload_eligible"] = index_line(RA, 1, 1, json!([0, 0]), LATER);
+        json_store::write(&index_file, &index).unwrap();
+        json_store::write(&eligible, &doc).unwrap();
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport { games_changed: 1, warnings_removed: 1, summaries_changed: 1 });
+        index["games"].as_object_mut().unwrap().shift_remove("sideload_eligible");
+        assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+        assert_eq!(json_store::read_value(&eligible).unwrap(), clean_doc);
+    }
+
+    #[test]
+    fn fallback_prefers_local_to_steam_only_when_game_files_are_enabled() {
+        use crate::prefs::{self, Prefs};
+        use heronite_data::paths::AppPaths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("data"));
+        let app = AppPaths::for_data(&paths);
+        json_store::write(
+            &paths.sideload_library(),
+            &json!({"games":[
+                {"runner":"sideload","app_name":"pc","title":"PC","install":{}}
+            ]}),
+        )
+        .unwrap();
+        json_store::write(
+            &paths.local_meta(),
+            &json!({"games":{
+                "pc":{"appName":"pc","runner":"sideload","source":"manual","launchKind":"executable",
+                    "remappedExecutable":dir.path().join("game.exe")}
+            }}),
+        )
+        .unwrap();
+        json_store::write(&paths.steam_owned(), &json!({"games":[{"appId":"1","name":"PC"}],"updatedAt":AT})).unwrap();
+
+        let file = game_file(&paths, "sideload", "pc");
+        let doc = json!({"sets":[
+            set("steam",json!([{"id":"s1","name":"Steam 1","unlocked":true,"unlockedAt":AT,"futureAchievement":true},
+                {"id":"s2","name":"Steam 2","unlocked":true},{"id":"s3","name":"Steam 3"}])),
+            set(RA,json!([warning()])),
+            set("local",json!([{"id":"l1","name":"Local 1","unlocked":true},{"id":"l2","name":"Local 2"}]))
+        ],"local":{"appId":"1"},"future":42});
+        let mut clean_doc = doc.clone();
+        clean_doc["sets"][1]["achievements"] = json!([]);
+        let stale = json!({"games":{"sideload_pc":index_line(RA,1,1,json!([0,0]),LATER),
+            "future":{"source":"future-provider","unrelated":true}},"futureIndex":42});
+        let index_file = paths.achievements_dir().join("index.json");
+
+        // The cache order is deliberately Steam first, but the Collection
+        // prefers local game files when enabled.
+        for (enabled, expected_order, expected) in [
+            (true, vec![Source::Local, Source::Steam], json!({"source":"local","total":2,"unlocked":1,"futureSummary":{"keep":true}})),
+            (
+                false,
+                vec![Source::Steam],
+                json!({"source":"steam","total":3,"unlocked":2,"lastUnlockedAt":AT,"futureSummary":{"keep":true}}),
+            ),
+        ] {
+            prefs::write(&app, &Prefs { game_files: enabled, ..Prefs::default() }).unwrap();
+            json_store::write(&file, &doc).unwrap();
+            json_store::write(&index_file, &stale).unwrap();
+            let order = crate::target::library_orders(&paths).unwrap();
+            assert_eq!(order["sideload_pc"], expected_order);
+            assert_eq!(
+                retro_warnings(&paths).unwrap(),
+                RetroWarningsReport { games_changed: 1, warnings_removed: 1, summaries_changed: 1 }
+            );
+
+            let selected = Summary::of(&read(&paths, "sideload", "pc"), &expected_order).unwrap();
+            assert_eq!(read_index(&paths).games["sideload_pc"], selected);
+            assert_eq!(json_store::read_value(&file).unwrap(), clean_doc);
+            let mut index = stale.clone();
+            index["games"]["sideload_pc"] = expected;
+            assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+            assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport::default());
+        }
+    }
+
+    #[test]
+    fn failed_collection_load_defers_fallback_without_blocking_independent_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("data"));
+        let fallback = game_file(&paths, "sideload", "fallback");
+        let safe = game_file(&paths, "sideload", "safe");
+        let doc = with_secondary_sets(json!([warning()]));
+        json_store::write(&fallback, &doc).unwrap();
+        json_store::write(&safe, &json!({"sets":[set(RA,json!([warning(),genuine()]))]})).unwrap();
+        let index_file = paths.achievements_dir().join("index.json");
+        let mut index = json!({"games":{
+            "sideload_fallback":index_line(RA,1,1,json!([0,0]),LATER),
+            "sideload_safe":index_line(RA,2,2,json!([0,0]),LATER)
+        }});
+        json_store::write(&index_file, &index).unwrap();
+        let library_file = paths.sideload_library();
+        fs::create_dir_all(library_file.parent().unwrap()).unwrap();
+        fs::write(&library_file, "{invalid").unwrap();
+        let before = fs::read(&fallback).unwrap();
+        assert!(retro_warnings(&paths).unwrap_err().to_string().contains("1 files unresolved"));
+        assert!(needs_retro_warnings(&paths));
+        assert_eq!(fs::read(&fallback).unwrap(), before);
+        assert_eq!(fs::read_to_string(&library_file).unwrap(), "{invalid");
+        assert_eq!(json_store::read_value(&safe).unwrap(), json!({"sets":[set(RA,json!([genuine()]))]}));
+        index["games"]["sideload_safe"] = index_line(RA, 1, 1, json!([0, 0]), AT);
+        assert_eq!(json_store::read_value(&index_file).unwrap(), index);
+
+        // Fix the input; the retry can now select the true fallback.
+        rom_collection(&paths, "fallback", &dir.path().join("game.chd"));
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport { games_changed: 1, warnings_removed: 1, summaries_changed: 1 });
+        assert!(!needs_retro_warnings(&paths));
+        assert_eq!(read_index(&paths).games["sideload_fallback"].source, Source::Rpcs3);
+        assert_eq!(json_store::read_value(&fallback).unwrap(), with_secondary_sets(json!([])));
+        index["games"]["sideload_fallback"] =
+            json!({"source":"rpcs3","total":2,"unlocked":1,"lastUnlockedAt":AT,"futureSummary":{"keep":true}});
         assert_eq!(json_store::read_value(&index_file).unwrap(), index);
     }
 
