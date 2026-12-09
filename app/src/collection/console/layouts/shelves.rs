@@ -122,10 +122,10 @@ impl CollectionView {
             return super::no_games();
         }
         let theme = look::theme();
-        let (mut tw, mut th) = self.console_tile_size();
-        if self.adaptive_covers_enabled() {
+        let (tw, mut th) = self.console_tile_size();
+        let balanced = self.adaptive_covers_enabled();
+        if balanced {
             th = self.console_adaptive_height();
-            tw = th; // Neutral square "View all" tile.
         }
         let nav = &mut self.tab_nav(tab).shelves;
         let (focused, on_more) = nav.sync_more(&shelves);
@@ -150,6 +150,9 @@ impl CollectionView {
                 .gap(u(GAP))
                 .p(u(PAD))
                 .pb(u(PAD + room))
+                // Hold the shelf's portrait-height envelope so smaller boxes
+                // share a baseline without shifting the next shelf.
+                .when(balanced, |d| d.flex_none().h(u(th + 2. * PAD + room)).items_end())
                 .overflow_x_scroll()
                 .track_scroll(rows[i].handle());
             // On screen: the shelves around the focused one, the columns
@@ -157,7 +160,7 @@ impl CollectionView {
             let near = i + 1 >= si && i <= si + 2;
             let offset = rows[i].handle().offset().x;
             let seen = super::in_sight(offset, tw + GAP, crate::ui::content_size(window).width);
-            let adaptive = self.adaptive_row(&shelf.keys, th, GAP, adaptive_cover_room(window), shelf.cut().then_some(tw));
+            let adaptive = self.adaptive_row(&shelf.keys, th, GAP, adaptive_cover_room(window), shelf.cut());
             let view = adaptive_view_width(window);
             if i == si {
                 let focus = adaptive.as_ref().map(|row| row.focus(i, cols[i], PAD, view));
@@ -167,7 +170,8 @@ impl CollectionView {
                 let on = i == si && c == cols[i];
                 let tile = if let Some(row) = &adaptive {
                     let visible = near && row.loads(c, -f32::from(offset) / kit::scale(), view, PAD, cols[i]);
-                    self.console_adaptive_tile(key, row.width(c), th, on, visible, window)
+                    let (w, h) = row.size(c);
+                    self.console_adaptive_tile(key, w, h, on, visible, window)
                 } else {
                     let visible = near && super::loads(&seen, c, cols[i]);
                     self.console_tile(key, tw, th, on, visible, window)
@@ -176,8 +180,8 @@ impl CollectionView {
             }
             if shelf.cut() {
                 let c = shelf.keys.len();
-                let w = adaptive.as_ref().map_or(tw, |row| row.width(c));
-                let tile = more_tile(("shelf-more", i), i == si && cols[i] == c, shelf, w, th);
+                let (w, h) = adaptive.as_ref().map_or((tw, th), |row| row.size(c));
+                let tile = more_tile(("shelf-more", i), i == si && cols[i] == c, shelf, w, h);
                 row = row.child(tile.on_pads(super::shelf_click(si, &cols, i, c)));
             }
             row = row.child(rows[i].driver());

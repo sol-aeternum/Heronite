@@ -30,7 +30,7 @@ use heronite_data::cover_family::CoverFamily;
 use heronite_data::{ArtContext, CollectionGame, Library};
 use heronite_images::ImageRef;
 
-use super::CollectionView;
+use super::{adaptive_size, CollectionView};
 use crate::images::{original_path, original_size, to_chain, OriginalSize};
 
 /// The games' own square and wide covers, resolved at load; only games that
@@ -75,6 +75,9 @@ struct AdaptiveArt {
     original: Option<OriginalSize>,
     preference: AdaptiveCoverPreference,
     fallback: AdaptiveCoverPreference,
+    /// Approximate physical box-front area, resolved once from the canonical
+    /// emulated system, never from the image or emulator program.
+    box_area: Option<u32>,
 }
 
 impl AdaptiveArt {
@@ -83,7 +86,7 @@ impl AdaptiveArt {
         cache: &Path,
         previous: Option<&Self>,
         preference: AdaptiveCoverPreference,
-        fallback: AdaptiveCoverPreference,
+        system: Option<&str>,
         headers: &mut Option<HeaderCache>,
         app_cache: &Path,
     ) -> Self {
@@ -103,7 +106,9 @@ impl AdaptiveArt {
         } else {
             None
         };
-        Self { sources, original, preference, fallback }
+        let fallback = AdaptiveCoverPreference::recommended(system);
+        let box_area = adaptive_size::nominal_box_area(system);
+        Self { sources, original, preference, fallback, box_area }
     }
 
     fn ratio(&self) -> f32 {
@@ -284,9 +289,8 @@ impl FamilyChains {
                 let key: SharedString = game.key.clone().into();
                 let system = heronite_metadata::platforms::emulated_system_id(game);
                 let preference = lib.settings.adaptive_covers.preference(&key, system);
-                let fallback = AdaptiveCoverPreference::recommended(system);
                 let chain = self.adaptive_chain(&key, covers, preference);
-                let art = AdaptiveArt::read(&chain, cache, previous.0.get(&key), preference, fallback, &mut headers, app_cache);
+                let art = AdaptiveArt::read(&chain, cache, previous.0.get(&key), preference, system, &mut headers, app_cache);
                 (key, art)
             })
             .collect();
@@ -345,11 +349,11 @@ impl CollectionView {
         self.family_chains.adaptive.1
     }
 
-    /// The cover's width / height in an adaptive layout. When an original
-    /// has no readable dimensions, keep a sensible platform-shaped place
-    /// until the actual source loads (or as a missing-art placeholder).
-    pub(super) fn adaptive_tile_ratio(&self, key: &str) -> f32 {
-        self.family_chains.adaptive.0.get(key).map_or(2. / 3., AdaptiveArt::ratio)
+    /// The cover's width / height and optional physical box-area hint.
+    /// When original dimensions are unknown, use the platform-shaped
+    /// placeholder until the actual source loads.
+    pub(super) fn adaptive_cover_geometry(&self, key: &str) -> (f32, Option<u32>) {
+        self.family_chains.adaptive.0.get(key).map_or((2. / 3., None), |art| (art.ratio(), art.box_area))
     }
 
     /// Whole cover, independent of the fixed-family cache ids; even an
@@ -442,7 +446,7 @@ mod tests {
     }
 
     fn read(chain: &[ImageRef], cache: &Path, previous: Option<&AdaptiveArt>, preference: AdaptiveCoverPreference) -> AdaptiveArt {
-        AdaptiveArt::read(chain, cache, previous, preference, Landscape, &mut None, cache)
+        AdaptiveArt::read(chain, cache, previous, preference, Some("nintendo_super_nes"), &mut None, cache)
     }
 
     #[test]

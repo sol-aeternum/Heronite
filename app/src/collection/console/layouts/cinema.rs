@@ -423,7 +423,7 @@ impl CollectionView {
         // The main row: one scrolling line of covers, the ones out of sight empty boxes.
         let offset = glide.handle().offset().x;
         let seen = super::in_sight(offset, tw + GAP, width);
-        let adaptive = self.adaptive_row(&all, th, GAP, vw - 2. * side, None);
+        let adaptive = self.adaptive_row(&all, th, GAP, vw - 2. * side, false);
         if !deep {
             let focus = adaptive.as_ref().map(|row| row.focus(0, index, side, vw));
             super::adaptive_row::Focus::update(&mut self.tab_nav(tab).cinema.adaptive_focus, focus, &glide, index, tw * 0.6);
@@ -437,6 +437,9 @@ impl CollectionView {
             .h(u(th + 2. * RING_ROOM))
             .flex()
             .items_center()
+            // The portrait position is unchanged; shorter adaptive boxes
+            // stand on that same baseline with room for the focus lift.
+            .when(adaptive.is_some(), |d| d.items_end().py(u(RING_ROOM)))
             .gap(u(GAP))
             .px(u(side))
             .overflow_x_scroll()
@@ -445,7 +448,8 @@ impl CollectionView {
             let on = !deep && i == index;
             let tile = if let Some(row) = &adaptive {
                 let visible = row.loads(i, -f32::from(offset) / kit::scale(), vw, side, index);
-                self.console_adaptive_tile(key, row.width(i), th, on, visible, window)
+                let (w, h) = row.size(i);
+                self.console_adaptive_tile(key, w, h, on, visible, window)
             } else {
                 let visible = super::loads(&seen, i, index);
                 self.console_tile(key, tw, th, on, visible, window)
@@ -505,6 +509,7 @@ impl CollectionView {
                 .h(u(sh + 2. * SHELF_RING))
                 .flex()
                 .items_center()
+                .when(self.adaptive_covers_enabled(), |d| d.items_end().py(u(SHELF_RING)))
                 .gap(u(SHELF_GAP))
                 .px(u(side))
                 .overflow_x_scroll()
@@ -512,7 +517,7 @@ impl CollectionView {
             if near {
                 let offset = shelf_glides[si].handle().offset().x;
                 let seen = super::in_sight(offset, sw + SHELF_GAP, width);
-                let adaptive = self.adaptive_row(&shelf.keys, sh, SHELF_GAP, vw - 2. * side, shelf.cut().then_some(sh));
+                let adaptive = self.adaptive_row(&shelf.keys, sh, SHELF_GAP, vw - 2. * side, shelf.cut());
                 if level == lv {
                     let focus = adaptive.as_ref().map(|row| row.focus(lv, cols[lv], side, vw));
                     super::adaptive_row::Focus::update(
@@ -527,7 +532,8 @@ impl CollectionView {
                     let on = level == lv && cols[lv] == c;
                     let tile = if let Some(row) = &adaptive {
                         let visible = row.loads(c, -f32::from(offset) / kit::scale(), vw, side, cols[lv]);
-                        self.console_adaptive_tile(key, row.width(c), sh, on, visible, window)
+                        let (w, h) = row.size(c);
+                        self.console_adaptive_tile(key, w, h, on, visible, window)
                     } else {
                         let visible = super::loads(&seen, c, cols[lv]);
                         self.console_tile(key, sw, sh, on, visible, window)
@@ -536,8 +542,8 @@ impl CollectionView {
                 }
                 if shelf.cut() {
                     let c = shelf.keys.len();
-                    let more_w = adaptive.as_ref().map_or(sw, |row| row.width(c));
-                    let tile = super::shelves::more_tile(("cinema-more", si), level == lv && cols[lv] == c, shelf, more_w, sh);
+                    let (more_w, more_h) = adaptive.as_ref().map_or((sw, sh), |row| row.size(c));
+                    let tile = super::shelves::more_tile(("cinema-more", si), level == lv && cols[lv] == c, shelf, more_w, more_h);
                     line = line.child(tile.on_pads(super::shelf_click(level, &cols, lv, c)));
                 }
             }
@@ -611,9 +617,9 @@ impl CollectionView {
         let k = kit::scale();
         let level = self.tab_nav(tab).cinema.level.min(shelves.len());
         let adaptive = if let Some(shelf) = level.checked_sub(1).and_then(|si| shelves.get(si)) {
-            self.adaptive_row(&shelf.keys, geo.shelf_h, SHELF_GAP, view - 2. * side(view), shelf.cut().then_some(geo.shelf_h))
+            self.adaptive_row(&shelf.keys, geo.shelf_h, SHELF_GAP, view - 2. * side(view), shelf.cut())
         } else {
-            self.adaptive_row(&all, th, GAP, view - 2. * side(view), None)
+            self.adaptive_row(&all, th, GAP, view - 2. * side(view), false)
         };
         let nav = &mut self.tab_nav(tab).cinema;
         nav.fit(&shelves);

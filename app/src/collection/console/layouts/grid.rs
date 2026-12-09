@@ -67,12 +67,13 @@ impl Default for Nav {
     }
 }
 
-/// Every adaptive row has the same height, including the space for focus
-/// lift and title labels. Widths and row membership come from the actual
-/// cover ratios in the current (filtered, sorted) key order.
+/// Every adaptive row has the same maximum height, including the space for
+/// focus lift and title labels. Individual covers are sized in proportion
+/// to their shape, bottom-aligned, and packed by actual width in the current
+/// filtered, sorted key order.
 struct AdaptiveGeometry {
     packed: PackedRows,
-    tile_h: f32,
+    row_h: f32,
     gap: f32,
     line_h: f32,
     pad_y: f32,
@@ -92,7 +93,7 @@ struct GeometryKey {
     library: Weak<Library>,
     revision: u64,
     room: f32,
-    tile_h: f32,
+    row_h: f32,
     header: bool,
     titles: TileTitles,
 }
@@ -102,7 +103,7 @@ impl GeometryKey {
         Weak::ptr_eq(&self.library, &other.library)
             && self.revision == other.revision
             && self.room == other.room
-            && self.tile_h == other.tile_h
+            && self.row_h == other.row_h
             && self.header == other.header
             && self.titles == other.titles
     }
@@ -417,13 +418,13 @@ impl CollectionView {
         let vw = super::body_width(window);
         let taken = if panel { panel_width(vw) + SIDE } else { 0. } + if rail { RAIL } else { 0. };
         let room = (vw - 2. * SIDE - taken).max(1.);
-        let tile_h = self.console_adaptive_height();
+        let row_h = self.console_adaptive_height();
         let theme = look::theme();
         let key = GeometryKey {
             library: self.lib.as_ref().map_or_else(Weak::new, Arc::downgrade),
             revision: self.adaptive_layout_revision(),
             room,
-            tile_h,
+            row_h,
             header: theme.tiles.header,
             titles: theme.tiles.titles,
         };
@@ -435,11 +436,11 @@ impl CollectionView {
         // Focus Lift can grow the tile by 7% on each side. Leave that
         // space, including at the top of the scroll area; wide covers need
         // more horizontal room for their focus mark than portrait covers.
-        let gap = GAP.max(tile_h * 0.12);
-        let pad_y = (GAP / 2.).max(tile_h * 0.08 + 2.);
-        let line_h = tile_h + 2. * pad_y + label_room();
-        let packed = PackedRows::new(keys.iter().map(|key| self.adaptive_tile_width(key, tile_h)), room, gap);
-        let geometry = Rc::new(AdaptiveGeometry { packed, tile_h, gap, line_h, pad_y, room });
+        let gap = GAP.max(row_h * 0.12);
+        let pad_y = (GAP / 2.).max(row_h * 0.08 + 2.);
+        let line_h = row_h + 2. * pad_y + label_room();
+        let packed = PackedRows::new(keys.iter().map(|key| self.adaptive_tile_size(key, row_h, room)), room, gap, row_h);
+        let geometry = Rc::new(AdaptiveGeometry { packed, row_h, gap, line_h, pad_y, room });
         self.tab_nav(tab).grid.adaptive_cache = Some(AdaptiveCache { keys: keys.to_vec(), key, geometry: geometry.clone() });
         geometry
     }
@@ -478,7 +479,7 @@ impl CollectionView {
                     let goal = Goal::RevealRange {
                         start: tile.row as f32 * geo.line_h,
                         end: (tile.row + 1) as f32 * geo.line_h,
-                        margin: geo.tile_h * 0.35,
+                        margin: geo.row_h * 0.35,
                     };
                     let current = (-f32::from(nav.scroll.handle().offset().y) / f32::from(u(geo.line_h))).max(0.) as usize;
                     // Don't pass thousands of covers (and their lazy image
@@ -668,10 +669,12 @@ impl CollectionView {
                 .pt(u(geo.pad_y));
             for j in geo.packed.row(r) {
                 let key = &keys[j];
-                let w = geo.packed.tile(j).expect("packed tile").width;
+                let bounds = geo.packed.tile(j).expect("packed tile");
                 let on = grid_focus && j == index;
-                let tile = self.console_adaptive_tile(key, w, geo.tile_h, on, visible, window);
-                line = line.child(self.grid_tile_pointer(tile, tab, j, on));
+                let tile = self.console_adaptive_tile(key, bounds.width, bounds.height, on, visible, window);
+                // Keep each game's cover and its label at the common bottom
+                // baseline; the margin is outside the tile's hitbox/chrome.
+                line = line.child(self.grid_tile_pointer(tile, tab, j, on).mt(u(bounds.top)));
             }
             rows = rows.child(line);
         }
