@@ -9,6 +9,7 @@
 
 pub mod clients;
 pub mod commands;
+pub mod discover;
 pub mod downloads;
 pub mod emulators;
 pub mod epic;
@@ -38,6 +39,7 @@ use crate::ui::{glass, icon};
 pub enum Page {
     Collection,
     Downloads,
+    Discover,
     WineManager,
     Epic,
     Gog,
@@ -67,6 +69,7 @@ impl Page {
         match self {
             Page::Collection => tr!("Collection"),
             Page::Downloads => tr!("Downloads"),
+            Page::Discover => tr!("Discover"),
             Page::WineManager => tr!("Wine Manager"),
             Page::Epic => tr!("Epic Games"),
             // Brands: not translated.
@@ -90,6 +93,7 @@ impl Page {
         match self {
             Page::Collection => Icon::GridView,
             Page::Downloads => Icon::Download,
+            Page::Discover => Icon::Storefront,
             Page::WineManager => Icon::WineBar,
             Page::Epic => Icon::BrandEpicGames,
             Page::Gog => Icon::BrandGog,
@@ -113,6 +117,7 @@ impl Page {
         use heronite_platform::{supported, Feature};
         match self {
             Page::Collection | Page::Statistics | Page::Settings | Page::Steam => true,
+            Page::Discover => discover::enabled(),
             Page::Downloads => heronite_platform::features::any_store(),
             Page::Epic => supported(Feature::EpicStore),
             Page::Gog => supported(Feature::GogStore),
@@ -142,6 +147,7 @@ impl Page {
         match s {
             "collection" => Some(Page::Collection),
             "downloads" => Some(Page::Downloads),
+            "discover" => Some(Page::Discover),
             "wine" => Some(Page::WineManager),
             "epic" => Some(Page::Epic),
             "gog" => Some(Page::Gog),
@@ -200,6 +206,8 @@ pub enum PageEvent {
     /// Uninstall this game (`CollectionGame::key`) the way its context menu
     /// does; the page stays on screen under the dialog.
     Uninstall(String),
+    /// Discover routes a verified product, rechecking the current library.
+    DiscoverProduct(heronite_discover::Product),
     /// Settings → Appearance: the Focus list and the grid drawer go back to
     /// their default widths (kept in the Collection's `ui-state.json`).
     ResetPanelWidths,

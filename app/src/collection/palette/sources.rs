@@ -260,6 +260,7 @@ fn page_name_en(p: Page) -> &'static str {
     match p {
         Page::Collection => "collection",
         Page::Downloads => "downloads",
+        Page::Discover => "discover",
         Page::WineManager => "wine manager",
         Page::Epic => "epic games",
         Page::Gog => "gog",
@@ -311,6 +312,9 @@ pub(super) fn static_entries() -> Vec<Entry> {
         "",
         "itch itchio indie store account login butler api key loja conta entrar biblioteca",
     ));
+    if Page::Discover.available() {
+        v.push(page(Page::Discover, tr!("Experimental storefront"), "", "discover storefront wishlist"));
+    }
     v.push(page(Page::Steam, tr!("Your Steam library"), "", "steam valve store library import loja biblioteca importar"));
     v.push(page(Page::Xbox, tr!("Microsoft Store and PC Game Pass games"), "", "xbox microsoft store game pass gamepass loja jogos"));
     // On Windows the clients run as they are.

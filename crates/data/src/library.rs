@@ -567,6 +567,8 @@ pub struct Library {
     /// The boards in the order a game's rating is looked for (Settings →
     /// Metadata → Age rating, else the interface language's).
     pub age_order: Vec<RatingSystem>,
+    // The same read-only Steam account snapshot used by the Collection joins.
+    steam_owned: SteamOwnedFile,
     index: HashMap<String, usize>,
     files: Vec<PathBuf>,
     stamp: FileStamp,
@@ -855,10 +857,17 @@ impl Library {
             statuses,
             settings,
             age_order,
+            steam_owned: owned,
             index,
             files,
             stamp,
         })
+    }
+
+    /// Exact product from the last verified Steam library read. Family
+    /// shares, arbitrary metadata IDs and title similarity are not ownership.
+    pub fn owned_steam_product(&self, app_id: &str) -> Option<&crate::steam_owned::SteamOwnedGame> {
+        self.steam_owned.known().then(|| self.steam_owned.get(app_id)).flatten()
     }
 
     /// A game by its `runner_appName` key.
@@ -1057,6 +1066,29 @@ mod tests {
         assert!(lib.games.is_empty());
         assert_eq!(lib.statuses.len(), 9);
         assert!(!lib.changed_on_disk());
+    }
+
+    #[test]
+    fn exact_steam_ownership_snapshot_is_read_only_and_excludes_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let value = serde_json::json!({
+            "games": [
+                {"appId":"620","name":"Portal 2","installed":true},
+                {"appId":"621","name":"Portal 2 Deluxe","installed":false}
+            ],
+            "family": [{"appId":"622","name":"Portal 2","installed":true}],
+            "updatedAt":"2026-12-09T00:00:00Z"
+        });
+        json_store::write(&paths.steam_owned(), &value).unwrap();
+        let before = fs::read(paths.steam_owned()).unwrap();
+        let lib = Library::load(&paths).unwrap();
+        assert!(lib.owned_steam_product("620").unwrap().installed);
+        assert!(!lib.owned_steam_product("621").unwrap().installed);
+        assert!(lib.owned_steam_product("622").is_none());
+        assert!(lib.owned_steam_product("Portal 2").is_none());
+        assert_eq!(fs::read(paths.steam_owned()).unwrap(), before);
+        assert!(lib.games.is_empty());
     }
 
     #[test]

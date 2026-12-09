@@ -29,6 +29,7 @@ struct ExtNavItems {
 #[derive(Default)]
 pub struct Pages {
     downloads: Option<AnyView>,
+    discover: Option<AnyView>,
     wine: Option<AnyView>,
     epic: Option<AnyView>,
     gog: Option<AnyView>,
@@ -443,7 +444,8 @@ impl CollectionView {
                         None => Trailing::Meta(tr!("Idle").to_string(), false),
                     },
                     Page::Statistics => Trailing::Meta(meta.month.clone().unwrap_or_else(pending), false),
-                    Page::Epic
+                    Page::Discover
+                    | Page::Epic
                     | Page::Gog
                     | Page::Amazon
                     | Page::Itch
@@ -754,6 +756,11 @@ impl CollectionView {
             Page::Ea => set_client_shown::<pages::clients::EaKind>(&p.ea, false, cx),
             Page::Ubisoft => set_client_shown::<pages::clients::UbisoftKind>(&p.ubisoft, false, cx),
             Page::Rockstar => set_client_shown::<pages::clients::RockstarKind>(&p.rockstar, false, cx),
+            Page::Discover => {
+                if let Some(view) = p.discover.clone().and_then(|v| v.downcast::<pages::discover::DiscoverPage>().ok()) {
+                    view.update(cx, |p, cx| p.set_shown(false, cx));
+                }
+            }
             Page::Collection | Page::Epic | Page::Gog | Page::Amazon | Page::Itch | Page::Steam | Page::Xbox | Page::Ext(_) => {}
         }
     }
@@ -761,6 +768,11 @@ impl CollectionView {
     fn page_shown(&mut self, page: Page, cx: &mut Context<Self>) {
         let p = &self.pages;
         match page {
+            Page::Discover => {
+                if let Some(view) = p.discover.clone().and_then(|v| v.downcast::<pages::discover::DiscoverPage>().ok()) {
+                    view.update(cx, |p, cx| p.set_shown(true, cx));
+                }
+            }
             Page::WineManager => {
                 if let Some(v) = p.wine.clone().and_then(|v| v.downcast::<pages::wine_manager::WineManagerPage>().ok()) {
                     v.update(cx, |p, cx| p.set_shown(true, cx));
@@ -830,6 +842,7 @@ impl CollectionView {
         let slot_empty = match page {
             Page::Collection => return,
             Page::Downloads => self.pages.downloads.is_none(),
+            Page::Discover => self.pages.discover.is_none(),
             Page::WineManager => self.pages.wine.is_none(),
             Page::Epic => self.pages.epic.is_none(),
             Page::Gog => self.pages.gog.is_none(),
@@ -857,6 +870,13 @@ impl CollectionView {
         }
         match page {
             Page::Collection => {}
+            Page::Discover => {
+                let lib = self.lib.clone();
+                let v = cx.new(|cx| pages::discover::DiscoverPage::new(ctx, lib, window, cx));
+                self.pages.subs.push(cx.subscribe_in(&v, window, Self::on_page_event));
+                self.pages.hooks.insert(Page::Discover, crate::console::PadHook::new(&v));
+                self.pages.discover = Some(v.into());
+            }
             Page::Downloads => {
                 let v = cx.new(|cx| pages::downloads::DownloadsPage::new(ctx, window, cx));
                 self.pages.subs.push(cx.subscribe_in(&v, window, Self::on_page_event));
@@ -1000,7 +1020,7 @@ impl CollectionView {
         }
         let p = &self.pages;
         match page {
-            Page::Collection => {}
+            Page::Collection | Page::Discover => {}
             Page::Downloads => run::<pages::downloads::DownloadsPage>(&p.downloads, id, window, cx),
             Page::WineManager => run::<pages::wine_manager::WineManagerPage>(&p.wine, id, window, cx),
             Page::Epic => run::<pages::epic::EpicPage>(&p.epic, id, window, cx),
@@ -1030,6 +1050,12 @@ impl CollectionView {
         let p = &self.pages;
         match self.page {
             Page::Collection => false,
+            Page::Discover => self
+                .pages
+                .discover
+                .clone()
+                .and_then(|v| v.downcast::<pages::discover::DiscoverPage>().ok())
+                .is_some_and(|v| v.read(cx).modal()),
             Page::Downloads => modal::<pages::downloads::DownloadsPage>(&p.downloads, cx),
             Page::WineManager => modal::<pages::wine_manager::WineManagerPage>(&p.wine, cx),
             Page::Epic => modal::<pages::epic::EpicPage>(&p.epic, cx),
@@ -1089,6 +1115,12 @@ impl CollectionView {
         let p = &self.pages;
         let closed = match self.page {
             Page::Collection => return,
+            Page::Discover => self
+                .pages
+                .discover
+                .clone()
+                .and_then(|v| v.downcast::<pages::discover::DiscoverPage>().ok())
+                .is_some_and(|v| v.update(cx, |p, cx| p.back(cx))),
             Page::Downloads => close::<pages::downloads::DownloadsPage>(&p.downloads, window, cx),
             Page::WineManager => close::<pages::wine_manager::WineManagerPage>(&p.wine, window, cx),
             Page::Epic => close::<pages::epic::EpicPage>(&p.epic, window, cx),
@@ -1118,6 +1150,9 @@ impl CollectionView {
         self.pages.meta.loaded_at = None;
         self.sync_nav_meta(cx);
         self.offer_stats_library(cx);
+        if let Some(view) = self.pages.discover.clone().and_then(|v| v.downcast::<pages::discover::DiscoverPage>().ok()) {
+            view.update(cx, |p, cx| p.set_library(self.lib.clone(), cx));
+        }
         self.offer_settings_library(cx);
         self.mods_library_loaded(cx);
     }
@@ -1236,6 +1271,45 @@ impl CollectionView {
                     self.show_game(key, window, cx);
                 }
             }
+            PageEvent::DiscoverProduct(product) => {
+                use heronite_discover::Store;
+                if !pages::discover::enabled() {
+                    return;
+                }
+                match product.store {
+                    Store::Steam => {
+                        let owned = self.lib.as_ref().and_then(|lib| pages::discover::steam_owned(lib, &product.id));
+                        if let Some((key, installed, linked)) = owned {
+                            if !installed {
+                                if let Err(err) = self.runtime.install_with_steam(&product.id) {
+                                    self.report_launch_error(err, cx);
+                                }
+                            } else if linked {
+                                self.play_with_steam(&key, cx);
+                            } else if let Some(game) = self.lib.as_ref().and_then(|l| l.get(&key)).cloned() {
+                                self.show_game(&key, window, cx);
+                                self.primary_action_on(&game, cx);
+                            }
+                        } else {
+                            self.show_toast(tr!("Ownership could not be verified"), true, cx);
+                        }
+                    }
+                    Store::Gog => {
+                        if let Some(game) = self.lib.as_ref().and_then(|lib| pages::discover::gog_owned(lib, &product.id)).cloned() {
+                            self.show_game(&game.key, window, cx);
+                            if game.store_installed() {
+                                self.primary_action_on(&game, cx);
+                            } else {
+                                self.epic.pending = Some(super::epic::Request::Install { key: game.key.clone(), import: false });
+                                cx.notify();
+                            }
+                        } else {
+                            self.show_toast(tr!("Ownership could not be verified"), true, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             PageEvent::Uninstall(key) => self.uninstall_game(key, window, cx),
             PageEvent::ResetPanelWidths => self.reset_panel_widths(cx),
             PageEvent::AppearanceChanged => cx.notify(),
@@ -1247,6 +1321,7 @@ impl CollectionView {
     pub(super) fn render_page_view(&self) -> Option<AnyElement> {
         let view = match self.page {
             Page::Collection => return None,
+            Page::Discover => self.pages.discover.clone(),
             Page::Downloads => self.pages.downloads.clone(),
             Page::WineManager => self.pages.wine.clone(),
             Page::Epic => self.pages.epic.clone(),
@@ -1271,6 +1346,7 @@ impl CollectionView {
     pub(super) fn render_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = match self.page {
             Page::Collection => return None,
+            Page::Discover => self.pages.discover.clone(),
             Page::Downloads => self.pages.downloads.clone(),
             Page::WineManager => self.pages.wine.clone(),
             Page::Epic => self.pages.epic.clone(),

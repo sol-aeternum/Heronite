@@ -1,0 +1,561 @@
+//! Experimental storefront data. Never writes to the Collection or metadata cache.
+
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, time::Duration};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Store {
+    Steam,
+    Epic,
+    Gog,
+    Amazon,
+    Itch,
+    Xbox,
+    BattleNet,
+    Ea,
+    Ubisoft,
+    Rockstar,
+}
+
+impl Store {
+    pub const ALL: [Self; 10] = [
+        Self::Steam,
+        Self::Epic,
+        Self::Gog,
+        Self::Amazon,
+        Self::Itch,
+        Self::Xbox,
+        Self::BattleNet,
+        Self::Ea,
+        Self::Ubisoft,
+        Self::Rockstar,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Steam => "Steam",
+            Self::Epic => "Epic Games",
+            Self::Gog => "GOG",
+            Self::Amazon => "Amazon Games",
+            Self::Itch => "itch.io",
+            Self::Xbox => "Xbox / PC Game Pass",
+            Self::BattleNet => "Battle.net",
+            Self::Ea => "EA",
+            Self::Ubisoft => "Ubisoft",
+            Self::Rockstar => "Rockstar Games",
+        }
+    }
+    pub fn website(self) -> &'static str {
+        match self {
+            Self::Steam => "https://store.steampowered.com/",
+            Self::Epic => "https://store.epicgames.com/",
+            Self::Gog => "https://www.gog.com/",
+            Self::Amazon => "https://gaming.amazon.com/",
+            Self::Itch => "https://itch.io/games",
+            Self::Xbox => "https://www.xbox.com/en-AU/xbox-game-pass/pc-game-pass",
+            Self::BattleNet => "https://shop.battle.net/",
+            Self::Ea => "https://www.ea.com/games",
+            Self::Ubisoft => "https://store.ubisoft.com/",
+            Self::Rockstar => "https://store.rockstargames.com/",
+        }
+    }
+    pub fn capabilities(self) -> Capabilities {
+        Capabilities {
+            catalogue: matches!(self, Self::Steam | Self::Gog),
+            search: self == Self::Steam,
+            releases: matches!(self, Self::Steam | Self::Gog),
+            prices: self == Self::Steam,
+            popularity: false,
+            giveaways: false,
+            subscriptions: false,
+            handoff: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub catalogue: bool,
+    pub search: bool,
+    pub releases: bool,
+    pub popularity: bool,
+    pub prices: bool,
+    pub giveaways: bool,
+    pub subscriptions: bool,
+    pub handoff: bool,
+}
+
+/// Exact store product identity; never use a title as a join key.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Product {
+    pub store: Store,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Price {
+    pub currency: String,
+    pub initial: u64,
+    pub final_price: u64,
+    pub discount_percent: u64,
+    pub checked_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl Price {
+    pub fn fresh(&self, now: u64) -> bool {
+        now.saturating_sub(self.checked_at) < 3600 && self.checked_at <= now && self.expires_at.is_none_or(|expiry| expiry > now)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Game {
+    pub product: Product,
+    pub title: String,
+    pub description: String,
+    pub release: String,
+    pub upcoming: bool,
+    pub controllers: bool,
+    pub local_multiplayer: bool,
+    pub price: Option<Price>,
+    pub checked_at: Option<u64>,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub art_url: Option<String>,
+}
+
+impl Game {
+    pub fn url(&self) -> String {
+        if self.product.store == Store::Steam && self.product.id.parse::<u32>().is_ok() {
+            format!("https://store.steampowered.com/app/{}/?cc=au", self.product.id)
+        } else if self.product.store == Store::Gog {
+            self.slug
+                .as_deref()
+                .filter(|slug| valid_slug(slug))
+                .map_or_else(|| Store::Gog.website().into(), |slug| format!("https://www.gog.com/game/{slug}"))
+        } else {
+            self.product.store.website().into()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub disabled: BTreeSet<Store>,
+    pub connected_only: bool,
+    pub wishlist: BTreeSet<Product>,
+}
+
+impl Preferences {
+    pub fn visible(&self, store: Store, connected: bool) -> bool {
+        !self.disabled.contains(&store) && (!self.connected_only || connected)
+    }
+}
+
+pub trait Provider {
+    fn store(&self) -> Store;
+    fn capabilities(&self) -> Capabilities {
+        self.store().capabilities()
+    }
+    fn product(&self, id: &str, now: u64) -> Result<Game, String>;
+    fn search(&self, _query: &str) -> Result<Vec<Game>, String> {
+        Err("Search not supported".into())
+    }
+}
+
+// Honour the operating system's configured trust store (including
+// administrator-installed corporate CAs); never disable TLS validation.
+fn http_agent(timeout: u64) -> ureq::Agent {
+    use ureq::tls::{Certificate, RootCerts, TlsConfig};
+    let native = rustls_native_certs::load_native_certs();
+    let roots = if native.certs.is_empty() {
+        RootCerts::WebPki
+    } else {
+        RootCerts::from(native.certs.iter().map(|c| Certificate::from_der(c.as_ref()).to_owned()))
+    };
+    ureq::Agent::config_builder()
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
+        .timeout_global(Some(Duration::from_secs(timeout)))
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+pub struct Steam;
+
+impl Provider for Steam {
+    fn store(&self) -> Store {
+        Store::Steam
+    }
+    fn search(&self, query: &str) -> Result<Vec<Game>, String> {
+        if query.trim().is_empty() || query.chars().count() > 100 {
+            return Ok(Vec::new());
+        }
+        let agent = http_agent(12);
+        let mut response = agent
+            .get("https://store.steampowered.com/api/storesearch/")
+            .query("term", query)
+            .query("cc", "au")
+            .query("l", "english")
+            .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map_err(|e| e.to_string())?;
+        let bytes = response.body_mut().with_config().limit(512 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        parse_search(&body).ok_or_else(|| "No search response".into())
+    }
+
+    fn product(&self, id: &str, now: u64) -> Result<Game, String> {
+        if id.parse::<u32>().is_err() {
+            return Err("Invalid app ID".into());
+        }
+        let agent = http_agent(12);
+        let mut response = agent
+            .get("https://store.steampowered.com/api/appdetails")
+            .query("appids", id)
+            .query("cc", "au")
+            .query("l", "english")
+            .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map_err(|e| e.to_string())?;
+        let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        parse_steam(&body, id, now).ok_or_else(|| "No verified base-game listing".into())
+    }
+}
+
+/// Search is an index, not proof of base-game type or a live price. A
+/// listing is validated with appdetails when the user opens it.
+pub fn parse_search(body: &serde_json::Value) -> Option<Vec<Game>> {
+    let items = body["items"].as_array()?;
+    let mut ids = BTreeSet::new();
+    Some(
+        items
+            .iter()
+            .filter_map(|item| {
+                if item["type"].as_str()? != "app" {
+                    return None;
+                }
+                let id = u32::try_from(item["id"].as_u64()?).ok()?.to_string();
+                if !ids.insert(id.clone()) {
+                    return None;
+                }
+                Some(Game {
+                    product: Product { store: Store::Steam, id },
+                    title: item["name"].as_str()?.into(),
+                    description: String::new(),
+                    release: String::new(),
+                    upcoming: false,
+                    controllers: false,
+                    local_multiplayer: false,
+                    price: None,
+                    checked_at: None,
+                    slug: None,
+                    art_url: None,
+                })
+            })
+            .take(12)
+            .collect(),
+    )
+}
+
+pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
+    let result = body.get(id)?;
+    if result["success"].as_bool() != Some(true) {
+        return None;
+    }
+    let d = &result["data"];
+    if d["type"].as_str()? != "game" || d["steam_appid"].as_u64()?.to_string() != id {
+        return None;
+    }
+    let price = (|| {
+        let p = &d["price_overview"];
+        let currency = p["currency"].as_str()?;
+        if currency != "AUD" {
+            return None;
+        }
+        let initial = p["initial"].as_u64()?;
+        let final_price = p["final"].as_u64()?;
+        let discount_percent = p["discount_percent"].as_u64()?;
+        if final_price > initial || discount_percent > 100 {
+            return None;
+        }
+        Some(Price { currency: currency.into(), initial, final_price, discount_percent, checked_at: now, expires_at: None })
+    })();
+    let category = |ids: &[u64]| {
+        d["categories"].as_array().is_some_and(|categories| categories.iter().any(|c| c["id"].as_u64().is_some_and(|id| ids.contains(&id))))
+    };
+    Some(Game {
+        product: Product { store: Store::Steam, id: id.into() },
+        title: d["name"].as_str()?.into(),
+        // Short descriptions can contain markup; render as plain text, not HTML.
+        description: d["short_description"].as_str().unwrap_or("").into(),
+        release: d["release_date"]["date"].as_str().unwrap_or("").into(),
+        upcoming: d["release_date"]["coming_soon"].as_bool().unwrap_or(false),
+        controllers: category(&[18, 28]),
+        local_multiplayer: category(&[24, 37, 39]),
+        price,
+        checked_at: Some(now),
+        slug: None,
+        art_url: None,
+    })
+}
+
+/// Small explicitly curated starting set, not rankings or live offers.
+pub fn fixtures() -> Vec<Game> {
+    let mut games: Vec<Game> = [
+        ("1903340", "Clair Obscur: Expedition 33"),
+        ("620", "Portal 2"),
+        ("413150", "Stardew Valley"),
+        ("1145360", "Hades"),
+        ("105600", "Terraria"),
+        ("1245620", "ELDEN RING"),
+        ("1086940", "Baldur's Gate 3"),
+    ]
+    .into_iter()
+    .map(|(id, title)| fixture(Store::Steam, id, title, None))
+    .collect();
+    games.extend([
+        fixture(Store::Gog, "2125022825", "Clair Obscur: Expedition 33", Some("clair_obscur_expedition_33")),
+        fixture(Store::Gog, "1453375253", "Stardew Valley", Some("stardew_valley")),
+        fixture(Store::Gog, "1456460669", "Baldur's Gate 3", Some("baldurs_gate_iii")),
+    ]);
+    games
+}
+
+fn fixture(store: Store, id: &str, title: &str, slug: Option<&str>) -> Game {
+    Game {
+        product: Product { store, id: id.into() },
+        title: title.into(),
+        description: String::new(),
+        release: String::new(),
+        upcoming: false,
+        controllers: false,
+        local_multiplayer: false,
+        price: None,
+        checked_at: None,
+        slug: slug.map(str::to_owned),
+        art_url: None,
+    }
+}
+
+/// Pairs verified against GameDB's native-ID index and exact details, plus
+/// both stores' product contracts on 2026-12-09. Keep the products separate:
+/// the mapping is for a detail-page alternative, not ownership or DRM joins.
+/// Disco Elysium's indexed GOG record was a bundle and was rejected.
+pub fn alternative(product: &Product) -> Option<Product> {
+    const PAIRS: [(&str, &str); 3] = [("1903340", "2125022825"), ("413150", "1453375253"), ("1086940", "1456460669")];
+    PAIRS.into_iter().find_map(|(steam, gog)| match product.store {
+        Store::Steam if product.id == steam => Some(Product { store: Store::Gog, id: gog.into() }),
+        Store::Gog if product.id == gog => Some(Product { store: Store::Steam, id: steam.into() }),
+        _ => None,
+    })
+}
+
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 120 && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub struct Gog;
+
+impl Provider for Gog {
+    fn store(&self) -> Store {
+        Store::Gog
+    }
+    fn product(&self, id: &str, now: u64) -> Result<Game, String> {
+        if id.parse::<u64>().is_err() {
+            return Err("Invalid product ID".into());
+        }
+        let agent = http_agent(12);
+        let mut response = agent
+            .get(format!("https://api.gog.com/products/{id}"))
+            .query("expand", "description")
+            .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map_err(|e| e.to_string())?;
+        let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+        let body = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        parse_gog(&body, id, now).ok_or_else(|| "Not a verified GOG base game".into())
+    }
+}
+
+pub fn parse_gog(d: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
+    if d["id"].as_u64()?.to_string() != id || d["game_type"].as_str()? != "game" {
+        return None;
+    }
+    let slug = d["slug"].as_str().filter(|slug| valid_slug(slug))?;
+    let art_url = d["images"]["background"].as_str().and_then(|url| {
+        let url = format!("https:{}", url);
+        valid_gog_art(&url).then_some(url)
+    });
+    Some(Game {
+        product: Product { store: Store::Gog, id: id.into() },
+        title: d["title"].as_str()?.into(),
+        description: String::new(),
+        release: d["release_date"].as_str().unwrap_or("").into(),
+        upcoming: d["is_pre_order"].as_bool().unwrap_or(false),
+        controllers: false,
+        local_multiplayer: false,
+        price: None,
+        checked_at: Some(now),
+        slug: Some(slug.into()),
+        art_url,
+    })
+}
+
+fn valid_gog_art(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|u| u.split_once('/')) else { return false };
+    matches!(host, "images-1.gog-statics.com" | "images-2.gog-statics.com" | "images-3.gog-statics.com" | "images-4.gog-statics.com")
+        && path.strip_suffix(".jpg").is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub fn gog_artwork(url: &str) -> Result<Vec<u8>, String> {
+    if !valid_gog_art(url) {
+        return Err("Invalid GOG artwork URL".into());
+    }
+    download_art(url)
+}
+
+/// Header art for the same verified Steam ID. No arbitrary URL fetching.
+pub fn steam_artwork(url: &str, id: &str) -> Result<Vec<u8>, String> {
+    if id.parse::<u32>().is_err() || url != format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_hero.jpg") {
+        return Err("Invalid Steam artwork URL".into());
+    }
+    download_art(url)
+}
+
+fn download_art(url: &str) -> Result<Vec<u8>, String> {
+    let agent = http_agent(8);
+    agent
+        .get(url)
+        .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .and_then(|mut r| r.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec())
+        .map_err(|e| e.to_string())
+}
+
+/// Coordinates in the controller-first shelf grid. Empty rows are skipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShelfFocus {
+    pub row: usize,
+    pub column: usize,
+}
+
+impl ShelfFocus {
+    pub fn clamp(&mut self, lengths: &[usize]) {
+        if lengths.get(self.row).copied().unwrap_or(0) == 0 {
+            self.row = lengths.iter().position(|&n| n != 0).unwrap_or(0);
+        }
+        self.column = self.column.min(lengths.get(self.row).copied().unwrap_or(0).saturating_sub(1));
+    }
+    pub fn move_by(&mut self, lengths: &[usize], vertical: isize, horizontal: isize) {
+        self.clamp(lengths);
+        if vertical != 0 {
+            let mut next = self.row as isize + vertical.signum();
+            while next >= 0 && (next as usize) < lengths.len() {
+                if lengths[next as usize] != 0 {
+                    self.row = next as usize;
+                    break;
+                }
+                next += vertical.signum();
+            }
+        }
+        self.column = self.column.saturating_add_signed(horizontal);
+        self.clamp(lengths);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disabled_and_disconnected() {
+        let mut pref = Preferences::default();
+        assert!(Store::ALL.into_iter().all(|s| pref.visible(s, false)));
+        pref.disabled.insert(Store::Steam);
+        assert!(!pref.visible(Store::Steam, true));
+        pref.connected_only = true;
+        assert!(!pref.visible(Store::Gog, false));
+        assert!(pref.visible(Store::Gog, true));
+        assert!(!pref.visible(Store::Steam, true));
+    }
+
+    #[test]
+    fn identity_and_regional_price_validation() {
+        let mut raw = json!({"620":{"success":true,"data":{"type":"game","steam_appid":620,"name":"Portal 2","price_overview":{"currency":"AUD","initial":1000,"final":500,"discount_percent":50}}}});
+        let game = parse_steam(&raw, "620", 100).unwrap();
+        assert!(game.price.unwrap().fresh(200));
+        assert!(!parse_steam(&raw, "620", 100).unwrap().price.unwrap().fresh(3700));
+        raw["620"]["data"]["price_overview"]["currency"] = json!("USD");
+        assert!(parse_steam(&raw, "620", 100).unwrap().price.is_none());
+        raw["620"]["data"]["type"] = json!("dlc");
+        assert!(parse_steam(&raw, "620", 100).is_none());
+        raw["620"]["data"]["type"] = json!("game");
+        raw["620"]["data"]["steam_appid"] = json!(621);
+        assert!(parse_steam(&raw, "620", 100).is_none());
+        assert_ne!(Product { store: Store::Steam, id: "620".into() }, Product { store: Store::Gog, id: "620".into() });
+    }
+
+    #[test]
+    fn controller_focus_skips_empty_shelves_and_clamps() {
+        let mut focus = ShelfFocus { row: 0, column: 2 };
+        let lengths = [3, 0, 1, 4];
+        focus.move_by(&lengths, 1, 0);
+        assert_eq!(focus, ShelfFocus { row: 2, column: 0 });
+        focus.move_by(&lengths, 1, 0);
+        focus.move_by(&lengths, 0, 9);
+        assert_eq!(focus, ShelfFocus { row: 3, column: 3 });
+        focus.move_by(&lengths, -1, 0);
+        assert_eq!(focus, ShelfFocus { row: 2, column: 0 });
+        focus.clamp(&[2, 0, 0]);
+        assert_eq!(focus, ShelfFocus::default());
+    }
+
+    #[test]
+    fn search_never_accepts_prices_or_merges_editions() {
+        let result = json!({"items":[{"type":"app","id":1,"name":"Same","price":{"currency":"AUD","final":100}}, {"type":"app","id":2,"name":"Same"}, {"type":"bundle","id":3,"name":"Same"}, {"type":"app","id":1,"name":"Duplicate"}]});
+        let games = parse_search(&result).unwrap();
+        assert_eq!(games.len(), 2);
+        assert_ne!(games[0].product, games[1].product);
+        assert!(games.iter().all(|g| g.price.is_none() && g.checked_at.is_none()));
+    }
+
+    #[test]
+    fn gog_bundle_never_becomes_an_alternative() {
+        let mut raw = json!({"id":1497779763u64,"title":"Disco Elysium","game_type":"pack","slug":"disco_elysium_underrail"});
+        assert!(parse_gog(&raw, "1497779763", 1).is_none());
+        assert!(alternative(&Product { store: Store::Steam, id: "632470".into() }).is_none());
+        raw["game_type"] = json!("game");
+        assert!(parse_gog(&raw, "1497779763", 1).unwrap().price.is_none());
+        assert!(parse_gog(&raw, "1497779764", 1).is_none());
+        assert!(alternative(&Product { store: Store::Steam, id: "413150".into() })
+            .is_some_and(|p| p.store == Store::Gog && p.id == "1453375253"));
+    }
+
+    #[test]
+    fn expired_prices_never_display_as_current() {
+        let price =
+            Price { currency: "AUD".into(), initial: 100, final_price: 50, discount_percent: 50, checked_at: 20, expires_at: Some(30) };
+        assert!(price.fresh(29));
+        assert!(!price.fresh(30));
+        assert!(!price.fresh(19));
+    }
+
+    #[test]
+    #[ignore = "explicit live source contract check"]
+    fn steam_live_contract() {
+        let game = Steam.product("620", 100).unwrap();
+        assert_eq!(game.title, "Portal 2");
+        assert_eq!(game.product.id, "620");
+        assert!(game.price.is_none_or(|p| p.currency == "AUD"));
+    }
+
+    #[test]
+    fn fixtures_never_assert_prices_or_rankings() {
+        assert!(fixtures().iter().all(|g| g.price.is_none() && g.checked_at.is_none()));
+        assert!(Store::ALL.into_iter().all(|s| !s.capabilities().giveaways && !s.capabilities().popularity));
+    }
+}

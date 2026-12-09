@@ -3586,6 +3586,7 @@ dependencies = [
  "heronite-backup",
  "heronite-clients",
  "heronite-data",
+ "heronite-discover",
  "heronite-display",
  "heronite-emulation",
  "heronite-epic",
@@ -3736,6 +3737,16 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "unicode-normalization",
+]
+
+[[package]]
+name = "heronite-discover"
+version = "2.1.0"
+dependencies = [
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

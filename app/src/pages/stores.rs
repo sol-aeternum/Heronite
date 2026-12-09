@@ -36,12 +36,12 @@ const GROUPS: [(&str, &[Page]); 2] = [
 ];
 
 pub fn is_store_page(page: Page) -> bool {
-    PAGES.contains(&page)
+    PAGES.contains(&page) || (page == Page::Discover && page.available())
 }
 
 /// The store pages this system has, in [`PAGES`] order.
 pub fn shown() -> Vec<Page> {
-    PAGES.into_iter().filter(|p| p.available()).collect()
+    std::iter::once(Page::Discover).chain(PAGES).filter(|p| p.available()).collect()
 }
 
 /// Title of the store pages' list.
@@ -158,6 +158,26 @@ fn glance_of(page: Page, cx: &App) -> Glance {
     }
 }
 
+/// Connected account signals, without starting services or asking stores.
+pub(super) fn connected(page: Page, cx: &App) -> bool {
+    use heronite_clients::Account;
+    match page {
+        Page::Xbox => {
+            crate::services::xbox_library_started(cx).is_some_and(|s| s.read(cx).found.as_ref().is_some_and(|f| !f.games.is_empty()))
+        }
+        Page::BattleNet | Page::Ea | Page::Ubisoft | Page::Rockstar => {
+            let client = match page {
+                Page::BattleNet => Client::BattleNet,
+                Page::Ea => Client::Ea,
+                Page::Ubisoft => Client::Ubisoft,
+                _ => Client::Rockstar,
+            };
+            crate::services::clients_started(cx).is_some_and(|s| matches!(s.read(cx).state(client).account(), Account::SignedIn(_)))
+        }
+        _ => glance_of(page, cx).dot == Dot::On,
+    }
+}
+
 fn glances(cx: &App) -> Vec<Glance> {
     PAGES.iter().map(|p| glance_of(*p, cx)).collect()
 }
@@ -207,6 +227,20 @@ fn other_launchers<V: EventEmitter<PageEvent> + 'static>(cx: &mut Context<V>) ->
 fn nav<V: EventEmitter<PageEvent> + 'static>(active: Page, cx: &mut Context<V>) -> Div {
     let page = cx.entity().downgrade();
     let mut items: Vec<AnyElement> = vec![];
+    if Page::Discover.available() {
+        items.push(
+            side_nav::item(
+                "stores-nav-discover",
+                Page::Discover.icon(),
+                Page::Discover.title(),
+                tr!("Experimental storefront"),
+                Dot::Off,
+                active == Page::Discover,
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PageEvent::Navigate(Page::Discover))))
+            .into_any_element(),
+        );
+    }
     for (group, pages) in GROUPS {
         if !pages.iter().any(|p| p.available()) {
             continue;
