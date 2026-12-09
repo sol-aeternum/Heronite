@@ -104,7 +104,7 @@ The Windows files are not code-signed yet, so SmartScreen may warn about them: c
 - **Bulk edits:** change many games at once, with undo.
 - **Command palette:** <kbd>Ctrl</kbd> <kbd>K</kbd> opens any page, action, or game.
 - **Add any game:** programs, browser games, scripts, or ROM folders, with art from Steam, SteamGridDB, IGDB, and more.
-- **Experimental PC metadata:** opt-in, keyless PC metadata and artwork from IGDB via LizardByte GameDB, with verified store IDs where available.
+- **Experimental PC metadata:** opt-in, keyless PC metadata and artwork from IGDB via LizardByte GameDB, with verified store IDs where available. Run `heronite-rs backfill-native-metadata` to preview missing series on saved, verified Steam and GOG GameDB matches. Add `--refresh-dates` to include each matched edition's original release date. Close Heronite and repeat the command with `--apply` to save the displayed fields. To preview a copy, set `HERONITE_DATA_DIR` to its data folder. The preview can populate the GameDB detail cache.
 
 <table>
   <tr>

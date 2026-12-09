@@ -15,7 +15,7 @@ use crate::types::{release_year, MatchedBy, MetadataApplyArgs, MetadataCandidate
 use crate::util::{blank_metadata, clip, normalize_title, unique_names, unique_names12};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OwnId {
+pub(crate) enum OwnId {
     Steam(u32),
     Gog(u64),
 }
@@ -60,6 +60,31 @@ impl OwnId {
                 .and_then(|id| Self::from_parts("gog", id));
         }
         None
+    }
+
+    /// Only a library-owned store identity can certify an existing match. A
+    /// Steam page linked in metadata alone is not the game's identity.
+    pub(crate) fn for_backfill(md: &CollectionGameMetadata, overlay: Option<&LocalGameMeta>) -> Option<Self> {
+        if overlay.is_some_and(|m| m.app_name != md.app_name || m.runner != md.runner) {
+            return None;
+        }
+        let args = MetadataApplyArgs { app_name: md.app_name.clone(), runner: md.runner.clone(), ..Default::default() };
+        let own = Self::own(&args, overlay)?;
+        let store = match own {
+            Self::Steam(_) => "steam",
+            Self::Gog(_) => "gog",
+        };
+        if matches!(md.runner.as_str(), "steam" | "gog") && md.runner != store {
+            return None;
+        }
+        let runner_id = (md.runner == store).then_some(md.app_name.as_str());
+        let native_app = match own {
+            Self::Steam(_) => md.app_name.strip_prefix("steam_").or(runner_id),
+            Self::Gog(_) => runner_id,
+        };
+        let saved_steam = (store == "steam").then_some(md.steam_app_id.as_deref()).flatten();
+        let store_game_id = overlay.filter(|m| m.source == store).and_then(|m| m.store_game_id.as_deref());
+        [native_app, saved_steam, store_game_id].into_iter().flatten().all(|id| Self::from_parts(store, id) == Some(own)).then_some(own)
     }
 
     pub(super) fn cache_key(self) -> String {

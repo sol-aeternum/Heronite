@@ -12,6 +12,7 @@ mod bulk;
 mod counts;
 mod families;
 mod fetch;
+mod gamedb_backfill;
 mod gather;
 mod job_run;
 mod launchbox_art;
@@ -27,6 +28,7 @@ pub use attention::Attention;
 pub use bulk::AUTO_FILL_BATCH;
 pub use families::FamilyLack;
 pub use fetch::{is_sent_to_review, SentToReview};
+pub use gamedb_backfill::NativeGameDbChange;
 pub use review::{MatchUnavailable, Resolution, Resolved, SourceSearch};
 
 /// The `fetchError` of a game no source had.

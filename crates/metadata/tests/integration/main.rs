@@ -9,6 +9,7 @@ mod bulk_jobs;
 mod cover_families;
 mod gamedb;
 mod gamedb_art_refresh;
+mod gamedb_native_backfill;
 mod launchbox;
 mod libretro;
 mod pipeline;

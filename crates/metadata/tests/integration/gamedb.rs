@@ -1,6 +1,7 @@
 //! Exercise the opt-in source through the same preview, bulk merge and
 //! saved preferences used by the application.
 
+mod assassins_creed;
 mod performance;
 mod store_index;
 
