@@ -117,6 +117,26 @@ impl BucketCache {
         Some(self.remember(path.to_owned(), Some(stamp), expires, rows))
     }
 
+    /// An explicit cache-only lookup may use a stale snapshot. Keep its disk
+    /// stamp and expired deadline so normal online lookups still refresh it.
+    pub(super) fn offline(&mut self, path: &Path) -> Option<Arc<Bucket>> {
+        let stamp = DiskStamp::read(path)?;
+        if stamp.len > MAX_DISK_BYTES {
+            return None;
+        }
+        if let Some(entry) = self.take(path) {
+            if entry.stamp == Some(stamp) {
+                let rows = Arc::clone(&entry.rows);
+                self.entries.push_back(entry);
+                return Some(rows);
+            }
+            self.bytes -= entry.bytes;
+        }
+        let rows = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let expires = Instant::now() + stamp.remaining().unwrap_or_default();
+        Some(self.remember(path.to_owned(), Some(stamp), expires, rows))
+    }
+
     /// A successful network response is fresh even if writing the disk cache
     /// failed. Remember the observed stamp so a later replacement is seen.
     pub(super) fn fetched(&mut self, path: PathBuf, rows: Bucket) -> Arc<Bucket> {

@@ -49,6 +49,10 @@ fn main() {
     // `ext new|check|pack|list ...`: an extension author's tools, headless.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "fill-emulated-series") {
+            heronite_platform::process::attach_parent_console();
+            std::process::exit(system::cli::fill_emulated_series::run(&args[1..]));
+        }
         if system::cli::wants_ext_command(&args) {
             heronite_platform::process::attach_parent_console();
             std::process::exit(system::cli::run_ext_command(&args[1..]));

@@ -19,6 +19,7 @@ mod launchbox_art;
 mod picture_sizes;
 mod record_edits;
 mod review;
+mod rom_series;
 mod source_settings;
 mod store_media;
 mod tag_fill;
@@ -30,6 +31,7 @@ pub use families::FamilyLack;
 pub use fetch::{is_sent_to_review, SentToReview};
 pub use gamedb_backfill::NativeGameDbChange;
 pub use review::{MatchUnavailable, Resolution, Resolved, SourceSearch};
+pub use rom_series::{RomSeriesOptions, RomSeriesReport};
 
 /// The `fetchError` of a game no source had.
 const NO_DATA: &str = "No metadata sources returned data";

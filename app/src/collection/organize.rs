@@ -16,7 +16,9 @@ use heronite_launch::emulators::{UserEmulator, UserEmulatorProfile};
 use heronite_launch::settings::GlobalSettings;
 use heronite_launch::steam::SteamLocator;
 use heronite_launch::SystemProbe;
-use heronite_metadata::platforms::{by_id, by_name, resolve, Platform};
+use heronite_metadata::platforms::{
+    by_id, by_name, resolve, rom_file, rom_series_extension_system, Platform, GAME_BOY as GB, GAME_BOY_COLOR as GBC,
+};
 
 pub(super) fn game_extras(lib: &Library, paths: &DataPaths, cache: &Path) -> GameExtras {
     let added = heronite_data::added::sync(paths, &lib.games);
@@ -48,6 +50,16 @@ pub(crate) fn system_extras(lib: &Library) -> GameExtras {
     extras
 }
 
+/// Systems independently corroborated by local emulator or ROM information.
+pub(crate) fn rom_series_systems(lib: &Library) -> HashMap<String, String> {
+    let systems = Systems::load(&lib.paths);
+    lib.games
+        .iter()
+        .filter(|g| g.launch_kind.as_deref() == Some("emulator"))
+        .filter_map(|g| Some((g.key.clone(), systems.rom_series_system(g.meta.as_deref()?)?)))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedSystem {
     id: String,
@@ -64,11 +76,25 @@ impl ResolvedSystem {
     }
 }
 
+struct ProfileSystem {
+    display: ResolvedSystem,
+    /// Enrichment distinguishes a dedicated Color profile from the catalog's
+    /// combined GB/Color profiles. The ordinary Collection display groups them.
+    game_boy: GameBoySupport,
+}
+
+enum GameBoySupport {
+    Other,
+    Monochrome,
+    Color,
+    Combined,
+}
+
 /// Catalog spellings and the systems of configured profiles, indexed by
 /// emulator instance and profile id (different instances can share profile ids).
 struct Systems {
     names: HashMap<String, String>,
-    profiles: HashMap<String, HashMap<String, ResolvedSystem>>,
+    profiles: HashMap<String, HashMap<String, ProfileSystem>>,
 }
 
 impl Systems {
@@ -113,20 +139,35 @@ impl Systems {
         Some(ResolvedSystem::new(id, name))
     }
 
-    fn profile_system(&self, emulator: &UserEmulator, profile: &UserEmulatorProfile) -> Option<ResolvedSystem> {
-        // Like the import template, fill unset fields from this profile's
-        // exact catalog definition, if it has one.
+    fn profile_system(&self, emulator: &UserEmulator, profile: &UserEmulatorProfile) -> Option<ProfileSystem> {
         let template = resolve_template(emulator, profile);
-        if let Some(id) = concrete_id(template.platform_id.as_deref()) {
-            return self.recognized(id).or_else(|| {
-                // An opaque id is informative only with its own configured
-                // name, not the unrelated catalog default's label.
+        let id = concrete_id(template.platform_id.as_deref());
+        let display = if let Some(id) = id {
+            self.recognized(id).or_else(|| {
+                // An opaque id needs its own label, never a catalog default's.
                 let name = profile.platform_name.as_deref()?.trim();
                 (!name.is_empty()).then(|| ResolvedSystem::new(id, name))
-            });
-        }
-        // Older hand-made profiles can have a recognised name but no platform id.
-        template.platform_name.as_deref().and_then(by_name).map(|p| self.platform_system(p))
+            })?
+        } else {
+            template.platform_name.as_deref().and_then(by_name).map(|p| self.platform_system(p))?
+        };
+        let ext = |s: &str| template.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(s));
+        let color_name = template.platform_name.as_deref().is_some_and(|s| {
+            let name = heronite_metadata::platforms::normalize(s);
+            matches!(name.as_str(), "gameboycolor" | "nintendogameboycolor")
+        });
+        let game_boy = if id == Some(GBC) || (id.is_none() && color_name) {
+            GameBoySupport::Color
+        } else if display.id == GB && ext("gb") {
+            if ext("gbc") {
+                GameBoySupport::Combined
+            } else {
+                GameBoySupport::Monochrome
+            }
+        } else {
+            GameBoySupport::Other
+        };
+        Some(ProfileSystem { display, game_boy })
     }
 
     fn add_game(&self, g: &CollectionGame, extras: &mut GameExtras) {
@@ -139,15 +180,63 @@ impl Systems {
         extras.system_ids.insert(g.key.clone(), system.id);
     }
 
+    fn linked_system(&self, meta: &LocalGameMeta) -> Option<&ProfileSystem> {
+        self.profiles.get(meta.emulator_id.as_deref()?)?.get(meta.emulator_profile_id.as_deref()?)
+    }
+
+    fn rom_series_system(&self, meta: &LocalGameMeta) -> Option<String> {
+        let snapshot = concrete_id(meta.platform_id.as_deref());
+        let file = rom_file(meta);
+        let from_file = file.as_deref().and_then(rom_series_extension_system);
+        let linked = self.linked_system(meta);
+
+        let system = if let Some(profile) = linked {
+            let id = match profile.game_boy {
+                GameBoySupport::Combined => match from_file {
+                    Some(id @ (GBC | GB)) => id,
+                    _ => return None,
+                },
+                GameBoySupport::Color => GBC,
+                GameBoySupport::Monochrome | GameBoySupport::Other => profile.display.id.as_str(),
+            };
+            // Imports through the combined template saved its family id for
+            // both kinds of cartridge. Only this exact profile can refine it.
+            if snapshot.is_some_and(|s| s != id && !(s == GB && matches!(profile.game_boy, GameBoySupport::Combined))) {
+                return None;
+            }
+            id
+        } else if let Some(id) = snapshot {
+            if id == GBC && from_file != Some(GBC) {
+                return None;
+            }
+            id
+        } else if let Some(id) = from_file {
+            id
+        } else {
+            // Local evidence only: a LaunchBox-derived record platform cannot
+            // corroborate the very same LaunchBox match.
+            resolve(meta, &[])?.id
+        };
+        // A saved Game Boy id or a folder called "gbc" can both describe
+        // the combined family. An orphaned archive has no cartridge suffix
+        // to distinguish it. A dedicated linked monochrome profile can.
+        if system == GB && from_file != Some(GB) && !linked.is_some_and(|p| matches!(p.game_boy, GameBoySupport::Monochrome)) {
+            return None;
+        }
+        if (system != GBC && self.recognized(system).is_none()) || from_file.is_some_and(|id| id != system) {
+            return None;
+        }
+        Some(system.to_owned())
+    }
+
     /// Recognised import snapshots keep their system. An unresolved snapshot
     /// follows its exact profile, else the conservative ROM/record resolver.
     fn system_of(&self, meta: &LocalGameMeta, record: &[String]) -> ResolvedSystem {
         if let Some(system) = concrete_id(meta.platform_id.as_deref()).and_then(|id| self.recognized(id)) {
             return system;
         }
-        let linked = meta.emulator_id.as_deref().zip(meta.emulator_profile_id.as_deref()).and_then(|(e, p)| self.profiles.get(e)?.get(p));
-        if let Some(system) = linked {
-            return system.clone();
+        if let Some(system) = self.linked_system(meta) {
+            return system.display.clone();
         }
         resolve(meta, record).map_or_else(ResolvedSystem::other, |p| self.platform_system(p))
     }
@@ -306,6 +395,18 @@ mod tests {
         // The catalog id is not a user profile id and must not select it.
         meta.emulator_profile_id = Some("wii".into());
         assert_eq!(systems.system_of(&meta, &record), ResolvedSystem::new("sega_saturn", "Sega Saturn"));
+    }
+
+    #[test]
+    fn rom_series_uses_independent_local_evidence() {
+        let systems = Systems::new(vec![player("one", vec![profile("p", Some("sony_playstation"), "PlayStation")])]);
+        let unknown = rom("other", "/roms/example.chd");
+        assert_eq!(systems.system_of(&unknown, &["PlayStation".into()]).id, "sony_playstation");
+        assert_eq!(systems.rom_series_system(&unknown), None);
+        assert_eq!(systems.rom_series_system(&rom("unknown-machine", "/roms/example.gba")), None);
+        let conflict = linked_rom(Some("sega_saturn"), "/roms/example.chd", Some("one"), Some("p"));
+        assert_eq!(systems.rom_series_system(&conflict), None);
+        assert_eq!(systems.rom_series_system(&rom("other", "/roms/example.gbc")).as_deref(), Some("nintendo_gameboycolor"));
     }
 
     #[test]
@@ -519,3 +620,6 @@ mod tests {
         reload("other", "Other");
     }
 }
+
+#[cfg(test)]
+mod rom_series_tests;

@@ -5,6 +5,8 @@
 //! place in the order, its box art in the cover family of its shape (ahead
 //! of SteamGridDB's made-up art) and in the Covers dialog, removal.
 
+mod rom_series;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;

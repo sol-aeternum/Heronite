@@ -51,6 +51,8 @@ use std::path::{Path, PathBuf};
 
 use heronite_data::clients::Client;
 
+pub(crate) mod fill_emulated_series;
+
 /// Runners Heroic's protocol accepts; we also know `zoom`.
 pub const RUNNERS: [&str; 6] = ["legendary", "gog", "nile", "itch", "sideload", "zoom"];
 
@@ -186,6 +188,8 @@ Usage:
   heronite-rs ext check <dir>         read an extension folder as an install does, and list what it asks for
   heronite-rs ext pack <dir> [<out-dir>]
                                       pack it to <out-dir>/<id>-<version>.heronite-ext (the same bytes each time)
+  heronite-rs fill-emulated-series [--limit N] [--system ID] [--after KEY] [--offline] [--apply]
+                                      preview or fill missing series for confirmed LaunchBox games
   heronite-rs ext list <out-dir> <ext-dir>... [--name <list name>]
                                       build a list of extensions on this computer to add in Settings
   -h, --help                          this text

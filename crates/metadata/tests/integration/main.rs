@@ -15,6 +15,7 @@ mod libretro;
 mod pipeline;
 mod protondb;
 mod review;
+mod rom_series_sample;
 mod sources;
 mod steam_link;
 mod steam_tags;

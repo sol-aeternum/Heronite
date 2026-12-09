@@ -346,11 +346,26 @@ pub fn by_id(id: &str) -> Option<&'static Platform> {
     PLATFORMS.iter().find(|p| p.id == id)
 }
 
+/// GameDB distinguishes the two cartridges grouped under Game Boy in the
+/// legacy emulator catalog.
+pub const GAME_BOY: &str = "nintendo_gameboy";
+pub const GAME_BOY_COLOR: &str = "nintendo_gameboycolor";
+
+/// ROM enrichment requires the specific system, including the Color suffix.
+pub fn rom_series_extension_system(file: &str) -> Option<&'static str> {
+    let ext = Path::new(file).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("gbc") {
+        Some(GAME_BOY_COLOR)
+    } else {
+        by_extension(ext).map(|p| p.id)
+    }
+}
+
 /// LaunchBox platforms compatible with a resolved system ID. A profile can
 /// distinguish Game Boy Color even though the catalog groups it with Game Boy.
 pub(crate) fn launchbox_platforms_for_system(system_id: &str) -> &'static [&'static str] {
     match system_id {
-        "nintendo_gameboycolor" => &["Nintendo Game Boy Color"],
+        GAME_BOY_COLOR => &["Nintendo Game Boy Color"],
         _ => by_id(system_id).map_or(&[], |p| p.names_in(Database::LaunchBox)),
     }
 }
