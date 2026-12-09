@@ -95,6 +95,18 @@ fn path_of(dir: &Path, key: &ThumbKey) -> PathBuf {
     dir.join(format!("{}.{EXT}", key.0))
 }
 
+/// A URL thumb can outlive its original in the download cache. When both
+/// exist, an original replaced since the thumb was written needs a new fit.
+pub(crate) fn older_than_original(dir: &Path, key: &ThumbKey, original: &Path) -> bool {
+    let mtime = |p: &Path| p.metadata()?.modified();
+    mtime(original).and_then(|src| mtime(&path_of(dir, key)).map(|thumb| src > thumb)).unwrap_or(false)
+}
+
+/// Discard a derived thumb after its source was replaced at the same URL.
+pub fn discard(dir: &Path, key: &ThumbKey) {
+    let _ = std::fs::remove_file(path_of(dir, key));
+}
+
 /// Try to load a cached thumb. Any problem (missing, truncated, corrupt) is a miss.
 pub fn read(dir: &Path, key: &ThumbKey) -> Option<Decoded> {
     let path = path_of(dir, key);

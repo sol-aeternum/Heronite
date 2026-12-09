@@ -1168,6 +1168,13 @@ entered from ☰ › Console mode or the palette,
 remembered across restarts (`ui-state.json` `consoleMode`). The desktop look must not change: every page and dialog
 keeps its desktop render and, when `crate::console::active()`, returns its console layout instead
 (`render_console`, usually in a child module `console.rs`) and implements `console::PadTarget` (`on_pad` + `hints`).
+
+Console mode → Appearance has an optional **Show cartridge/disc artwork alongside logos** setting.
+It starts off and applies across themes. For an emulated game with a confirmed LaunchBox match,
+the prominent title slot can show the chosen logo in front of its cartridge or disc. The regular
+logo stays visible during lookup and when the catalog has no suitable transparent artwork.
+Turning the setting on works with existing matches. It requires an installed LaunchBox database.
+
 - Input: `console::input` reads controllers on a thread that only runs in console mode (presses only count while the
   window is focused): gilrs on Linux, SDL on Windows (`heronite_platform::controllers`, one thread shared by every
   listener); both feed the same `Translator` (repeats, stick and trigger thresholds). The keyboard maps to the same

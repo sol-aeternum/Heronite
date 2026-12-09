@@ -2,6 +2,11 @@
 //! rasters on worker threads, turns them into GPUI textures on the UI
 //! thread, and keeps a bounded LRU so GPU memory tracks what is on screen.
 
+mod logos;
+mod physical;
+
+pub(crate) use logos::{logo_chain, LogoSources};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +21,12 @@ pub type OriginalSize = (ImageRef, (u32, u32));
 
 /// A finished load: texture id, request generation, result, optional original
 /// image dimensions (adaptive cover requests only).
-pub type Loaded = (SharedString, u64, Result<Arc<Decoded>, ImageError>, Option<OriginalSize>);
+pub type TextureLoad = (SharedString, u64, Result<Arc<Decoded>, ImageError>, Option<OriginalSize>);
+
+pub enum Loaded {
+    Texture(TextureLoad),
+    PhysicalSourcesChanged { id: SharedString, generation: u64 },
+}
 
 /// The original bytes are either a local image or the download already kept
 /// by the loader. This never downloads anything or reads a resized thumb.
@@ -47,27 +57,13 @@ pub fn to_chain(chain: &[heronite_data::ImageRef]) -> Vec<heronite_images::Image
         .collect()
 }
 
-/// File Steam keeps a game's logo in, inside its library cache folder.
-const STEAM_LOGO_FILE: &str = "logo.png";
-
-/// The loader's chain of a game's logo sources. Steam's cache folders are
-/// searched by the loader's worker (its folders are hashed), never here.
-pub fn logo_chain(sources: &[heronite_data::console_art::LogoSource]) -> Vec<heronite_images::ImageRef> {
-    use heronite_data::console_art::LogoSource;
-    sources
-        .iter()
-        .map(|s| match s {
-            LogoSource::Url(u) => heronite_images::ImageRef::Url(u.clone()),
-            LogoSource::File(p) => heronite_images::ImageRef::File(p.clone()),
-            LogoSource::SteamCache(dir) => heronite_images::ImageRef::Find { dir: dir.clone(), name: STEAM_LOGO_FILE.into() },
-        })
-        .collect()
-}
-
 /// Pixel bytes the ready textures may hold, besides the window-sized kinds
 /// of [`KEEP_LATEST`]. Each one also has a copy in the GPU atlas, so the real
 /// cost is about twice this.
 const BUDGET_BYTES: usize = 48 << 20;
+/// Missing ordinary logos are cheap to remember across source-chain evictions.
+/// A long browse through unsupported games must not grow this list indefinitely.
+const MAX_FAILED_LOGOS: usize = 4096;
 
 /// Window-sized kinds (stage, glass backdrop) keep only the current texture
 /// and the previous one (shown while the next loads), whatever the budget.
@@ -88,6 +84,7 @@ fn kept_by_count(id: &str) -> bool {
 
 pub struct ImageStore {
     loader: Loader,
+    physical: physical::PhysicalLogos,
     tx: UnboundedSender<Loaded>,
     ready: HashMap<SharedString, (Arc<RenderImage>, usize)>,
     /// Least recently used first.
@@ -98,6 +95,7 @@ pub struct ImageStore {
     pending: HashMap<SharedString, u64>,
     next_gen: u64,
     failed: HashSet<SharedString>,
+    failed_logos: VecDeque<SharedString>,
     evicted: Vec<Arc<RenderImage>>,
     /// When each ready texture was last asked for.
     used: HashMap<SharedString, Instant>,
@@ -110,6 +108,7 @@ impl ImageStore {
         let (tx, rx) = unbounded();
         let store = Self {
             loader,
+            physical: Default::default(),
             tx,
             ready: HashMap::new(),
             order: VecDeque::new(),
@@ -117,6 +116,7 @@ impl ImageStore {
             pending: HashMap::new(),
             next_gen: 0,
             failed: HashSet::new(),
+            failed_logos: VecDeque::new(),
             evicted: Vec::new(),
             used: HashMap::new(),
         };
@@ -152,6 +152,21 @@ impl ImageStore {
         self.request(id, chain, width, height, Variant::Fit { ink: None }, priority, Some(known))
     }
 
+    fn ready_image(&mut self, id: &SharedString) -> Option<Arc<RenderImage>> {
+        if let Some((img, _)) = self.ready.get(id) {
+            self.used.insert(id.clone(), Instant::now());
+            if self.order.back() != Some(id) {
+                if let Some(pos) = self.order.iter().position(|k| k == id) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(id.clone());
+            }
+            Some(img.clone())
+        } else {
+            None
+        }
+    }
+
     fn request(
         &mut self,
         id: &SharedString,
@@ -162,22 +177,15 @@ impl ImageStore {
         priority: i32,
         original: Option<Option<OriginalSize>>,
     ) -> Option<Arc<RenderImage>> {
-        if let Some((img, _)) = self.ready.get(id) {
-            self.used.insert(id.clone(), Instant::now());
-            if self.order.back() != Some(id) {
-                if let Some(pos) = self.order.iter().position(|k| k == id) {
-                    self.order.remove(pos);
-                }
-                self.order.push_back(id.clone());
-            }
-            return Some(img.clone());
+        if let Some(img) = self.ready_image(id) {
+            return Some(img);
         }
         if self.pending.contains_key(id) || self.failed.contains(id) {
             return None;
         }
         let chain = chain();
         if chain.is_empty() {
-            self.failed.insert(id.clone());
+            self.remember_failure(id.clone());
             return None;
         }
         self.next_gen += 1;
@@ -202,11 +210,11 @@ impl ImageStore {
                     size = Some((source, dimensions));
                     decoded
                 });
-                let _ = tx.unbounded_send((key, generation, res, size));
+                let _ = tx.unbounded_send(Loaded::Texture((key, generation, res, size)));
             });
         } else {
             self.loader.submit(request, move |res| {
-                let _ = tx.unbounded_send((key, generation, res, None));
+                let _ = tx.unbounded_send(Loaded::Texture((key, generation, res, None)));
             });
         }
         None
@@ -218,7 +226,14 @@ impl ImageStore {
 
     /// Returns the adaptive measurement only for a current, successful
     /// request. Invalidated in-flight art cannot restore stale dimensions.
-    pub fn on_loaded_with_original(&mut self, (id, generation, res, original): Loaded) -> Option<(SharedString, OriginalSize)> {
+    pub fn on_loaded_with_original(&mut self, loaded: Loaded) -> Option<(SharedString, OriginalSize)> {
+        let (id, generation, res, original) = match loaded {
+            Loaded::Texture(texture) => texture,
+            Loaded::PhysicalSourcesChanged { id, generation } => {
+                self.physical_sources_changed(&id, generation);
+                return None;
+            }
+        };
         log::debug!("image loaded {id}: {}", if res.is_ok() { "ok" } else { "err" });
         if self.pending.get(&id) != Some(&generation) {
             return None;
@@ -238,13 +253,34 @@ impl ImageStore {
                 self.bytes += size;
                 self.used.insert(id.clone(), Instant::now());
                 self.order.push_back(id.clone());
+                if self.physical.entries_contain(&id) {
+                    self.bound_physical_textures();
+                }
                 self.evict();
                 original.map(|size| (id, size))
             }
             Err(err) => {
                 log::debug!("image {id}: {err}");
-                self.failed.insert(id);
+                if self.physical.entries_contain(&id) {
+                    self.remove(&id);
+                    self.order.retain(|item| item != &id);
+                }
+                self.remember_failure(id);
                 None
+            }
+        }
+    }
+
+    fn remember_failure(&mut self, id: SharedString) {
+        if !self.failed.insert(id.clone()) {
+            return;
+        }
+        // Derived logos have an independent, smaller bound.
+        if id.starts_with("l:") && !self.physical.entries_contain(&id) {
+            self.failed_logos.push_back(id);
+            if self.failed_logos.len() > MAX_FAILED_LOGOS {
+                let oldest = self.failed_logos.pop_front().expect("over capacity");
+                self.failed.remove(&oldest);
             }
         }
     }
@@ -321,7 +357,9 @@ impl ImageStore {
         self.used.retain(|k, _| !hit(k));
         self.order.retain(|k| !hit(k));
         self.failed.retain(|k| !hit(k));
+        self.failed_logos.retain(|k| !hit(k));
         self.pending.retain(|k, _| !hit(k));
+        self.physical.forget(hit);
     }
 
     /// Every source of `id` failed: there is no image to wait for.
@@ -332,6 +370,8 @@ impl ImageStore {
     /// Forgets the failed loads so they are tried again (e.g. after the library changed on disk).
     pub fn clear_failed(&mut self) {
         self.failed.clear();
+        self.failed_logos.clear();
+        self.refresh_physical_logos();
     }
 }
 
@@ -358,7 +398,7 @@ mod tests {
         s.next_gen += 1;
         let generation = s.next_gen;
         s.pending.insert(id.into(), generation);
-        s.on_loaded((id.into(), generation, Ok(Arc::new(decoded)), None));
+        s.on_loaded(Loaded::Texture((id.into(), generation, Ok(Arc::new(decoded)), None)));
         // Not on screen (unless a test says so).
         s.used.insert(id.into(), Instant::now() - IN_USE * 2);
     }
@@ -374,7 +414,7 @@ mod tests {
         let id = "ac:sideload_test:23x34".into();
         store.get_or_request_original(&id, || vec![missing, original.clone()], 23, 34, 1, None);
         let item = futures::executor::block_on(rx.next()).unwrap();
-        assert_eq!(item.3, Some((original.clone(), (701, 503))));
+        assert!(matches!(&item, Loaded::Texture((_, _, _, Some((source, (701, 503))))) if source == &original));
         assert_eq!(store.on_loaded_with_original(item), Some((id.clone(), (original.clone(), (701, 503)))));
 
         let id = "ac:sideload_test:42x42".into();
@@ -425,6 +465,24 @@ mod tests {
         }
         assert!(!s.ready.contains_key("q:0:266x266") && s.ready.contains_key("c:199:400x600"));
         assert!(s.ready.contains_key("g:c:3456x1440:30"));
+    }
+
+    #[test]
+    fn missing_ordinary_logos_outlive_the_chain_cache_and_remain_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _rx) = store(dir.path());
+        let variant = Variant::Fit { ink: None };
+        let first = SharedString::from("l:0:1:8x8");
+        for n in 0..MAX_FAILED_LOGOS {
+            let id = format!("l:{n}:1:8x8").into();
+            s.get_or_request(&id, Vec::new, 8, 8, variant, 1);
+        }
+        assert!(s.is_failed(&first));
+        assert!(s.get_or_request(&first, || panic!("retried a known miss"), 8, 8, variant, 1).is_none());
+        s.get_or_request(&"l:another:1:8x8".into(), Vec::new, 8, 8, variant, 1);
+        assert_eq!(s.failed.len(), MAX_FAILED_LOGOS);
+        assert_eq!(s.failed_logos.len(), MAX_FAILED_LOGOS);
+        assert!(!s.is_failed(&first));
     }
 
     #[test]

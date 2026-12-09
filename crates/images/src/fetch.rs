@@ -60,6 +60,23 @@ pub(crate) fn url_bytes(url: &str, opts: &Opts) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Replace a corrupt downloaded original only after the replacement decodes.
+/// Several display sizes can notice the same corruption concurrently.
+pub(crate) fn repair_url(url: &str, observed: &str, opts: &Opts) -> Result<()> {
+    if !opts.allow_network || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ImageError::Http("cannot refresh image URL".into()));
+    }
+    let path = cache_path(&opts.images_cache_dir, url);
+    let lock = url_lock(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::thumbs::source_identity(&crate::ImageRef::File(path.clone())).is_some_and(|current| current != observed) {
+        return Ok(());
+    }
+    let bytes = download(url, opts)?;
+    crate::validate_image(&bytes)?;
+    write_atomic(&path, &bytes)
+}
+
 /// Reads a cache entry; an entry that is not an image (HTML error page, empty
 /// or truncated file) is deleted so it can be re-downloaded.
 fn read_valid_cache(path: &Path) -> Option<Vec<u8>> {
@@ -228,6 +245,58 @@ mod tests {
 
         // second read is a pure cache hit (server is gone)
         assert_eq!(url_bytes(&ok, &opts).unwrap(), png);
+    }
+
+    #[test]
+    fn physical_logo_repairs_corrupt_cached_url_after_validating_the_replacement() {
+        use crate::{compose_physical_logo, Decoded, ImageRef};
+        let image = image::RgbaImage::from_fn(40, 34, |x, y| image::Rgba([10, 20, 90, if x > 1 && y > 1 { 255 } else { 0 }]));
+        let mut png = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let (base, server) = serve(vec![("/disc", 200, "image/png", png.clone()), ("/bad", 200, "image/png", png[..20].to_vec())]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = Opts::new(dir.path().to_owned(), None);
+        let logo = Decoded { width: 40, height: 20, bgra: vec![255; 40 * 20 * 4] };
+        for (route, valid) in [("disc", true), ("bad", false)] {
+            let url = format!("{base}/{route}");
+            let cached = cache_path(&opts.images_cache_dir, &url);
+            let media = [ImageRef::Url(url)];
+            // A PNG signature alone passes sniffing and fails actual decode.
+            std::fs::write(&cached, &png[..8]).unwrap();
+            opts.allow_network = false;
+            assert!(compose_physical_logo(&logo, &media, 120, 42, &opts).is_err());
+            opts.allow_network = true;
+            assert_eq!(compose_physical_logo(&logo, &media, 120, 42, &opts).is_ok(), valid);
+            let bytes = std::fs::read(cached).unwrap();
+            assert_eq!(bytes, if valid { &png[..] } else { &png[..8] });
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_physical_job_stops_after_the_in_flight_download() {
+        use std::sync::atomic::AtomicBool;
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let media = [
+            crate::ImageRef::Url(format!("http://{}/first", first.local_addr().unwrap())),
+            crate::ImageRef::Url(format!("http://{}/second", second.local_addr().unwrap())),
+        ];
+        let active = Arc::new(AtomicBool::new(true));
+        let cancel = active.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = first.accept().unwrap();
+            let _ = socket.read(&mut [0; 2048]);
+            cancel.store(false, Ordering::Release);
+            socket.write_all(b"HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Opts::new(dir.path().to_owned(), None);
+        let logo = crate::Decoded { width: 2, height: 2, bgra: vec![255; 16] };
+        assert!(crate::compose_physical_logo_while(&logo, &media, 16, 16, &opts, &|| active.load(Ordering::Acquire)).is_err());
+        server.join().unwrap();
+        second.set_nonblocking(true).unwrap();
+        assert_eq!(second.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

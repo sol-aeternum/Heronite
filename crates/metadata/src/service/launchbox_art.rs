@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use heronite_data::source_prefs::is_on;
+use heronite_data::CollectionGame;
 
 use super::MetadataService;
 use crate::launchbox::{self, index::LbGame, map as lb_map};
@@ -20,6 +21,43 @@ const MAX_PICTURES: usize = 24;
 const AT_ONCE: usize = 6;
 
 impl MetadataService {
+    /// Typed physical artwork for a previously matched ROM. `system_id` is
+    /// the Collection's resolved local system (including profile overrides).
+    /// Online lookups can upgrade an existing index once it is due. The
+    /// image loader fetches a candidate only when its logo is visible.
+    pub fn launchbox_physical_media(&self, game: &CollectionGame, system_id: &str, allow_network: bool) -> Vec<String> {
+        if game.launch_kind.as_deref() != Some("emulator") {
+            return Vec::new();
+        }
+        let Some(md) = game.metadata.as_deref() else { return Vec::new() };
+        if record::is_not_on(md, launchbox::SOURCE) {
+            return Vec::new();
+        }
+        let Some(matched) =
+            record::source_match(md, launchbox::SOURCE).filter(|m| m.is_sure() && m.id.parse::<i64>().is_ok_and(|id| id > 0))
+        else {
+            return Vec::new();
+        };
+        let ctx = SourceContext::new(&self.paths, &self.http);
+        if !is_on(ctx.settings(), launchbox::SOURCE) {
+            return Vec::new();
+        }
+        let sources = self.sources();
+        let Some(d) = sources.get(launchbox::SOURCE) else { return Vec::new() };
+        let rom = game.meta.as_deref().and_then(crate::platforms::rom_file);
+        let regions = box_regions(d, &ctx, rom.as_deref());
+        if allow_network && self.launchbox.physical_media_upgrade_due(&self.paths, &matched.id, system_id) {
+            if let Err(err) = self.download_source(launchbox::SOURCE) {
+                log::info!("LaunchBox physical artwork index refresh: {err:#}");
+            }
+        }
+        self.launchbox
+            .physical_media_files(&self.paths, &matched.id, system_id, &regions)
+            .iter()
+            .map(|file| lb_map::image_url(&self.http.endpoints.launchbox_images, file))
+            .collect()
+    }
+
     /// The Covers dialog's search for `game`: [`Self::search_art_images`] of
     /// `query` and, apart, LaunchBox's pictures of the game for `typed`
     /// (the words in the search field: [`Self::launchbox_pictures`]). A
@@ -70,7 +108,7 @@ impl MetadataService {
         };
         let Some(lb) = found else { return Vec::new() };
         let ctx = SourceContext::new(&self.paths, &self.http);
-        let regions = box_regions(d, &ctx);
+        let regions = box_regions(d, &ctx, None);
         let base = &self.http.endpoints.launchbox_images;
         let files: Vec<String> = lb_map::pictures_for(&lb, kind).into_iter().take(MAX_PICTURES).map(|i| i.file.clone()).collect();
         // Only the pictures listed (and sized): another kind's stay.

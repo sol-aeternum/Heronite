@@ -27,6 +27,7 @@ pub mod fx;
 pub mod geometry;
 mod loader;
 pub mod palette;
+mod physical;
 pub mod public;
 pub mod render;
 mod resize;
@@ -36,6 +37,7 @@ pub use avif::is_avif;
 pub use error::{ImageError, Result};
 pub use fetch::{cache_path, url_digest};
 pub use loader::{LoadResult, Loader, LoaderConfig, Request, RequestKey, SourceLoadResult};
+pub use physical::{compose_physical_logo, compose_physical_logo_while, PhysicalLogo};
 pub use resize::Filter;
 pub use thumbs::{evict_downloads, evict_lru, EvictStats};
 
@@ -338,8 +340,12 @@ pub(crate) fn load_with_source(
         };
         let key = opts.thumbs_dir.as_ref().map(|_| thumbs::thumb_key(&identity, variant, target_w, target_h, opts));
         if let (Some(dir), Some(key)) = (&opts.thumbs_dir, &key) {
-            if let Some(hit) = thumbs::read(dir, key) {
-                return Ok((hit, cand.clone()));
+            let stale_logo = matches!(variant, Variant::Fit { .. })
+                && matches!(cand, ImageRef::Url(url) if thumbs::older_than_original(dir, key, &cache_path(&opts.images_cache_dir, url)));
+            if !stale_logo {
+                if let Some(hit) = thumbs::read(dir, key) {
+                    return Ok((hit, cand.clone()));
+                }
             }
             if matches!(cand, ImageRef::Url(_)) && thumbs::is_negative(dir, &identity, opts.negative_ttl) {
                 errors.push(format!("{cand:?}: recently failed"));
