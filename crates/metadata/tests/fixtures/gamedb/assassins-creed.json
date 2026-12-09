@@ -1,0 +1,56 @@
+[
+  {
+    "id": 27827,
+    "name": "Assassin's Creed: Director's Cut Edition",
+    "platforms": [6],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "15100", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1207612800, "platform": 6, "y": 2008}]
+  },
+  {
+    "id": 127,
+    "name": "Assassin's Creed II",
+    "platforms": [9, 6, 14, 12],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}, {"id": 12998, "name": "Assassin's Creed II"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "33230", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1258416000, "platform": 12, "y": 2009}, {"date": 1268092800, "platform": 6, "y": 2010}]
+  },
+  {
+    "id": 113,
+    "name": "Assassin's Creed Brotherhood",
+    "platforms": [9, 6, 14, 12],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}, {"id": 12998, "name": "Assassin's Creed II"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "48190", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1289865600, "platform": 9, "y": 2010}, {"date": 1300320000, "platform": 6, "y": 2011}]
+  },
+  {
+    "id": 537,
+    "name": "Assassin's Creed Revelations",
+    "platforms": [9, 6, 12],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}, {"id": 12998, "name": "Assassin's Creed II"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "201870", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1321228800, "platform": 9, "y": 2011}, {"date": 1321315200, "platform": 6, "y": 2011}]
+  },
+  {
+    "id": 1266,
+    "name": "Assassin's Creed III",
+    "platforms": [9, 6, 41, 12],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "208480", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1351555200, "platform": 12, "y": 2012}, {"date": 1353369600, "platform": 6, "y": 2012}]
+  },
+  {
+    "id": 1970,
+    "name": "Assassin's Creed IV Black Flag",
+    "platforms": [170, 9, 48, 6, 41, 12, 49, 130],
+    "collections": [{"id": 18, "name": "Assassin's Creed"}],
+    "franchises": [{"id": 571, "name": "Assassin's Creed"}],
+    "external_games": [{"uid": "242050", "external_game_source": {"id": 1}}],
+    "release_dates": [{"date": 1383004800, "platform": 41, "y": 2013}, {"date": 1384819200, "platform": 6, "y": 2013}]
+  }
+]

@@ -345,6 +345,49 @@ fn own_identity_is_not_a_link_to_some_steam_game() {
 }
 
 #[test]
+fn nested_collections_keep_the_corroborated_collection_spelling() {
+    let mut value = row(127, "Assassin's Creed II", 1, "33230");
+    value["collections"] = json!([{"name": "Assassin’s Creed Ⅱ"}, {"name": "Assassin’s Creed"}]);
+    value["collection"] = json!({"name": "ASSASSIN'S CREED"});
+    value["franchise"] = json!({"name": "  ASSASSIN'S   CRÉED  "});
+    value["franchises"] = json!([{"name": "Assassin's Creed"}]);
+    let game = parse(value.clone());
+    let candidate = game.candidate("game", "runner", MatchedBy::SteamId, &Platforms::new());
+    assert_eq!(game.confirmed_series().as_deref(), Some("Assassin’s Creed"));
+    assert_eq!(candidate.metadata.series, game.confirmed_series());
+    assert_eq!(candidate.series_options, ["Assassin’s Creed Ⅱ", "Assassin’s Creed"]);
+    assert!(!candidate.series_needs_review);
+    value["collections"][0]["name"] = json!("Assassin’s Creed 2");
+    assert_eq!(parse(value).confirmed_series().as_deref(), Some("Assassin’s Creed"));
+}
+
+#[test]
+fn multiple_series_and_crossovers_remain_reviewable() {
+    for (collections, franchises) in [
+        (["Portal", "Portal 2"], vec![]),
+        (["Portal", "Portal 2"], vec!["Portal", "Portal 2"]),
+        (["Portal", "Portal 2"], vec!["Portal", "Half-Life"]),
+        (["Street Fighter", "Tekken"], vec!["Street Fighter"]),
+        (["Mario", "Mario Kart"], vec!["Mario"]),
+        (["Mario", "Mario & Sonic"], vec!["Mario"]),
+        (["Mega Man", "Mega Man X"], vec!["Mega Man"]),
+        (["Mario", "Mario 64"], vec!["Mario"]),
+        (["Star", "Starcraft"], vec!["Star"]),
+        (["Cave Story", "Cave Story+"], vec!["Cave Story"]),
+    ] {
+        let mut value = row(1, "Example", 1, "42");
+        value["collections"] = collections.iter().map(|name| json!({"name":name})).collect();
+        value["franchises"] = franchises.iter().map(|name| json!({"name":name})).collect();
+        let game = parse(value);
+        let candidate = game.candidate("game", "runner", MatchedBy::SteamId, &Platforms::new());
+        assert_eq!(game.confirmed_series(), None);
+        assert_eq!(candidate.metadata.series, None);
+        assert_eq!(candidate.series_options, collections);
+        assert!(candidate.series_needs_review);
+    }
+}
+
+#[test]
 fn releases_and_series_respect_uncertainty() {
     let mut value = row(1, "Deus Ex", 1, "6910");
     value["release_dates"] = json!([{"date": 0}, {"y": 1999}, {"date": 962323200, "y": 2000}]);

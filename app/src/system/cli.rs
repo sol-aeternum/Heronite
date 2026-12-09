@@ -45,6 +45,8 @@
 //! makes, checks and packs an extension, or builds a list of them on this
 //! computer ([`run_ext_command`]).
 
+pub(crate) mod backfill_native;
+
 use std::path::{Path, PathBuf};
 
 use heronite_data::clients::Client;
@@ -57,6 +59,8 @@ pub const SCHEME: &str = "heronite";
 
 /// The scheme's earlier name, still accepted.
 pub const OLD_SCHEME: &str = "heronite-rs";
+
+mod terminal;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchRequest {
@@ -168,6 +172,8 @@ Usage:
   --display-probe                     print the monitors, their modes and HDR as JSON, and exit
   --safe-mode                         start without the desktop theme and extensions (they stay installed)
   --theme-dev <dir>                   draw the theme folder <dir>, again each time a file in it changes
+  heronite-rs backfill-native-metadata [--refresh-dates] [--apply]
+                                      preview or apply series and original dates for verified GameDB matches
   heronite-rs theme new <dir> [--id <id>] [--name <name>] [--author <author>]
                                       write a starter desktop theme into <dir>
   heronite-rs theme check <dir|file> [--strict]

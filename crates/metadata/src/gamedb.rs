@@ -26,8 +26,8 @@ use crate::sources::{MetadataSource, SourceContext, SourceDescriptor, SourceGame
 use crate::store_media::StoreMedia;
 use crate::types::{Lookup, MatchedBy, MetadataApplyArgs, MetadataCandidate, SourceHit};
 use crate::util::{normalize_title, score_title, MIN_MATCH_SCORE};
-pub(crate) use model::image_id_from_url;
-use model::{Game, OwnId, Platforms};
+pub(crate) use model::{image_id_from_url, OwnId};
+use model::{Game, Platforms};
 
 pub(crate) const ID: &str = "gamedb";
 const MAX_CANDIDATES: usize = 8;
@@ -905,6 +905,11 @@ fn as_lookup<T>(result: Result<Option<T>>) -> Lookup<T> {
     }
 }
 
+pub(crate) struct NativeFields {
+    pub series: Option<String>,
+    pub release_date: Option<String>,
+}
+
 /// All lookup paths share the same cached details, queue and cooldown.
 #[derive(Default)]
 pub(crate) struct GameDbState {
@@ -912,6 +917,15 @@ pub(crate) struct GameDbState {
 }
 
 impl GameDbState {
+    /// Read exactly the previously matched edition, without title discovery,
+    /// and require its own Steam/GOG ID to still identify it.
+    pub(crate) fn native_fields(&self, ctx: &SourceContext<'_>, id: u64, own: OwnId) -> Result<Option<NativeFields>> {
+        let game = self.gate.lock().detail(ctx, id)?;
+        Ok(game
+            .filter(|g| !g.name.trim().is_empty() && own.matches(g))
+            .map(|g| NativeFields { series: g.confirmed_series(), release_date: g.original_release() }))
+    }
+
     /// Artwork for an existing GameDB match: reuse the same detail cache as
     /// metadata and media, without searching titles or loading platforms.
     pub(crate) fn artwork(&self, ctx: &SourceContext<'_>, id: u64) -> Lookup<(Option<String>, Option<String>)> {

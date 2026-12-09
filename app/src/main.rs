@@ -37,6 +37,10 @@ fn main() {
     // `theme new|check|pack ...`: a theme author's tools, headless.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "backfill-native-metadata") {
+            heronite_platform::process::attach_parent_console();
+            std::process::exit(system::cli::backfill_native::run(&args[1..]));
+        }
         if system::cli::wants_theme_command(&args) {
             heronite_platform::process::attach_parent_console();
             std::process::exit(system::cli::run_theme_command(&args[1..]));
