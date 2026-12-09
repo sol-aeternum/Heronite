@@ -66,6 +66,8 @@ impl Sample {
                 "lockedFields":["cover"],"newerMetadata":{"nested":[true,"abc",null]},"notes":"My notes"
             });
             match id {
+                "good" => row["igdbId"] = json!(0), // Legacy representation of an absent official ID.
+                "other-igdb" => row["igdbId"] = json!(99),
                 "native" => local["games"][id]["launchKind"] = json!("executable"),
                 "unknown" => local["games"][id]["platformId"] = json!("unknown-console"),
                 "uncertain" => row["sourceMatches"]["launchbox"]["matchedBy"] = json!("fuzzyTitle"),
@@ -106,6 +108,7 @@ impl Sample {
 fn preview_and_apply_leave_the_library_byte_identical_except_for_verified_series() {
     let sample = Sample::new(&[
         "good",
+        "other-igdb",
         "locked",
         "manual",
         "uncertain",

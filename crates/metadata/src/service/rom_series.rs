@@ -76,7 +76,7 @@ fn same_release(md: &CollectionGameMetadata, matched: &SourceMatch, lb: &Release
 
 fn agrees_with_saved_ids(md: &CollectionGameMetadata, id: u64) -> bool {
     record::source_match(md, gamedb::ID).is_none_or(|m| m.id.parse::<u64>() == Ok(id))
-        && md.igdb_id.is_none_or(|igdb| igdb.get() == id as f64)
+        && md.igdb_id.is_none_or(|igdb| igdb.get() == 0.0 || igdb.get() == id as f64)
 }
 
 fn system_for_rom<'a>(game: &CollectionGame, resolved: &'a str) -> Option<&'a str> {
