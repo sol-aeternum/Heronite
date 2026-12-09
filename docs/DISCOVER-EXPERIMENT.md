@@ -1,5 +1,7 @@
 # Discover: experimental storefront
 
+> **Historical first slice.** See [Discover — second experimental slice](DISCOVER-FEEDS.md) for the current feed coverage, Australian offers, layout and verification.
+
 **Branch:** `experiment/discover-storefront` — forked from `integration/reliquary` at
 `5378595b382009a3343a243a4474979a49685595`. This is a review-only prototype,
 not a Reliquary deployment or an upstream proposal.

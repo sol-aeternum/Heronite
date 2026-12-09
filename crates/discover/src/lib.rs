@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 
+mod feeds;
+pub use feeds::*;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Store {
     Steam,
@@ -60,12 +63,12 @@ impl Store {
     }
     pub fn capabilities(self) -> Capabilities {
         Capabilities {
-            catalogue: matches!(self, Self::Steam | Self::Gog),
+            catalogue: matches!(self, Self::Steam | Self::Gog | Self::Epic),
             search: self == Self::Steam,
             releases: matches!(self, Self::Steam | Self::Gog),
-            prices: self == Self::Steam,
-            popularity: false,
-            giveaways: false,
+            prices: matches!(self, Self::Steam | Self::Gog | Self::Epic),
+            popularity: self == Self::Steam,
+            giveaways: self == Self::Epic,
             subscriptions: false,
             handoff: true,
         }
@@ -91,6 +94,23 @@ pub struct Product {
     pub id: String,
 }
 
+impl Product {
+    /// Canonical, path-safe native identifier. Epic combines namespace and offer
+    /// ID, never a title, slug, or Legendary app name.
+    pub fn valid(&self) -> bool {
+        match self.store {
+            Store::Steam => self.id.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == self.id),
+            Store::Gog => self.id.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == self.id),
+            Store::Epic => self.id.split_once('-').is_some_and(|(namespace, offer)| hex_id(namespace) && hex_id(offer)),
+            _ => false,
+        }
+    }
+}
+
+fn hex_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Price {
     pub currency: String,
@@ -114,14 +134,20 @@ pub struct Game {
     pub description: String,
     pub release: String,
     pub upcoming: bool,
+    #[serde(default)]
+    pub free_to_play: bool,
     pub controllers: bool,
     pub local_multiplayer: bool,
     pub price: Option<Price>,
+    #[serde(default)]
+    pub price_checked_at: Option<u64>,
     pub checked_at: Option<u64>,
     #[serde(default)]
     pub slug: Option<String>,
     #[serde(default)]
     pub art_url: Option<String>,
+    #[serde(default)]
+    pub giveaway: Option<Giveaway>,
 }
 
 impl Game {
@@ -133,9 +159,31 @@ impl Game {
                 .as_deref()
                 .filter(|slug| valid_slug(slug))
                 .map_or_else(|| Store::Gog.website().into(), |slug| format!("https://www.gog.com/game/{slug}"))
+        } else if self.product.store == Store::Epic && self.product.valid() {
+            self.slug
+                .as_deref()
+                .filter(|slug| valid_slug(slug))
+                .map_or_else(|| Store::Epic.website().into(), |slug| format!("https://store.epicgames.com/p/{slug}"))
         } else {
             self.product.store.website().into()
         }
+    }
+
+    pub fn current_price(&self, now: u64) -> Option<&Price> {
+        self.price.as_ref().filter(|p| p.currency == "AUD" && p.fresh(now) && (self.product.store != Store::Epic || self.is_giveaway(now)))
+    }
+
+    pub fn is_giveaway(&self, now: u64) -> bool {
+        self.product.store == Store::Epic
+            && self.giveaway.as_ref().is_some_and(|g| g.active(now))
+            && self.price.as_ref().is_some_and(|p| {
+                p.currency == "AUD"
+                    && p.initial > 0
+                    && p.final_price == 0
+                    && p.discount_percent == 100
+                    && p.fresh(now)
+                    && now.saturating_sub(p.checked_at) < 900
+            })
     }
 }
 
@@ -247,12 +295,15 @@ pub fn parse_search(body: &serde_json::Value) -> Option<Vec<Game>> {
                     description: String::new(),
                     release: String::new(),
                     upcoming: false,
+                    free_to_play: false,
                     controllers: false,
                     local_multiplayer: false,
                     price: None,
+                    price_checked_at: None,
                     checked_at: None,
                     slug: None,
                     art_url: None,
+                    giveaway: None,
                 })
             })
             .take(12)
@@ -266,7 +317,15 @@ pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game>
         return None;
     }
     let d = &result["data"];
-    if d["type"].as_str()? != "game" || d["steam_appid"].as_u64()?.to_string() != id {
+    if d["type"].as_str()? != "game"
+        || d["steam_appid"].as_u64()?.to_string() != id
+        || d["content_descriptors"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(3)))
+        // Some chart entries (e.g. Wallpaper Engine) report type "game"
+        // despite software-specific genres. Keep discovery game-only.
+        || d["genres"].as_array().is_some_and(|genres| genres.iter().any(|g| {
+            matches!(g["id"].as_str(), Some("51" | "52" | "53" | "54" | "55" | "56" | "57" | "58" | "59" | "60" | "61" | "84"))
+        }))
+    {
         return None;
     }
     let price = (|| {
@@ -293,12 +352,15 @@ pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game>
         description: d["short_description"].as_str().unwrap_or("").into(),
         release: d["release_date"]["date"].as_str().unwrap_or("").into(),
         upcoming: d["release_date"]["coming_soon"].as_bool().unwrap_or(false),
+        free_to_play: d["is_free"].as_bool().unwrap_or(false),
         controllers: category(&[18, 28]),
         local_multiplayer: category(&[24, 37, 39]),
         price,
+        price_checked_at: Some(now),
         checked_at: Some(now),
         slug: None,
-        art_url: None,
+        art_url: d["header_image"].as_str().filter(|url| valid_steam_header(url, id)).map(str::to_owned),
+        giveaway: None,
     })
 }
 
@@ -331,12 +393,15 @@ fn fixture(store: Store, id: &str, title: &str, slug: Option<&str>) -> Game {
         description: String::new(),
         release: String::new(),
         upcoming: false,
+        free_to_play: false,
         controllers: false,
         local_multiplayer: false,
         price: None,
+        price_checked_at: None,
         checked_at: None,
         slug: slug.map(str::to_owned),
         art_url: None,
+        giveaway: None,
     }
 }
 
@@ -395,12 +460,15 @@ pub fn parse_gog(d: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
         description: String::new(),
         release: d["release_date"].as_str().unwrap_or("").into(),
         upcoming: d["is_pre_order"].as_bool().unwrap_or(false),
+        free_to_play: false,
         controllers: false,
         local_multiplayer: false,
         price: None,
+        price_checked_at: None,
         checked_at: Some(now),
         slug: Some(slug.into()),
         art_url,
+        giveaway: None,
     })
 }
 
@@ -417,9 +485,35 @@ pub fn gog_artwork(url: &str) -> Result<Vec<u8>, String> {
     download_art(url)
 }
 
-/// Header art for the same verified Steam ID. No arbitrary URL fetching.
+/// The newer Steam catalogue uses a hashed file path in the exact product
+/// header response. Permit only that product ID, known CDN hosts and an
+/// optional numeric version timestamp, not arbitrary response URLs.
+fn valid_steam_header(url: &str, id: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|u| u.split_once('/')) else { return false };
+    let (path, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
+    if query.is_some_and(|q| !q.strip_prefix("t=").is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return false;
+    }
+    let legacy = format!("steam/apps/{id}/header.jpg");
+    if host == "cdn.cloudflare.steamstatic.com" && path == legacy {
+        return true;
+    }
+    if !matches!(host, "shared.akamai.steamstatic.com" | "shared.cloudflare.steamstatic.com") {
+        return false;
+    }
+    let prefix = format!("store_item_assets/steam/apps/{id}/");
+    let Some(hash) = path.strip_prefix(&prefix).and_then(|p| p.strip_suffix("/header.jpg")) else {
+        return false;
+    };
+    matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Exact hero or verified catalogue header art for the same Steam ID.
 pub fn steam_artwork(url: &str, id: &str) -> Result<Vec<u8>, String> {
-    if id.parse::<u32>().is_err() || url != format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_hero.jpg") {
+    if !(Product { store: Store::Steam, id: id.into() }).valid()
+        || (url != format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_hero.jpg") && !valid_steam_header(url, id))
+    {
         return Err("Invalid Steam artwork URL".into());
     }
     download_art(url)
@@ -500,6 +594,32 @@ mod tests {
     }
 
     #[test]
+    fn steam_software_and_adult_only_apps_do_not_enter_verified_shelves() {
+        let mut raw = json!({"431960":{"success":true,"data":{"type":"game","steam_appid":431960,"name":"Wallpaper Engine",
+            "genres":[{"id":"4"},{"id":"51"},{"id":"57"}]}}});
+        assert!(parse_steam(&raw, "431960", 1).is_none());
+        raw["431960"]["data"]["genres"] = json!([{"id":"4"}]);
+        raw["431960"]["data"]["content_descriptors"]["ids"] = json!([3]);
+        assert!(parse_steam(&raw, "431960", 1).is_none());
+        raw["431960"]["data"]["content_descriptors"]["ids"] = json!([]);
+        raw["431960"]["data"]["is_free"] = json!(true);
+        let game = parse_steam(&raw, "431960", 1).unwrap();
+        assert!(game.free_to_play);
+        assert!(!game.is_giveaway(1));
+        assert!(game.current_price(1).is_none());
+    }
+
+    #[test]
+    fn steam_header_art_requires_exact_id_and_allowlisted_path() {
+        let url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4262460/db8e0cf43c9475b96fb9446b4908de79fcb9f619/header.jpg?t=1795595062";
+        assert!(valid_steam_header(url, "4262460"));
+        assert!(!valid_steam_header(url, "4262461"));
+        assert!(!valid_steam_header(&url.replace("shared.akamai.steamstatic.com", "example.com"), "4262460"));
+        assert!(!valid_steam_header(&url.replace("header.jpg", "../../header.jpg"), "4262460"));
+        assert!(!valid_steam_header(&format!("{url}&url=anything"), "4262460"));
+    }
+
+    #[test]
     fn controller_focus_skips_empty_shelves_and_clamps() {
         let mut focus = ShelfFocus { row: 0, column: 2 };
         let lengths = [3, 0, 1, 4];
@@ -556,6 +676,6 @@ mod tests {
     #[test]
     fn fixtures_never_assert_prices_or_rankings() {
         assert!(fixtures().iter().all(|g| g.price.is_none() && g.checked_at.is_none()));
-        assert!(Store::ALL.into_iter().all(|s| !s.capabilities().giveaways && !s.capabilities().popularity));
+        assert!(Store::Epic.capabilities().giveaways && Store::Steam.capabilities().popularity);
     }
 }

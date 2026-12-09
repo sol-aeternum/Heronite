@@ -3743,6 +3743,7 @@ dependencies = [
 name = "heronite-discover"
 version = "2.1.0"
 dependencies = [
+ "chrono",
  "rustls-native-certs",
  "serde",
  "serde_json",

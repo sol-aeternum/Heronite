@@ -5,14 +5,16 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::{json_store, Library};
-use heronite_discover::{alternative, fixtures, Game, Gog, Preferences, Product, Provider, ShelfFocus, Steam, Store};
+use heronite_discover::{
+    alternative, fixtures, Feed, FeedKind, Game, Gog, Placement, Preferences, Product, Provider, ShelfFocus, Steam, Store,
+};
 use heronite_i18n::tr;
 
 use super::{stores, Page, PageCtx, PageEvent};
@@ -42,6 +44,7 @@ fn recent_release(game: &Game) -> bool {
     }
     let date =
         ["%b %e, %Y", "%e %b, %Y", "%d %b %Y"].into_iter().find_map(|format| chrono::NaiveDate::parse_from_str(&game.release, format).ok());
+    let date = date.or_else(|| game.release.get(..10).and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()));
     date.is_some_and(|d| (0..=30).contains(&chrono::Utc::now().date_naive().signed_duration_since(d).num_days()))
 }
 
@@ -49,6 +52,7 @@ fn art_path(dir: &std::path::Path, product: &Product) -> PathBuf {
     let store = match product.store {
         Store::Steam => "steam",
         Store::Gog => "gog",
+        Store::Epic => "epic",
         _ => "other",
     };
     dir.join(format!("{store}-{}.jpg", product.id))
@@ -96,7 +100,7 @@ enum BrowseItem {
     Control(&'static str, &'static str),
     Filter(Option<Store>),
     Hero(Game),
-    Card(Game),
+    Card(Game, bool),
     Store(Store),
 }
 
@@ -106,12 +110,26 @@ struct BrowseRow {
     empty: &'static str,
 }
 
+struct HomeShelf {
+    id: &'static str,
+    title: &'static str,
+    games: Vec<Game>,
+    empty: &'static str,
+    offers: bool,
+}
+
 pub struct DiscoverPage {
     dir: PathBuf,
     lib: Option<Arc<Library>>,
     prefs: Preferences,
     games: Vec<Game>,
+    feeds: BTreeMap<FeedKind, Feed>,
+    feed_queue: VecDeque<FeedKind>,
+    feed_retry: BTreeMap<FeedKind, u64>,
+    art_queue: VecDeque<Product>,
+    extended_refresh: bool,
     art_ready: BTreeSet<Product>,
+    evicted_art: Vec<PathBuf>,
     search_results: Vec<Game>,
     search_retry: u64,
     ready: bool,
@@ -172,17 +190,18 @@ impl DiscoverPage {
         });
         let read_dir = dir.clone();
         cx.spawn(async move |this, cx| {
-            let (prefs, games, art) = cx
+            let (prefs, games, feeds, art) = cx
                 .background_spawn(async move {
                     let prefs = json_store::read::<Preferences>(&read_dir.join("preferences.json"));
                     let games = json_store::read::<Vec<Game>>(&read_dir.join("listings.json"));
+                    let feeds = json_store::read::<BTreeMap<FeedKind, Feed>>(&read_dir.join("feeds.json"));
                     let art = fixtures()
                         .into_iter()
                         .chain(games.as_ref().ok().into_iter().flatten().cloned())
-                        .filter(|g| g.product.id.parse::<u64>().is_ok() && art_path(&read_dir, &g.product).is_file())
+                        .filter(|g| g.product.valid() && art_path(&read_dir, &g.product).is_file())
                         .map(|g| g.product)
                         .collect::<BTreeSet<_>>();
-                    (prefs, games, art)
+                    (prefs, games, feeds, art)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -199,13 +218,35 @@ impl DiscoverPage {
                     }
                 }
                 this.art_ready = art;
-                // One featured listing on first visit; never a launch-time catalogue crawl.
-                if let Some(game) = this.games(cx).first() {
-                    this.check(game.product.clone(), cx);
+                this.feeds = feeds.unwrap_or_default();
+                if let Some(feed) =
+                    this.feeds.get(&FeedKind::EpicGiveaways).filter(|f| f.kind == FeedKind::EpicGiveaways && f.fresh(now())).cloned()
+                {
+                    for game in feed.giveaways {
+                        if !this.games.iter().any(|g| g.product == game.product) {
+                            this.merge(game);
+                        }
+                    }
                 }
+                // Discover, not app launch, is the bounded feed entry point.
+                this.start_home(false, cx);
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(30)).await;
+            if this
+                .update(cx, |this, cx| {
+                    if this.shown {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
         })
         .detach();
         Self {
@@ -213,7 +254,13 @@ impl DiscoverPage {
             lib,
             prefs: Preferences::default(),
             games: fixtures(),
+            feeds: BTreeMap::new(),
+            feed_queue: VecDeque::new(),
+            feed_retry: BTreeMap::new(),
+            art_queue: VecDeque::new(),
+            extended_refresh: false,
             art_ready: BTreeSet::new(),
+            evicted_art: Vec::new(),
             search_results: Vec::new(),
             search_retry: 0,
             ready: false,
@@ -245,10 +292,10 @@ impl DiscoverPage {
         self.shown = shown;
         if !shown {
             self.queued.clear();
-        } else if self.ready && self.games.iter().all(|g| g.checked_at.is_none()) {
-            if let Some(game) = self.games(cx).first() {
-                self.check(game.product.clone(), cx);
-            }
+            self.feed_queue.clear();
+            self.art_queue.clear();
+        } else if self.ready {
+            self.start_home(false, cx);
         }
     }
 
@@ -267,6 +314,9 @@ impl DiscoverPage {
             self.settings = false;
             self.wishlist = false;
             self.nav.reset();
+            if self.ready {
+                self.start_home(false, cx);
+            }
         } else {
             return false;
         }
@@ -297,12 +347,30 @@ impl DiscoverPage {
     }
 
     fn merge(&mut self, game: Game) {
-        if !game.product.store.capabilities().catalogue || game.product.id.parse::<u64>().is_err() {
+        if !game.product.valid() {
             return;
         }
         if let Some(existing) = self.games.iter_mut().find(|g| g.product == game.product) {
             *existing = game;
-        } else if self.games.len() < 64 {
+        } else {
+            if self.games.len() >= 64 {
+                let curated: BTreeSet<_> = fixtures().into_iter().map(|g| g.product).collect();
+                let oldest = self
+                    .games
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        !curated.contains(&g.product)
+                            && self.selected.as_ref() != Some(&g.product)
+                            && !self.prefs.wishlist.contains(&g.product)
+                    })
+                    .min_by_key(|(_, g)| g.checked_at)
+                    .map(|(i, _)| i);
+                let Some(index) = oldest else { return };
+                let removed = self.games.remove(index);
+                self.art_ready.remove(&removed.product);
+                self.evicted_art.push(art_path(&self.dir, &removed.product));
+            }
             self.games.push(game);
         }
     }
@@ -361,12 +429,21 @@ impl DiscoverPage {
         self.dirty = false;
         let prefs = self.prefs.clone();
         let games: Vec<_> = self.games.iter().filter(|g| g.checked_at.is_some()).cloned().collect();
+        let feeds = self.feeds.clone();
+        let evicted_art = std::mem::take(&mut self.evicted_art);
         let dir = self.dir.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    json_store::write(&dir.join("preferences.json"), &prefs)
+                    let result = json_store::write(&dir.join("preferences.json"), &prefs)
                         .and_then(|()| json_store::write(&dir.join("listings.json"), &games))
+                        .and_then(|()| json_store::write(&dir.join("feeds.json"), &feeds));
+                    if result.is_ok() {
+                        for path in evicted_art {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    result
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -384,18 +461,106 @@ impl DiscoverPage {
         .detach();
     }
 
-    fn check_shelf(&mut self, cx: &mut Context<Self>) {
-        if self.loading || !self.shown {
+    fn included(&self, store: Store, cx: &App) -> bool {
+        self.visible(store, cx) && self.filter.is_none_or(|s| s == store)
+    }
+
+    fn feed_fresh(&self, kind: FeedKind) -> bool {
+        self.feeds.get(&kind).is_some_and(|f| f.kind == kind && f.fresh(now()))
+    }
+
+    fn enqueue_product(&mut self, product: Product) {
+        if product.valid() && !self.queued.contains(&product) && self.queued.len() < 32 {
+            self.queued.push_back(product);
+        }
+    }
+
+    fn enqueue_feed_products(&mut self, kind: FeedKind, cx: &App) {
+        if !self.feed_fresh(kind) || !self.included(kind.store(), cx) {
             return;
         }
-        self.queued = fixtures().into_iter().filter(|g| self.filter.is_none_or(|s| s == g.product.store)).map(|g| g.product).collect();
+        let Some(feed) = self.feeds.get(&kind) else { return };
+        let max_initial = match kind {
+            FeedKind::SteamChart => 6,
+            FeedKind::SteamStore => 3,
+            FeedKind::GogDeals => 2,
+            FeedKind::EpicGiveaways => 0,
+        };
+        let products: Vec<_> = feed
+            .entries
+            .iter()
+            .filter(|e| self.extended_refresh || matches!(e.placement, Placement::Trending | Placement::Discount))
+            .take(if self.extended_refresh { 32 } else { max_initial })
+            .map(|e| e.product.clone())
+            .collect();
+        for product in products {
+            self.enqueue_product(product);
+        }
+        let Some(feed) = self.feeds.get(&kind) else { return };
+        for game in &feed.giveaways {
+            if game.is_giveaway(now()) && !self.art_ready.contains(&game.product) && !self.art_queue.contains(&game.product) {
+                self.art_queue.push_back(game.product.clone());
+            }
+        }
+    }
+
+    fn start_home(&mut self, extended: bool, cx: &mut Context<Self>) {
+        if !self.ready || !self.shown {
+            return;
+        }
+        self.extended_refresh = extended;
+        self.feed_queue.clear();
+        self.art_queue.clear();
+        self.queued.clear();
+        for kind in FeedKind::ALL {
+            if self.included(kind.store(), cx) {
+                if self.feed_fresh(kind) {
+                    self.enqueue_feed_products(kind, cx);
+                } else {
+                    self.feed_queue.push_back(kind);
+                }
+            }
+        }
+        let curated = fixtures();
+        // Only the featured pair and visible top shelves are loaded on
+        // entry. Lower release/curated shelves are extended on Refresh.
+        for game in curated {
+            if self.included(game.product.store, cx) && (extended || matches!(game.product.id.as_str(), "1903340" | "2125022825")) {
+                self.enqueue_product(game.product);
+            }
+        }
         self.next_listing(cx);
     }
 
+    fn check_shelf(&mut self, cx: &mut Context<Self>) {
+        self.start_home(true, cx);
+    }
+
     fn next_listing(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         if !self.shown {
             self.queued.clear();
+            self.feed_queue.clear();
+            self.art_queue.clear();
             return;
+        }
+        while let Some(kind) = self.feed_queue.pop_front() {
+            if self.visible(kind.store(), cx) && !self.feed_fresh(kind) && self.feed_retry.get(&kind).is_none_or(|until| *until <= now()) {
+                self.fetch_feed(kind, cx);
+                return;
+            }
+        }
+        while let Some(product) = self.art_queue.pop_front() {
+            if self.visible(product.store, cx) && !self.art_ready.contains(&product) {
+                if let Some(url) = self.games.iter().find(|g| g.product == product && g.is_giveaway(now())).and_then(|g| g.art_url.clone())
+                {
+                    self.loading = true;
+                    self.fetch_art(product, Some(url), cx);
+                    return;
+                }
+            }
         }
         while let Some(product) = self.queued.pop_front() {
             if self.can_check(&product, cx) {
@@ -403,7 +568,48 @@ impl DiscoverPage {
                 return;
             }
         }
-        self.status = tr!("Curated shelf checked or waiting for cache expiry").into();
+        cx.notify();
+    }
+
+    fn fetch_feed(&mut self, kind: FeedKind, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.status = format!("{} · {}", kind.store().name(), tr!("Refreshing discovery feeds…"));
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { kind.fetch(now()) }).await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(feed) => {
+                        if kind == FeedKind::EpicGiveaways {
+                            // A newly successful feed is authoritative: a
+                            // removed promo must stop displaying $0 now.
+                            for game in &mut this.games {
+                                if game.product.store == Store::Epic && !feed.giveaways.iter().any(|g| g.product == game.product) {
+                                    game.price = None;
+                                    game.giveaway = None;
+                                }
+                            }
+                            for game in &feed.giveaways {
+                                this.merge(game.clone());
+                            }
+                        }
+                        this.feeds.insert(kind, feed);
+                        this.enqueue_feed_products(kind, cx);
+                        this.status = tr!("Listing updated").into();
+                        this.save(cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Discover {kind:?} feed unavailable: {e}");
+                        this.feed_retry.insert(kind, now() + 300);
+                        this.status = format!("{} · {}", kind.store().name(), tr!("Feed unavailable · Cached listings retained"));
+                    }
+                }
+                this.next_listing(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -412,12 +618,24 @@ impl DiscoverPage {
         self.shown
             && !self.loading
             && self.visible(product.store, cx)
-            && product.store.capabilities().catalogue
+            && matches!(product.store, Store::Steam | Store::Gog)
+            && product.valid()
             && !self.retry_after.get(product).is_some_and(|until| *until > time)
-            && !self.games.iter().any(|g| &g.product == product && g.checked_at.is_some_and(|t| t <= time && time - t < 3600))
+            && !self.games.iter().any(|g| {
+                &g.product == product
+                    && g.checked_at.is_some_and(|t| t <= time && time - t < 3600)
+                    && g.price_checked_at.is_some_and(|t| t <= time && time - t < 3600)
+            })
     }
 
     fn check(&mut self, product: Product, cx: &mut Context<Self>) {
+        if product.store == Store::Epic {
+            if self.shown && self.visible(Store::Epic, cx) && !self.feed_fresh(FeedKind::EpicGiveaways) {
+                self.feed_queue.push_front(FeedKind::EpicGiveaways);
+                self.next_listing(cx);
+            }
+            return;
+        }
         if !self.can_check(&product, cx) {
             return;
         }
@@ -443,24 +661,25 @@ impl DiscoverPage {
                         this.status = tr!("Listing updated").into();
                         this.save(cx);
                         if this.shown && this.visible(product.store, cx) {
-                            this.fetch_art(product, art_url, cx);
+                            if product.store == Store::Gog {
+                                this.fetch_gog_price(product, art_url, cx);
+                            } else {
+                                this.fetch_art(product, art_url, cx);
+                            }
                         } else {
                             this.loading = false;
-                            if !this.queued.is_empty() {
-                                this.next_listing(cx);
-                            }
+                            this.next_listing(cx);
                         }
                     }
                     Err(e) => {
                         log::warn!("Discover {:?} listing failed: {e}", product.store);
                         let failed_store = product.store;
                         this.retry_after.insert(product, now() + 300);
-                        this.queued.retain(|p| p.store != failed_store);
+                        // A non-game (e.g. chart hardware/tool) is not a
+                        // provider outage. Continue with other bounded IDs.
                         this.loading = false;
                         this.status = format!("{} · {}", failed_store.name(), tr!("Price unavailable"));
-                        if !this.queued.is_empty() {
-                            this.next_listing(cx);
-                        }
+                        this.next_listing(cx);
                     }
                 }
                 cx.notify();
@@ -471,7 +690,43 @@ impl DiscoverPage {
         cx.notify();
     }
 
+    fn fetch_gog_price(&mut self, product: Product, art_url: Option<String>, cx: &mut Context<Self>) {
+        let id = product.id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { heronite_discover::gog_price(&id, now()) }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(price) => {
+                        if let Some(game) = this.games.iter_mut().find(|g| g.product == product) {
+                            game.price = price;
+                            game.price_checked_at = Some(now());
+                        }
+                        this.save(cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Discover GOG Australian price unavailable: {e}");
+                        this.retry_after.insert(product.clone(), now() + 300);
+                    }
+                }
+                if this.shown && this.visible(product.store, cx) {
+                    this.fetch_art(product, art_url, cx);
+                } else {
+                    this.loading = false;
+                    this.next_listing(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn fetch_art(&mut self, product: Product, art_url: Option<String>, cx: &mut Context<Self>) {
+        if self.art_ready.contains(&product) || !self.shown || !self.visible(product.store, cx) {
+            self.loading = false;
+            self.next_listing(cx);
+            return;
+        }
         let dir = self.dir.clone();
         cx.spawn(async move |this, cx| {
             let art_product = product.clone();
@@ -481,10 +736,15 @@ impl DiscoverPage {
                     let id = art_product.id;
                     let bytes = match art_product.store {
                         Store::Steam => {
-                            let url = heronite_data::art::steam_hero_download_urls(&id)[1].clone();
+                            let url = if id == "1903340" {
+                                heronite_data::art::steam_hero_download_urls(&id)[1].clone()
+                            } else {
+                                art_url.unwrap_or_else(|| heronite_data::art::steam_hero_download_urls(&id)[1].clone())
+                            };
                             heronite_discover::steam_artwork(&url, &id)
                         }
                         Store::Gog => art_url.as_deref().map_or_else(|| Err("No art".into()), heronite_discover::gog_artwork),
+                        Store::Epic => art_url.as_deref().map_or_else(|| Err("No art".into()), heronite_discover::epic_artwork),
                         _ => Err("No art".into()),
                     };
                     bytes.is_ok_and(|bytes| {
@@ -499,9 +759,7 @@ impl DiscoverPage {
                     this.art_ready.insert(product);
                 }
                 this.loading = false;
-                if !this.queued.is_empty() {
-                    this.next_listing(cx);
-                }
+                this.next_listing(cx);
                 cx.notify();
             })
             .ok();
@@ -512,8 +770,14 @@ impl DiscoverPage {
     fn open_game(&mut self, product: Product, cx: &mut Context<Self>) {
         self.selected = Some(product.clone());
         self.queued.clear();
+        self.feed_queue.clear();
+        self.art_queue.clear();
         self.nav.reset();
-        self.check(product, cx);
+        if self.loading && product.store != Store::Epic {
+            self.queued.push_front(product);
+        } else {
+            self.check(product, cx);
+        }
         cx.notify();
     }
 
@@ -528,18 +792,30 @@ impl DiscoverPage {
     }
 
     fn game_price(game: &Game) -> String {
-        if let Some(price) = game.price.as_ref() {
-            if price.currency == "AUD" && price.fresh(now()) {
-                return format!(
-                    "AUD ${}.{:02}{}",
-                    price.final_price / 100,
-                    price.final_price % 100,
-                    if price.discount_percent > 0 { format!("  ·  −{}%", price.discount_percent) } else { String::new() }
-                );
-            }
+        if game.is_giveaway(now()) {
+            return tr!("Free to keep").into();
+        }
+        if let Some(price) = game.current_price(now()) {
+            return format!(
+                "A${}.{:02}{}",
+                price.final_price / 100,
+                price.final_price % 100,
+                if price.discount_percent > 0 { format!("  ·  −{}%", price.discount_percent) } else { String::new() }
+            );
+        }
+        if game.price.is_some() || game.giveaway.is_some() {
             return tr!("Price expired — check store").into();
         }
+        if game.free_to_play && game.product.store == Store::Steam && game.checked_at.is_some_and(|t| t <= now() && now() - t < 3600) {
+            return tr!("Free to play").into();
+        }
         tr!("Price unavailable").into()
+    }
+
+    fn claim_until(game: &Game) -> Option<String> {
+        let end = game.giveaway.as_ref().filter(|_| game.is_giveaway(now()))?.ends_at;
+        let dt = chrono::DateTime::from_timestamp(end as i64, 0)?;
+        Some(tr!("Claim by {date} UTC", date = dt.format("%d %b %H:%M").to_string()))
     }
 
     fn ownership(&self, game: &Game) -> Option<(String, bool, bool)> {
@@ -557,6 +833,7 @@ impl DiscoverPage {
         match self.ownership(game) {
             Some((_, true, _)) => tr!("Play"),
             Some(_) => tr!("Install"),
+            None if game.is_giveaway(now()) => tr!("Claim on official store"),
             None => tr!("View on official store"),
         }
     }
@@ -588,6 +865,11 @@ impl DiscoverPage {
                     Store::Steam => {
                         if let Some(svc) = crate::services::steam_library_started(cx) {
                             svc.update(cx, |s, cx| s.sync_if_ready(cx));
+                        }
+                    }
+                    Store::Epic => {
+                        if let Some(svc) = crate::services::downloads_started(cx) {
+                            svc.update(cx, |s, cx| s.refresh_library(cx));
                         }
                     }
                     Store::Gog => {
@@ -626,6 +908,147 @@ impl DiscoverPage {
         }
     }
 
+    fn chart_note(&self) -> Option<String> {
+        let chart = self.feeds.get(&FeedKind::SteamChart).filter(|f| f.fresh(now()))?;
+        let date = chrono::DateTime::from_timestamp(chart.rollup_date? as i64, 0)?;
+        Some(tr!("Weekly chart · {date}", date = date.format("%d %b %Y").to_string()))
+    }
+
+    fn rank(&self, product: &Product) -> Option<u32> {
+        self.feeds
+            .get(&FeedKind::SteamChart)
+            .filter(|f| f.fresh(now()))?
+            .entries
+            .iter()
+            .find(|e| &e.product == product && e.placement == Placement::Trending)?
+            .rank
+    }
+
+    fn home_shelves(&self, games: &[Game], cx: &App) -> Vec<HomeShelf> {
+        let time = now();
+        let row = |id, title, games, empty, offers| HomeShelf { id, title, games, empty, offers };
+        let mut ranked: Vec<_> =
+            games.iter().filter(|g| g.price_checked_at.is_some() && self.rank(&g.product).is_some()).cloned().collect();
+        ranked.sort_by_key(|g| self.rank(&g.product));
+        let mut offers: Vec<_> = games.iter().filter(|g| g.is_giveaway(time)).cloned().collect();
+        let deals = |store| {
+            let mut deals: VecDeque<_> = games
+                .iter()
+                .filter(|g| {
+                    g.product.store == store
+                        && g.current_price(time).is_some_and(|p| p.initial > 0 && p.final_price > 0 && p.discount_percent >= 20)
+                })
+                .cloned()
+                .collect();
+            deals.make_contiguous().sort_by_key(|g| std::cmp::Reverse(g.current_price(time).map_or(0, |p| p.discount_percent)));
+            deals
+        };
+        let mut steam = deals(Store::Steam);
+        let mut gog = deals(Store::Gog);
+        let gog_first =
+            games.iter().find(|g| matches!(g.product.store, Store::Gog | Store::Steam)).is_some_and(|g| g.product.store == Store::Gog);
+        while !steam.is_empty() || !gog.is_empty() {
+            // Interleave official storefronts rather than suggesting that a
+            // deeper discount on an unrelated edition is a "best price".
+            let pair = if gog_first { [gog.pop_front(), steam.pop_front()] } else { [steam.pop_front(), gog.pop_front()] };
+            offers.extend(pair.into_iter().flatten());
+        }
+        let curated: BTreeSet<_> = fixtures().into_iter().map(|g| g.product).collect();
+        let subset = |f: fn(&Game) -> bool| games.iter().filter(|g| f(g)).cloned().collect::<Vec<_>>();
+        let mut shelves = vec![
+            row(
+                "discover-trending",
+                tr!("Trending · Steam most played worldwide"),
+                ranked,
+                if self.loading && self.feed_fresh(FeedKind::SteamChart) {
+                    tr!("Refreshing discovery feeds…")
+                } else {
+                    tr!("No current verified chart")
+                },
+                false,
+            ),
+            row("discover-offers", tr!("Offers & giveaways"), offers, tr!("No verified current discounts or giveaways"), true),
+            row(
+                "discover-featured",
+                tr!("Curated picks · not a ranking"),
+                games.iter().filter(|g| curated.contains(&g.product)).cloned().collect(),
+                tr!("No enabled listings"),
+                false,
+            ),
+            row(
+                "discover-giveaways",
+                tr!("Free-to-keep giveaways"),
+                subset(|g| g.is_giveaway(now())),
+                tr!("No current verified giveaways"),
+                true,
+            ),
+            row("discover-new", tr!("New releases"), subset(recent_release), tr!("No verified recent releases"), false),
+            row(
+                "discover-upcoming",
+                tr!("Upcoming releases"),
+                subset(|g| g.checked_at.is_some() && g.upcoming),
+                tr!("No verified upcoming releases"),
+                false,
+            ),
+            row(
+                "discover-local",
+                tr!("Local multiplayer & controllers"),
+                subset(|g| g.controllers || g.local_multiplayer),
+                tr!("Check a listing to verify support"),
+                false,
+            ),
+        ];
+        let steam = self.included(Store::Steam, cx);
+        let gog = self.included(Store::Gog, cx);
+        let epic = self.included(Store::Epic, cx);
+        shelves.retain(|row| match row.id {
+            "discover-trending" | "discover-local" => steam,
+            "discover-giveaways" => epic,
+            "discover-offers" => steam || gog || epic,
+            "discover-featured" | "discover-upcoming" | "discover-new" => steam || gog,
+            _ => true,
+        });
+        shelves
+    }
+
+    fn spotlight(&self, games: &[Game]) -> Option<Game> {
+        // Curated hero, not a claim that this is the most popular game.
+        games
+            .iter()
+            .find(|g| matches!(g.product.id.as_str(), "1903340" | "2125022825"))
+            .or_else(|| games.iter().find(|g| g.is_giveaway(now())))
+            .or_else(|| games.first())
+            .cloned()
+    }
+
+    fn price_block(&self, game: &Game, original: bool, show_owned: bool) -> Div {
+        let current = game.current_price(now());
+        let owned = show_owned && self.ownership(game).is_some();
+        let was = original && !owned && current.is_some_and(|p| p.discount_percent > 0 && p.initial > p.final_price);
+        let status = if !owned && !game.is_giveaway(now()) {
+            current.map_or_else(|| Self::game_price(game), |p| format!("A${}.{:02}", p.final_price / 100, p.final_price % 100))
+        } else if owned {
+            self.status_line(game)
+        } else {
+            Self::game_price(game)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .min_w_0()
+            .when(was, |d| {
+                d.child(
+                    div()
+                        .text_color(rgba(0xffffff99))
+                        .line_through()
+                        .text_size(px(12.))
+                        .child(current.map(|p| format!("A${}.{:02}", p.initial / 100, p.initial % 100)).unwrap_or_default()),
+                )
+            })
+            .child(div().font_weight(theme::W_BOLD).text_color(rgb(0xffffff)).child(status))
+    }
+
     fn artwork(&self, game: &Game) -> PathBuf {
         art_path(&self.dir, &game.product)
     }
@@ -634,13 +1057,25 @@ impl DiscoverPage {
         div().font_family(theme::font_heading()).font_weight(theme::W_BOLD).text_size(px(size)).child(text.into())
     }
 
-    fn card(&self, game: &Game, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn card(&self, game: &Game, focused: bool, offer: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let product = game.product.clone();
+        let current = game.current_price(now());
+        let giveaway = game.is_giveaway(now());
+        let owned = self.ownership(game);
+        let badge = if giveaway {
+            Some(tr!("Free to keep").to_string())
+        } else if owned.is_some() {
+            Some(self.action_label(game).into())
+        } else if current.is_some_and(|p| p.discount_percent > 0) {
+            current.map(|p| format!("−{}%", p.discount_percent))
+        } else {
+            None
+        };
         div()
             .id(SharedString::from(format!("discover-card-{:?}-{}", game.product.store, game.product.id)))
             .relative()
-            .w(if console::active() { u(250.) } else { px(212.) })
-            .h(if console::active() { u(158.) } else { px(148.) })
+            .w(if console::active() { u(if offer { 272. } else { 225. }) } else { px(if offer { 260. } else { 218. }) })
+            .h(if console::active() { u(if offer { 110. } else { 132. }) } else { px(if offer { 112. } else { 132. }) })
             .flex_none()
             .rounded(px(12.))
             .border_2()
@@ -657,19 +1092,42 @@ impl DiscoverPage {
                 linear_color_stop(theme::black_a(0.02), 0.),
                 linear_color_stop(theme::black_a(0.9), 1.),
             )))
-            .child(
+            .children(self.rank(&product).map(|r| {
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .rounded(px(5.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .bg(theme::black_a(0.78))
+                    .text_color(rgb(0xffffff))
+                    .font_weight(theme::W_BOLD)
+                    .text_size(px(12.))
+                    .child(format!("#{r}"))
+            }))
+            .children(badge.map(|label| {
                 div()
                     .absolute()
                     .top(px(8.))
                     .right(px(8.))
                     .rounded(px(5.))
-                    .px(px(7.))
-                    .py(px(3.))
-                    .bg(theme::black_a(0.78))
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(11.))
-                    .child(self.action_label(game)),
-            )
+                    .px(px(8.))
+                    .py(px(4.))
+                    .bg(if owned.is_some() || giveaway || current.is_some_and(|p| p.discount_percent > 0) {
+                        theme::accent().into()
+                    } else {
+                        theme::black_a(0.78)
+                    })
+                    .text_color(if owned.is_some() || giveaway || current.is_some_and(|p| p.discount_percent > 0) {
+                        theme::on_accent()
+                    } else {
+                        rgb(0xffffff)
+                    })
+                    .font_weight(theme::W_BOLD)
+                    .text_size(px(12.))
+                    .child(label)
+            }))
             .child(
                 div()
                     .absolute()
@@ -688,8 +1146,9 @@ impl DiscoverPage {
                             .items_center()
                             .text_size(px(12.))
                             .child(game.product.store.name())
-                            .child(self.status_line(game)),
-                    ),
+                            .child(self.price_block(game, offer, true)),
+                    )
+                    .children(Self::claim_until(game).map(|expiry| div().text_size(px(11.)).text_color(rgba(0xffffffe0)).child(expiry))),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_game(product.clone(), cx)))
     }
@@ -699,11 +1158,24 @@ impl DiscoverPage {
             .flex()
             .flex_col()
             .gap(px(9.))
-            .child(self.title(label, 21.))
+            .child(
+                div().flex().items_center().justify_between().child(self.title(label, 21.)).children(
+                    (id == "discover-trending")
+                        .then(|| self.chart_note())
+                        .flatten()
+                        .map(|note| div().text_size(px(12.)).text_color(theme::text_muted()).child(note)),
+                ),
+            )
             .when(games.is_empty(), |d| d.child(div().text_color(theme::text_muted()).child(empty)))
             .when(!games.is_empty(), |d| {
                 d.child(
-                    div().id(id).flex().gap(px(12.)).w_full().overflow_x_scroll().children(games.iter().map(|g| self.card(g, false, cx))),
+                    div()
+                        .id(id)
+                        .flex()
+                        .gap(px(12.))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .children(games.iter().map(|g| self.card(g, false, id == "discover-offers" || id == "discover-giveaways", cx))),
                 )
             })
     }
@@ -716,7 +1188,7 @@ impl DiscoverPage {
             .id("discover-hero")
             .relative()
             .w_full()
-            .h(if console::active() { u(300.) } else { px(286.) })
+            .h(if console::active() { u(220.) } else { px(242.) })
             .rounded(px(16.))
             .border_2()
             .border_color(if focused { theme::accent().into() } else { theme::ink_a(0.14) })
@@ -735,14 +1207,42 @@ impl DiscoverPage {
                     .absolute()
                     .left(px(26.))
                     .right(px(26.))
-                    .bottom(px(25.))
+                    .bottom(px(20.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .text_color(rgb(0xffffff))
                     .child(div().text_size(px(13.)).child(tr!("CURATED SPOTLIGHT · EXPERIMENT")))
-                    .child(self.title(game.title.clone(), 38.))
-                    .child(div().text_size(px(16.)).child(format!("{} · {}", game.product.store.name(), self.status_line(game))))
+                    .child(self.title(game.title.clone(), 38.).max_w(px(740.)).truncate())
+                    .when(!game.description.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(px(620.))
+                                .text_size(px(14.))
+                                .truncate()
+                                .child(game.description.replace("&quot;", "\"").replace("&amp;", "&")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .text_size(px(16.))
+                            .child(game.product.store.name())
+                            .child(self.price_block(game, true, true))
+                            .children(game.current_price(now()).filter(|p| p.discount_percent > 0 && !game.is_giveaway(now())).map(|p| {
+                                div()
+                                    .bg(theme::accent())
+                                    .text_color(theme::on_accent())
+                                    .rounded(px(5.))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .font_weight(theme::W_BOLD)
+                                    .child(format!("−{}%", p.discount_percent))
+                            })),
+                    )
+                    .children(Self::claim_until(game).map(|expiry| div().text_size(px(12.)).child(expiry)))
                     .child(
                         div()
                             .flex()
@@ -776,19 +1276,25 @@ impl DiscoverPage {
     }
 
     fn desktop(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap(px(20.)).w_full();
+        let mut body = div().flex().flex_col().gap(px(13.)).w_full();
         let toolbar = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(8.))
             .child(div().flex_1().min_w(px(150.)).child(fields::search_box(&self.input)))
-            .child(
-                button("discover-search", ButtonKind::Glass, tr!("Search Steam")).on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-            )
+            .when(self.included(Store::Steam, cx), |d| {
+                d.child(
+                    button("discover-search", ButtonKind::Glass, tr!("Search Steam"))
+                        .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                )
+            })
             .child(button("discover-settings", ButtonKind::Glass, tr!("Stores & filters")).on_click(cx.listener(|this, _, _, cx| {
                 this.settings = !this.settings;
                 this.selected = None;
+                if !this.settings {
+                    this.start_home(false, cx);
+                }
                 cx.notify();
             })))
             .child(button("discover-wish", ButtonKind::Glass, tr!("Wishlist")).on_click(cx.listener(|this, _, _, cx| {
@@ -796,7 +1302,11 @@ impl DiscoverPage {
                 this.selected = None;
                 this.settings = false;
                 cx.notify();
-            })));
+            })))
+            .child(
+                button("discover-load-shelf", ButtonKind::Glass, tr!("Refresh"))
+                    .on_click(cx.listener(|this, _, _, cx| this.check_shelf(cx))),
+            );
         body = body.child(toolbar);
         let mut chips = div().flex().flex_wrap().gap(px(6.));
         for store in std::iter::once(None).chain(self.store_rows(cx).into_iter().map(Some)) {
@@ -811,19 +1321,21 @@ impl DiscoverPage {
                     this.filter = store;
                     this.selected = None;
                     this.settings = false;
+                    this.start_home(false, cx);
                     cx.notify();
                 })),
             );
         }
-        body = body.child(chips);
-        if [Store::Steam, Store::Gog].into_iter().any(|s| self.visible(s, cx) && self.filter.is_none_or(|f| f == s)) {
-            body = body.child(
-                button("discover-load-shelf", ButtonKind::Glass, tr!("Check curated shelf"))
-                    .on_click(cx.listener(|this, _, _, cx| this.check_shelf(cx))),
-            );
-        }
-        if !self.status.is_empty() {
-            body = body.child(div().text_color(theme::text_muted()).child(self.status.clone()));
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(chips.flex_1())
+                .child(div().flex_none().text_size(px(12.)).text_color(theme::text_muted()).child("AUD")),
+        );
+        if self.loading || !self.status.is_empty() {
+            body = body.child(div().text_size(px(12.)).text_color(theme::text_muted()).child(self.status.clone()));
         }
         if self.pending_return.is_some() {
             body = body.child(
@@ -861,9 +1373,11 @@ impl DiscoverPage {
                 .child(div().text_color(theme::text_muted()).child(format!("{} · {}", game.product.store.name(), game.release)))
                 .child(game.description.clone())
                 .child(self.title(tr!("Official offers"), 21.))
-                .child(Self::game_price(&game))
+                .child(self.price_block(&game, true, false))
+                .children(Self::claim_until(&game).map(|expiry| div().child(expiry)))
                 .child(
-                    game.checked_at
+                    game.price_checked_at
+                        .or(game.checked_at)
                         .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
                         .map(|t| format!("{} UTC", t.format("%Y-%m-%d %H:%M")))
                         .unwrap_or_else(|| tr!("Not checked").into()),
@@ -909,38 +1423,12 @@ impl DiscoverPage {
                 cx,
             ));
         }
-        if let Some(game) = games.first() {
-            body = body.child(self.hero(game, false, cx));
+        if let Some(game) = self.spotlight(&games) {
+            body = body.child(self.hero(&game, false, cx));
         }
-        let subset = |f: fn(&Game) -> bool| games.iter().filter(|g| f(g)).cloned().collect::<Vec<_>>();
-        body = body
-            .child(self.shelf("discover-featured", tr!("Curated picks · not a ranking"), &games, tr!("No enabled listings"), cx))
-            .child(self.shelf(
-                "discover-discounts",
-                tr!("Discounts"),
-                &subset(|g| g.price.as_ref().is_some_and(|p| p.fresh(now()) && p.discount_percent >= 20)),
-                tr!("No verified current discounts"),
-                cx,
-            ))
-            .child(self.shelf(
-                "discover-local",
-                tr!("Local multiplayer & controllers"),
-                &subset(|g| g.local_multiplayer || g.controllers),
-                tr!("Check a listing to verify support"),
-                cx,
-            ))
-            .child(self.shelf(
-                "discover-upcoming",
-                tr!("Upcoming releases"),
-                &subset(|g| g.upcoming),
-                tr!("No verified upcoming releases"),
-                cx,
-            ))
-            .child(self.shelf("discover-new", tr!("New releases"), &subset(recent_release), tr!("No verified recent releases"), cx))
-            .child(self.title(tr!("Trending"), 21.))
-            .child(tr!("No verified popularity feed available."))
-            .child(self.title(tr!("Free-to-keep giveaways"), 21.))
-            .child(tr!("No verified giveaway feed available; free-to-play is not ownership."));
+        for row in self.home_shelves(&games, cx) {
+            body = body.child(self.shelf(row.id, row.title, &row.games, row.empty, cx));
+        }
         body.child(self.title(tr!("Explore storefronts"), 21.)).child(div().flex().flex_wrap().gap(px(8.)).children(
             self.store_rows(cx).into_iter().filter(|s| self.filter.is_none_or(|f| f == *s)).map(|store| {
                 button(
@@ -979,8 +1467,10 @@ impl DiscoverPage {
         let mut rows = vec![Row::toggle("connected", tr!("Connected only"), self.prefs.connected_only)];
         for store in Store::ALL {
             let connected = stores::connected(store_page(store), cx);
-            let detail = if store.capabilities().catalogue {
-                tr!("Curated listing checks")
+            let detail = if store == Store::Epic {
+                tr!("Free-to-keep giveaways")
+            } else if matches!(store, Store::Gog | Store::Steam) {
+                tr!("Australian prices & offers")
             } else if store == Store::Xbox && !cfg!(windows) {
                 tr!("Website only · PC Game Pass requires Windows")
             } else {
@@ -1010,6 +1500,8 @@ impl DiscoverPage {
         }
         let visible: Vec<_> = Store::ALL.into_iter().filter(|s| self.visible(*s, cx)).collect();
         self.queued.retain(|p| visible.contains(&p.store));
+        self.art_queue.retain(|p| visible.contains(&p.store));
+        self.feed_queue.retain(|kind| visible.contains(&kind.store()));
         self.save(cx);
         cx.notify();
     }
@@ -1028,7 +1520,8 @@ impl DiscoverPage {
                 Row::info(
                     "checked",
                     tr!("Last checked (UTC)"),
-                    game.checked_at
+                    game.price_checked_at
+                        .or(game.checked_at)
                         .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
                         .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                         .unwrap_or_else(|| tr!("Not checked").into()),
@@ -1041,6 +1534,9 @@ impl DiscoverPage {
                     if self.prefs.wishlist.contains(&game.product) { tr!("Remove from wishlist") } else { tr!("Add to wishlist") },
                 ),
             ];
+            if let Some(expiry) = Self::claim_until(&game) {
+                rows.insert(2, Row::info("expiry", tr!("Free to keep"), expiry));
+            }
             rows.push(Row::header(tr!("Alternative storefront offers")));
             if let Some(alt) = self.alternative_game(&game, cx) {
                 rows.push(Row::action("alternative", alt.product.store.name()).desc(Self::game_price(&alt)));
@@ -1059,8 +1555,8 @@ impl DiscoverPage {
             BrowseItem::Control("settings", tr!("Stores & filters")),
             BrowseItem::Control("wishlist", if self.wishlist { tr!("All games") } else { tr!("Wishlist") }),
         ];
-        if [Store::Steam, Store::Gog].into_iter().any(|s| self.visible(s, cx) && self.filter.is_none_or(|f| f == s)) {
-            controls.push(BrowseItem::Control("load", tr!("Check curated shelf")));
+        if [Store::Steam, Store::Gog, Store::Epic].into_iter().any(|s| self.included(s, cx)) {
+            controls.push(BrowseItem::Control("load", tr!("Refresh")));
         }
         if self.pending_return.is_some() {
             controls.push(BrowseItem::Control("return", tr!("Refresh library")));
@@ -1075,45 +1571,22 @@ impl DiscoverPage {
         let games = self.games(cx);
         let browsing = !self.wishlist && self.query.trim().is_empty();
         if browsing {
-            if let Some(game) = games.first() {
-                rows.push(row("", vec![BrowseItem::Hero(game.clone())], ""));
+            // Keep the hero row structurally stable while asynchronously
+            // populating the shelves, preserving controller focus.
+            rows.push(row("", self.spotlight(&games).map(BrowseItem::Hero).into_iter().collect(), ""));
+            for shelf in self.home_shelves(&games, cx) {
+                rows.push(row(shelf.title, shelf.games.into_iter().map(|g| BrowseItem::Card(g, shelf.offers)).collect(), shelf.empty));
             }
-        }
-        rows.push(row(
-            if self.wishlist {
-                tr!("Wishlist")
-            } else if browsing {
-                tr!("Curated picks · not a ranking")
-            } else {
-                tr!("Search results")
-            },
-            games.iter().cloned().map(BrowseItem::Card).collect(),
-            tr!("No matching games"),
-        ));
-        if browsing {
-            let shelves: [(&str, fn(&Game) -> bool, &str); 4] = [
-                (
-                    tr!("Discounts"),
-                    |g| g.price.as_ref().is_some_and(|p| p.fresh(now()) && p.discount_percent >= 20),
-                    tr!("No verified current discounts"),
-                ),
-                (
-                    tr!("Local multiplayer & controllers"),
-                    |g| g.local_multiplayer || g.controllers,
-                    tr!("Check a listing to verify support"),
-                ),
-                (tr!("Upcoming releases"), |g| g.upcoming, tr!("No verified upcoming releases")),
-                (tr!("New releases"), recent_release, tr!("No verified recent releases")),
-            ];
-            for (title, predicate, empty) in shelves {
-                rows.push(row(title, games.iter().filter(|g| predicate(g)).cloned().map(BrowseItem::Card).collect(), empty));
-            }
-            rows.push(row(tr!("Trending"), vec![], tr!("No verified popularity feed available.")));
-            rows.push(row(tr!("Free-to-keep giveaways"), vec![], tr!("No verified giveaway feed available.")));
             rows.push(row(
                 tr!("Explore storefronts"),
                 stores.into_iter().filter(|s| self.filter.is_none_or(|f| f == *s)).map(BrowseItem::Store).collect(),
                 tr!("No enabled storefronts"),
+            ));
+        } else {
+            rows.push(row(
+                if self.wishlist { tr!("Wishlist") } else { tr!("Search results") },
+                games.into_iter().map(|g| BrowseItem::Card(g, false)).collect(),
+                tr!("No matching games"),
             ));
         }
         rows
@@ -1126,8 +1599,9 @@ impl DiscoverPage {
                 self.filter = store;
                 self.selected = None;
                 self.focus.column = 0;
+                self.start_home(false, cx);
             }
-            BrowseItem::Hero(game) | BrowseItem::Card(game) => self.open_game(game.product, cx),
+            BrowseItem::Hero(game) | BrowseItem::Card(game, _) => self.open_game(game.product, cx),
             BrowseItem::Store(store) => {
                 if self.visible(store, cx) {
                     cx.open_url(store.website());
@@ -1140,7 +1614,7 @@ impl DiscoverPage {
     fn browse_button(&self, item: &BrowseItem, focused: bool, id: String, cx: &mut Context<Self>) -> AnyElement {
         match item {
             BrowseItem::Hero(game) => self.hero(game, focused, cx).into_any_element(),
-            BrowseItem::Card(game) => self.card(game, focused, cx).into_any_element(),
+            BrowseItem::Card(game, offer) => self.card(game, focused, *offer, cx).into_any_element(),
             _ => {
                 let label = match item {
                     BrowseItem::Control(_, label) => (*label).into(),
@@ -1174,11 +1648,18 @@ impl DiscoverPage {
             .track_scroll(&self.browse_scroll)
             .flex()
             .flex_col()
-            .gap(u(16.))
+            .gap(u(10.))
             .children(rows.iter().enumerate().map(|(i, row)| {
-                let mut area = div().flex().flex_col().flex_none().gap(u(8.)).w_full();
+                let mut area = div().flex().flex_col().flex_none().gap(u(6.)).w_full();
                 if !row.title.is_empty() {
-                    area = area.child(self.title(row.title, 23.));
+                    area = area.child(
+                        div().flex().items_center().justify_between().child(self.title(row.title, 21.)).children(
+                            (row.title == tr!("Trending · Steam most played worldwide"))
+                                .then(|| self.chart_note())
+                                .flatten()
+                                .map(|note| div().text_size(px(12.)).text_color(theme::text_muted()).child(note)),
+                        ),
+                    );
                 }
                 if row.items.is_empty() {
                     return area.child(div().text_color(theme::text_muted()).child(row.empty));
@@ -1314,7 +1795,7 @@ impl DiscoverPage {
                 div()
                     .flex()
                     .items_center()
-                    .h(u(76.))
+                    .h(u(58.))
                     .px(u(46.))
                     .gap(u(24.))
                     .child(kit::wordmark(&stores::title().to_uppercase()))
@@ -1332,14 +1813,17 @@ impl DiscoverPage {
                     .px(u(36.))
                     .pb(u(12.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(self.title(tr!("Discover"), 32.))
-                            .child(div().text_color(theme::text_muted()).child(tr!("Australia · AUD · Experimental"))),
+                        div().flex().items_center().justify_between().child(self.title(tr!("Discover"), 28.)).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(12.))
+                                .text_color(theme::text_muted())
+                                .text_size(px(13.))
+                                .when(!self.status.is_empty(), |d| d.child(self.status.clone()))
+                                .child(tr!("Australia · AUD · Experimental")),
+                        ),
                     )
-                    .when(!self.status.is_empty(), |d| d.child(div().text_color(theme::text_muted()).child(self.status.clone())))
                     .child(content),
             )
             .children(self.layer.view())
