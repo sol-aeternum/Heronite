@@ -287,6 +287,30 @@ fn loader_with_png(dir: &std::path::Path, threads: usize) -> (Loader, ImageRef) 
 }
 
 #[test]
+fn loader_reports_the_successful_candidate_on_decode_and_thumb_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_png(&path, 84, 60, |_, _| [1, 2, 3, 255]);
+    let image = ImageRef::File(path);
+    let loader = Loader::new(LoaderConfig::new(opts(dir.path())));
+    let req = Request {
+        chain: vec![ImageRef::File(dir.path().join("missing.png")), image.clone()],
+        width: 20,
+        height: 20,
+        variant: Variant::Fit { ink: None },
+        priority: 1,
+    };
+    for _ in 0..2 {
+        let (tx, rx) = mpsc::channel();
+        loader.submit_with_source(req.clone(), move |result| tx.send(result).unwrap());
+        let (decoded, source) = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(source, image);
+        assert_eq!((decoded.width, decoded.height), (20, 14));
+    }
+    assert_eq!(std::fs::read_dir(dir.path().join("thumbs")).unwrap().count(), 1);
+}
+
+#[test]
 fn loader_dedups_in_flight_requests() {
     let dir = tempfile::tempdir().unwrap();
     let (l, img) = loader_with_png(dir.path(), 1);

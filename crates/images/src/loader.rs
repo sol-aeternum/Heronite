@@ -12,6 +12,8 @@ use std::thread::JoinHandle;
 /// share one decode; take the buffer with [`Decoded::from_shared`](crate::Decoded::from_shared)
 /// (zero-copy when you are the only holder, which is the common case).
 pub type LoadResult = Result<Arc<crate::Decoded>, ImageError>;
+/// Like LoadResult, including the candidate which actually loaded.
+pub type SourceLoadResult = Result<(Arc<crate::Decoded>, ImageRef), ImageError>;
 
 /// Identity of a request: same chain + size + variant => same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +59,7 @@ impl LoaderConfig {
     }
 }
 
-type Callback = Box<dyn FnOnce(LoadResult) + Send + 'static>;
+type Callback = Box<dyn FnOnce(SourceLoadResult) + Send + 'static>;
 
 struct Entry {
     req: Request,
@@ -108,6 +110,12 @@ impl Loader {
     /// priority is raised to the max of both. Returns the request key (usable
     /// with [`set_priority`](Self::set_priority) / [`cancel`](Self::cancel)).
     pub fn submit(&self, req: Request, done: impl FnOnce(LoadResult) + Send + 'static) -> RequestKey {
+        self.submit_with_source(req, move |res| done(res.map(|(decoded, _)| decoded)))
+    }
+
+    /// Like submit, but also reports which candidate supplied the pixels,
+    /// including when a cached thumb is used.
+    pub fn submit_with_source(&self, req: Request, done: impl FnOnce(SourceLoadResult) + Send + 'static) -> RequestKey {
         let key = req.key();
         let mut st = self.lock();
         if st.shutdown {
@@ -216,9 +224,9 @@ fn worker(s: Arc<Shared>) {
             }
         };
 
-        let result: LoadResult =
-            match catch_unwind(AssertUnwindSafe(|| crate::load(&req.chain, req.width, req.height, req.variant, &s.opts))) {
-                Ok(r) => r.map(Arc::new),
+        let result: SourceLoadResult =
+            match catch_unwind(AssertUnwindSafe(|| crate::load_with_source(&req.chain, req.width, req.height, req.variant, &s.opts))) {
+                Ok(r) => r.map(|(decoded, source)| (Arc::new(decoded), source)),
                 Err(p) => Err(ImageError::Panic(
                     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default(),
                 )),

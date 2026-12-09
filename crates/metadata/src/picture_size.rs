@@ -75,9 +75,20 @@ pub fn fetch_size(http: &Http, url: &str) -> Result<Option<(u32, u32)>> {
 
 /// The size of the picture in the file `path`, from its first bytes.
 pub fn file_size(path: &Path) -> Option<(u32, u32)> {
-    let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(HEAD_MAX as u64).read_to_end(&mut head).ok()?;
-    picture_size(&head)
+    // Most image headers fit in this first read. Only JPEGs with large
+    // metadata segments (or AVIF with a large meta box) need more of the file.
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::with_capacity(4 * 1024);
+    let mut want = head.capacity();
+    loop {
+        file.by_ref().take((want - head.len()) as u64).read_to_end(&mut head).ok()?;
+        match read_head(&head) {
+            Head::Size(w, h) => return Some((w, h)),
+            Head::Unknown => return None,
+            Head::More if head.len() < want || want == HEAD_MAX => return None,
+            Head::More => want = (want * 2).min(HEAD_MAX),
+        }
+    }
 }
 
 /// What `head` (a file's first bytes) says of its size.
@@ -424,6 +435,12 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(file_size(&path), Some((600, 900)));
         assert_eq!(file_size(&dir.path().join("missing.png")), None);
+        let large_jpeg = dir.path().join("large-exif.jpg");
+        std::fs::write(&large_jpeg, jpeg_of(424, 725, 15_000, 0xc0)).unwrap();
+        assert_eq!(file_size(&large_jpeg), Some((424, 725)));
+        let truncated = dir.path().join("truncated.jpg");
+        std::fs::write(&truncated, [0xff, 0xd8, 0xff, 0xe1]).unwrap();
+        assert_eq!(file_size(&truncated), None);
     }
 
     #[test]

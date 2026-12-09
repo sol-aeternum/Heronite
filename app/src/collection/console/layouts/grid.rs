@@ -5,13 +5,19 @@
 //! console-only state: they never change the desktop Collection's filters.
 //! Show, Sort and Favourites outlast console mode (`Filters::keep_in`).
 
+mod packing;
+
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::categories::{Categories, UNCATEGORIZED};
-use heronite_data::console_theme::{GridPanel, GridPanelArt, KeptFilters, TabSpec, TileShape};
+use heronite_data::console_theme::{GridPanel, GridPanelArt, KeptFilters, TabSpec, TileShape, TileTitles};
 use heronite_data::{CollectionGame, Library};
 use heronite_i18n::{n_, tr};
 
+use self::packing::PackedRows;
 use super::super::super::CollectionView;
 use super::super::choices::Pick;
 use super::super::hero::{clip, HeroSize};
@@ -39,11 +45,86 @@ pub(crate) struct Nav {
     /// The filters changed: back to the top at once.
     pub restart: bool,
     pub cols: usize,
+    /// The last adaptive layout's focused row and geometry, so a reflow
+    /// reveals the same game even when the user didn't press a direction.
+    adaptive_focus: Option<AdaptiveFocus>,
+    adaptive_cache: Option<AdaptiveCache>,
 }
 
 impl Default for Nav {
     fn default() -> Self {
-        Self { toolbar: None, index: 0, filters: Filters::default(), scroll: Glide::new(Axis::Y), reveal: false, restart: false, cols: 6 }
+        Self {
+            toolbar: None,
+            index: 0,
+            filters: Filters::default(),
+            scroll: Glide::new(Axis::Y),
+            reveal: false,
+            restart: false,
+            cols: 6,
+            adaptive_focus: None,
+            adaptive_cache: None,
+        }
+    }
+}
+
+/// Every adaptive row has the same maximum height, including the space for
+/// focus lift and title labels. Individual covers are sized in proportion
+/// to their shape, bottom-aligned, and packed by actual width in the current
+/// filtered, sorted key order.
+struct AdaptiveGeometry {
+    packed: PackedRows,
+    row_h: f32,
+    gap: f32,
+    line_h: f32,
+    pad_y: f32,
+    room: f32,
+}
+
+/// Pack only when the order or ratios really change. Checking the current
+/// keys is cheap compared with resolving every game's platform on every
+/// frame of a scroll or focus animation.
+struct AdaptiveCache {
+    keys: Vec<SharedString>,
+    key: GeometryKey,
+    geometry: Rc<AdaptiveGeometry>,
+}
+
+struct GeometryKey {
+    library: Weak<Library>,
+    revision: u64,
+    room: f32,
+    row_h: f32,
+    header: bool,
+    titles: TileTitles,
+}
+
+impl GeometryKey {
+    fn matches(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.library, &other.library)
+            && self.revision == other.revision
+            && self.room == other.room
+            && self.row_h == other.row_h
+            && self.header == other.header
+            && self.titles == other.titles
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AdaptiveFocus {
+    index: usize,
+    row: usize,
+    line_h: f32,
+    room: f32,
+    viewport_h: f32,
+}
+
+impl AdaptiveFocus {
+    fn reflowed(self, old: Self) -> bool {
+        // Moving the mouse to a new index doesn't itself scroll the grid.
+        (self.index == old.index && self.row != old.row)
+            || self.line_h != old.line_h
+            || self.room != old.room
+            || self.viewport_h != old.viewport_h
     }
 }
 
@@ -318,12 +399,60 @@ impl CollectionView {
         (((vw - 2. * SIDE - taken + GAP) / (tw + GAP)).floor() as usize).max(2)
     }
 
+    /// Current viewport estimate before the scroll handle has the new
+    /// layout (including a taller window or changed hint-bar visibility).
+    fn adaptive_grid_viewport(&self, window: &Window, panel: bool) -> Pixels {
+        let header = 46. + 16.; // chip bar and its bottom padding
+        let title = if panel { 0. } else { 44. };
+        u((super::body_height(window, self.hints_visible()) - header - title).max(1.))
+    }
+
+    fn adaptive_grid_geometry(
+        &mut self,
+        tab: usize,
+        window: &Window,
+        panel: bool,
+        rail: bool,
+        keys: &[SharedString],
+    ) -> Rc<AdaptiveGeometry> {
+        let vw = super::body_width(window);
+        let taken = if panel { panel_width(vw) + SIDE } else { 0. } + if rail { RAIL } else { 0. };
+        let room = (vw - 2. * SIDE - taken).max(1.);
+        let row_h = self.console_adaptive_height();
+        let theme = look::theme();
+        let key = GeometryKey {
+            library: self.lib.as_ref().map_or_else(Weak::new, Arc::downgrade),
+            revision: self.adaptive_layout_revision(),
+            room,
+            row_h,
+            header: theme.tiles.header,
+            titles: theme.tiles.titles,
+        };
+        if let Some(cache) = &self.tab_nav(tab).grid.adaptive_cache {
+            if cache.key.matches(&key) && cache.keys == keys {
+                return cache.geometry.clone();
+            }
+        }
+        // Focus Lift can grow the tile by 7% on each side. Leave that
+        // space, including at the top of the scroll area; wide covers need
+        // more horizontal room for their focus mark than portrait covers.
+        let gap = GAP.max(row_h * 0.12);
+        let pad_y = (GAP / 2.).max(row_h * 0.08 + 2.);
+        let line_h = row_h + 2. * pad_y + label_room();
+        let packed = PackedRows::new(keys.iter().map(|key| self.adaptive_tile_size(key, row_h, room)), room, gap, row_h);
+        let geometry = Rc::new(AdaptiveGeometry { packed, row_h, gap, line_h, pad_y, room });
+        self.tab_nav(tab).grid.adaptive_cache = Some(AdaptiveCache { keys: keys.to_vec(), key, geometry: geometry.clone() });
+        geometry
+    }
+
     pub(super) fn render_grid(&mut self, tab: usize, spec: &TabSpec, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(lib) = self.lib.clone() else { return div().into_any_element() };
         let panel = look::theme().layouts.grid_panel == GridPanel::Right;
         let rail = self.grid_letters(tab);
         let cols = self.grid_cols(window, panel, rail);
         let keys = self.grid_keys(tab, spec);
+        let adaptive = self.adaptive_covers_enabled().then(|| self.adaptive_grid_geometry(tab, window, panel, rail, &keys));
+        let viewport_h = adaptive.as_ref().map_or(0., |_| f32::from(self.adaptive_grid_viewport(window, panel)));
         let search = self.console.search.clone();
         let group = self.console.tab_navs.get(tab).map_or(0, |n| n.grid.filters.group);
         let group = group.checked_sub(1).and_then(|i| self.smart_groups.groups.get(i)).map(|g| g.name.clone());
@@ -335,16 +464,52 @@ impl CollectionView {
         nav.cols = cols;
         nav.index = nav.index.min(keys.len().saturating_sub(1));
         let grid_focus = nav.toolbar.is_none();
-        if nav.restart {
-            nav.restart = false;
+        let restarted = std::mem::take(&mut nav.restart);
+        if restarted {
             nav.scroll.reset();
         }
         let (_, th) = self.console_tile_size();
         let nav = &mut self.tab_nav(tab).grid;
-        if nav.reveal && !keys.is_empty() {
-            nav.reveal = false;
-            // The focused row in sight with a part of the next one.
-            nav.scroll.go(Goal::Reveal { ix: nav.index / cols, margin: th * 0.35 });
+        if let Some(geo) = adaptive.as_ref() {
+            if let Some(tile) = geo.packed.tile(nav.index) {
+                let focus = AdaptiveFocus { index: nav.index, row: tile.row, room: geo.room, line_h: geo.line_h, viewport_h };
+                let reflow = nav.adaptive_focus.replace(focus).is_none_or(|old| focus.reflowed(old));
+                if nav.reveal || (grid_focus && reflow && !restarted) {
+                    nav.reveal = false;
+                    let goal = Goal::RevealRange {
+                        start: tile.row as f32 * geo.line_h,
+                        end: (tile.row + 1) as f32 * geo.line_h,
+                        margin: geo.row_h * 0.35,
+                    };
+                    let current = (-f32::from(nav.scroll.handle().offset().y) / f32::from(u(geo.line_h))).max(0.) as usize;
+                    // Don't pass thousands of covers (and their lazy image
+                    // requests) on a big letter jump or resize.
+                    if tile.row.abs_diff(current) > 10 {
+                        nav.scroll.jump(goal);
+                    } else {
+                        nav.scroll.go(goal);
+                    }
+                }
+            } else {
+                nav.adaptive_focus = None;
+            }
+        } else {
+            // A theme/global preference can change while this tab is open.
+            // The fixed mode's row numbers no longer match its old scroll.
+            let switched = nav.adaptive_focus.take().is_some();
+            nav.adaptive_cache = None;
+            nav.reveal |= switched;
+            if nav.reveal && !keys.is_empty() {
+                nav.reveal = false;
+                let row = nav.index / cols;
+                // The focused row in sight with a part of the next one.
+                if switched {
+                    let line_h = th + GAP + label_room();
+                    nav.scroll.go(Goal::RevealRange { start: row as f32 * line_h, end: (row + 1) as f32 * line_h, margin: th * 0.35 });
+                } else {
+                    nav.scroll.go(Goal::Reveal { ix: row, margin: th * 0.35 });
+                }
+            }
         }
         let (index, toolbar) = (nav.index, nav.toolbar);
         let focused = keys.get(index).cloned();
@@ -408,7 +573,11 @@ impl CollectionView {
         let body = if keys.is_empty() {
             kit::empty(Icon::FaSearch, tr!("No games match"), tr!("Change the filters above or the search (Y).")).into_any_element()
         } else {
-            let scroller = self.grid_scroller(tab, &keys, cols, grid_focus, window);
+            let scroller = if let Some(geo) = adaptive.as_ref() {
+                self.adaptive_grid_scroller(tab, &keys, geo, grid_focus, window)
+            } else {
+                self.grid_scroller(tab, &keys, cols, grid_focus, window)
+            };
             let current = game.as_ref().map_or('#', |g| letter_of(&g.sort_key));
             div()
                 .flex()
@@ -451,32 +620,98 @@ impl CollectionView {
             if near || r.abs_diff(index / cols) <= 1 {
                 for (c, key) in chunk.iter().enumerate() {
                     let j = r * cols + c;
-                    let click = self.cover_click(move |this| {
-                        let nav = &mut this.tab_nav(tab).grid;
-                        let moved = nav.toolbar.is_some() || nav.index != j;
-                        (nav.toolbar, nav.index, nav.reveal) = (None, j, true);
-                        moved
-                    });
                     let on = grid_focus && j == index;
-                    let tile = self.console_tile(key, tw, th, on, visible, window).on_mouse_down(MouseButton::Left, click);
-                    // The mouse over a cover moves the focus there (the grid stays still).
-                    let tile = if on {
-                        tile
-                    } else {
-                        // No reveal: the grid does not scroll under the pointer.
-                        tile.on_mouse_move(self.cover_hover(move |this| {
-                            let nav = &mut this.tab_nav(tab).grid;
-                            let moved = nav.toolbar.is_some() || nav.index != j;
-                            (nav.toolbar, nav.index) = (None, j);
-                            moved
-                        }))
-                    };
-                    line = line.child(tile);
+                    let tile = self.console_tile(key, tw, th, on, visible, window);
+                    line = line.child(self.grid_tile_pointer(tile, tab, j, on));
                 }
             }
             grid = grid.child(line);
         }
         grid.child(glide.driver())
+    }
+
+    /// Virtualize the adaptive grid by its equal-height rows. The spacer
+    /// carries the full content height; only visible and nearby rows are
+    /// actual elements. Each row's position is independent of which other
+    /// rows happen to be rendered.
+    fn adaptive_grid_scroller(
+        &mut self,
+        tab: usize,
+        keys: &[SharedString],
+        geo: &AdaptiveGeometry,
+        grid_focus: bool,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let nav = &self.tab_nav(tab).grid;
+        let index = nav.index;
+        let focus_row = geo.packed.tile(index).map_or(0, |tile| tile.row);
+        let glide = nav.scroll.clone();
+        let scroll = glide.handle().clone();
+        let panel = look::theme().layouts.grid_panel == GridPanel::Right;
+        // The handle supplies the actual viewport after layout. The estimate
+        // covers the first frame of a resize so newly exposed rows aren't
+        // blank before that handle catches up.
+        let view_h = scroll.bounds().size.height.max(self.adaptive_grid_viewport(window, panel));
+        let seen = super::in_sight(scroll.offset().y, geo.line_h, view_h);
+        let rows_h = geo.line_h * geo.packed.row_count() as f32;
+        let mut rows = div().relative().flex_none().w_full().h(u(rows_h));
+        for r in geo.packed.active_rows(*seen.start(), *seen.end(), focus_row) {
+            let visible = seen.contains(&r) || r.abs_diff(focus_row) <= 1;
+            let mut line = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(u(r as f32 * geo.line_h))
+                .flex()
+                .gap(u(geo.gap))
+                .h(u(geo.line_h))
+                .px(u(PAD))
+                .pt(u(geo.pad_y));
+            for j in geo.packed.row(r) {
+                let key = &keys[j];
+                let bounds = geo.packed.tile(j).expect("packed tile");
+                let on = grid_focus && j == index;
+                let tile = self.console_adaptive_tile(key, bounds.width, bounds.height, on, visible, window);
+                // Keep each game's cover and its label at the common bottom
+                // baseline; the margin is outside the tile's hitbox/chrome.
+                line = line.child(self.grid_tile_pointer(tile, tab, j, on).mt(u(bounds.top)));
+            }
+            rows = rows.child(line);
+        }
+        div()
+            .id(("console-grid", tab))
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .px(u(SIDE - PAD))
+            .child(rows)
+            // Separate the tail from the virtual row extent; this makes the
+            // last focus lift/label fully visible when scrolled to the end.
+            .child(div().flex_none().h(u(24.)))
+            .child(glide.driver())
+    }
+
+    fn grid_tile_pointer(&self, tile: Div, tab: usize, j: usize, on: bool) -> Div {
+        let click = self.cover_click(move |this| {
+            let nav = &mut this.tab_nav(tab).grid;
+            let moved = nav.toolbar.is_some() || nav.index != j;
+            (nav.toolbar, nav.index, nav.reveal) = (None, j, true);
+            moved
+        });
+        let tile = tile.on_mouse_down(MouseButton::Left, click);
+        // The mouse over a cover moves the focus there (the grid stays still).
+        if on {
+            tile
+        } else {
+            // No reveal: the grid does not scroll under the pointer.
+            tile.on_mouse_move(self.cover_hover(move |this| {
+                let nav = &mut this.tab_nav(tab).grid;
+                let moved = nav.toolbar.is_some() || nav.index != j;
+                (nav.toolbar, nav.index) = (None, j);
+                moved
+            }))
+        }
     }
 
     /// The focused game on the right of the grid: its picture (background or
@@ -565,6 +800,8 @@ impl CollectionView {
         let keys = self.grid_keys(tab, spec);
         let wrap = look::theme().nav.wrap;
         let by_letter = self.grid_letters(tab);
+        let panel = look::theme().layouts.grid_panel == GridPanel::Right;
+        let adaptive = self.adaptive_covers_enabled().then(|| self.adaptive_grid_geometry(tab, window, panel, by_letter, &keys));
         let nav = &mut self.tab_nav(tab).grid;
         let cols = nav.cols.max(1);
         let before = (nav.filters.show, nav.filters.favourites);
@@ -572,7 +809,10 @@ impl CollectionView {
             match pad {
                 Pad::Left => nav.toolbar = Some(at.min(chips.len() - 1).saturating_sub(1)),
                 Pad::Right => nav.toolbar = Some((at + 1).min(chips.len() - 1)),
-                Pad::Down if !keys.is_empty() => nav.toolbar = None,
+                Pad::Down if !keys.is_empty() => {
+                    nav.toolbar = None;
+                    nav.reveal |= adaptive.is_some();
+                }
                 Pad::A => {
                     let f = &mut nav.filters;
                     match chip {
@@ -614,16 +854,25 @@ impl CollectionView {
         let n = keys.len();
         let i = nav.index.min(n.saturating_sub(1));
         match pad {
+            // All rows keep the original key order, so left/right move
+            // through neighbors (including the next/previous row at an
+            // edge), retaining the fixed grid's existing wrap convention.
             Pad::Left | Pad::Right => nav.index = super::step(i, n, pad.dir(), wrap),
-            Pad::Up if i < cols => nav.toolbar = Some(0),
-            Pad::Up => nav.index = i - cols,
-            Pad::Down => nav.index = (i + cols).min(n.saturating_sub(1)),
+            Pad::Up if adaptive.as_ref().map_or(i < cols, |geo| geo.packed.tile(i).is_none_or(|tile| tile.row == 0)) => {
+                nav.toolbar = Some(0);
+            }
+            Pad::Up => nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols), |geo| geo.packed.vertical(i, -1)),
+            Pad::Down => nav.index = adaptive.as_ref().map_or_else(|| (i + cols).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 1)),
             Pad::RT | Pad::LT if by_letter => {
                 let letters: Vec<char> = keys.iter().map(|k| lib.get(k).map_or('#', |g| letter_of(&g.sort_key))).collect();
                 nav.index = jump_letter(&letters, i, pad == Pad::RT);
             }
-            Pad::ScrollDown | Pad::RT => nav.index = (i + cols * 3).min(n.saturating_sub(1)),
-            Pad::ScrollUp | Pad::LT => nav.index = i.saturating_sub(cols * 3),
+            Pad::ScrollDown | Pad::RT => {
+                nav.index = adaptive.as_ref().map_or_else(|| (i + cols * 3).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 3));
+            }
+            Pad::ScrollUp | Pad::LT => {
+                nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols * 3), |geo| geo.packed.vertical(i, -3));
+            }
             Pad::A | Pad::X => {
                 if let Some(k) = keys.get(i) {
                     self.console_activate(k.clone(), pad, window, cx);
@@ -690,6 +939,17 @@ mod tests {
     use super::*;
     // `gpui_kit::*` above brings gpui's own `test` macro.
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_reflow_reveals_the_selected_game_but_a_mouse_hover_does_not_scroll() {
+        let old = AdaptiveFocus { index: 5, row: 1, line_h: 220., room: 1000., viewport_h: 600. };
+        assert!(!old.reflowed(old));
+        assert!(!AdaptiveFocus { index: 12, row: 2, ..old }.reflowed(old));
+        assert!(AdaptiveFocus { row: 2, ..old }.reflowed(old));
+        assert!(AdaptiveFocus { room: 800., ..old }.reflowed(old));
+        assert!(AdaptiveFocus { line_h: 260., ..old }.reflowed(old));
+        assert!(AdaptiveFocus { viewport_h: 500., ..old }.reflowed(old));
+    }
 
     /// Show, Sort and Favourites outlast console mode; Status, Category,
     /// Store, System and Genre start from "any"; a value out of range reads

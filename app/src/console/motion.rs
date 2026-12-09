@@ -51,6 +51,9 @@ pub enum Goal {
     /// The least scroll that shows child `ix` with `margin` design px of
     /// what is around it.
     Reveal { ix: usize, margin: f32 },
+    /// Like Reveal, but for a logical element in a virtualized list whose
+    /// element may not exist. Its axis bounds and margin are in design px.
+    RevealRange { start: f32, end: f32, margin: f32 },
     /// A scroll position (px from the start).
     Offset(f32),
 }
@@ -99,10 +102,14 @@ impl Glide {
     /// frame.
     pub fn jump(&self, goal: Goal) {
         let current = -self.get(self.handle.offset());
-        if let Some(t) = self.target(goal, current) {
-            self.set(t);
-            *self.st.borrow_mut() = GlideState::default();
-            return;
+        // A logical range is recalculated when the new viewport/content
+        // have been laid out; the old scroll extent could have been shorter.
+        if !matches!(goal, Goal::RevealRange { .. }) {
+            if let Some(t) = self.target(goal, current) {
+                self.set(t);
+                *self.st.borrow_mut() = GlideState::default();
+                return;
+            }
         }
         let mut st = self.st.borrow_mut();
         st.goal = Some(goal);
@@ -145,29 +152,41 @@ impl Glide {
 
     /// Scroll position (positive) that satisfies `goal`, from the last layout.
     fn target(&self, goal: Goal, current: f32) -> Option<f32> {
-        let ix = match goal {
-            Goal::Start(ix) | Goal::Reveal { ix, .. } => ix,
+        let (start, end, view) = match goal {
             Goal::Offset(v) => return Some(v.clamp(0., self.get(self.handle.max_offset()).max(0.))),
-        };
-        let first = self.handle.bounds_for_item(0)?;
-        let item = self.handle.bounds_for_item(ix)?;
-        // A child with no size along the axis was not drawn last frame (a
-        // row of a group that just opened): wait for its layout.
-        let size = match self.axis {
-            Axis::X => item.size.width,
-            Axis::Y => item.size.height,
-        };
-        if size <= px(0.) {
-            return None;
-        }
-        let (start, end, view) = match self.axis {
-            Axis::X => (item.left() - first.left(), item.right() - first.left(), self.handle.bounds().size.width),
-            Axis::Y => (item.top() - first.top(), item.bottom() - first.top(), self.handle.bounds().size.height),
+            Goal::RevealRange { start, end, .. } => {
+                let view = match self.axis {
+                    Axis::X => self.handle.bounds().size.width,
+                    Axis::Y => self.handle.bounds().size.height,
+                };
+                if view <= px(0.) {
+                    return None;
+                }
+                (u(start), u(end), view)
+            }
+            Goal::Start(ix) | Goal::Reveal { ix, .. } => {
+                let first = self.handle.bounds_for_item(0)?;
+                let item = self.handle.bounds_for_item(ix)?;
+                // A child with no size along the axis was not drawn last
+                // frame (a row of a group that just opened): wait for it.
+                let size = match self.axis {
+                    Axis::X => item.size.width,
+                    Axis::Y => item.size.height,
+                };
+                if size <= px(0.) {
+                    return None;
+                }
+                match self.axis {
+                    Axis::X => (item.left() - first.left(), item.right() - first.left(), self.handle.bounds().size.width),
+                    Axis::Y => (item.top() - first.top(), item.bottom() - first.top(), self.handle.bounds().size.height),
+                }
+            }
         };
         let (start, end, view) = (f32::from(start), f32::from(end), f32::from(view));
         let max = self.get(self.handle.max_offset()).max(0.);
         let t = match goal {
             Goal::Start(_) | Goal::Offset(_) => start,
+            Goal::RevealRange { margin, .. } => reveal_range(start, end, view, current, f32::from(u(margin))),
             Goal::Reveal { margin, .. } => {
                 let m = f32::from(u(margin));
                 if end - start + 2. * m >= view || start - m < current {
@@ -221,6 +240,43 @@ impl Glide {
     pub fn driver(&self) -> impl IntoElement {
         let me = self.clone();
         canvas(move |_, window, _| me.step(window), |_, _, _, _| {}).absolute().top_0().left_0().size_0()
+    }
+}
+
+/// Include the requested margins when they fit. On narrow/short viewports,
+/// first contract the margin rather than needlessly cutting off an item
+/// that could be seen in full.
+fn reveal_range(start: f32, end: f32, view: f32, current: f32, margin: f32) -> f32 {
+    if end - start >= view {
+        return start;
+    }
+    let margin = margin.min((view - (end - start)) / 2.);
+    if start - margin < current {
+        start - margin
+    } else if end + margin > current + view {
+        end + margin - view
+    } else {
+        current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_range;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn virtual_reveal_keeps_visible_items_and_moves_only_as_far_as_needed() {
+        assert_eq!(reveal_range(200., 400., 500., 100., 50.), 100.);
+        assert_eq!(reveal_range(400., 600., 500., 100., 50.), 150.);
+        assert_eq!(reveal_range(100., 300., 500., 300., 50.), 50.);
+    }
+
+    #[test]
+    fn virtual_reveal_does_not_cut_off_a_row_to_preserve_its_margin() {
+        assert_eq!(reveal_range(400., 600., 220., 0., 50.), 390.);
+        assert_eq!(reveal_range(400., 600., 220., 500., 50.), 390.);
+        assert_eq!(reveal_range(400., 600., 180., 0., 50.), 400.);
     }
 }
 

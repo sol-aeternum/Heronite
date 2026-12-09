@@ -12,6 +12,7 @@ pub mod temps;
 pub mod testing;
 pub mod text;
 
+pub mod adaptive_covers;
 pub mod added;
 pub mod age_rating;
 pub mod anticheat;

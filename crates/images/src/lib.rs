@@ -35,7 +35,7 @@ pub mod thumbs;
 pub use avif::is_avif;
 pub use error::{ImageError, Result};
 pub use fetch::{cache_path, url_digest};
-pub use loader::{LoadResult, Loader, LoaderConfig, Request, RequestKey};
+pub use loader::{LoadResult, Loader, LoaderConfig, Request, RequestKey, SourceLoadResult};
 pub use resize::Filter;
 pub use thumbs::{evict_downloads, evict_lru, EvictStats};
 
@@ -297,6 +297,18 @@ pub fn load_panel_glass(chain: &[ImageRef], target_w: u32, target_h: u32, blur_p
 /// (downloading URLs into the shared cache if needed). The first candidate that
 /// yields an image wins and its result is stored in the thumb cache.
 pub fn load(chain: &[ImageRef], target_w: u32, target_h: u32, variant: Variant, opts: &Opts) -> Result<Decoded> {
+    load_with_source(chain, target_w, target_h, variant, opts).map(|(decoded, _)| decoded)
+}
+
+/// The source whose pixels a successful decode contains. In particular, a
+/// fallback's proportions need not match those of the first candidate.
+pub(crate) fn load_with_source(
+    chain: &[ImageRef],
+    target_w: u32,
+    target_h: u32,
+    variant: Variant,
+    opts: &Opts,
+) -> Result<(Decoded, ImageRef)> {
     if chain.is_empty() {
         return Err(ImageError::NoCandidates);
     }
@@ -327,7 +339,7 @@ pub fn load(chain: &[ImageRef], target_w: u32, target_h: u32, variant: Variant, 
         let key = opts.thumbs_dir.as_ref().map(|_| thumbs::thumb_key(&identity, variant, target_w, target_h, opts));
         if let (Some(dir), Some(key)) = (&opts.thumbs_dir, &key) {
             if let Some(hit) = thumbs::read(dir, key) {
-                return Ok(hit);
+                return Ok((hit, cand.clone()));
             }
             if matches!(cand, ImageRef::Url(_)) && thumbs::is_negative(dir, &identity, opts.negative_ttl) {
                 errors.push(format!("{cand:?}: recently failed"));
@@ -341,7 +353,7 @@ pub fn load(chain: &[ImageRef], target_w: u32, target_h: u32, variant: Variant, 
                         log::warn!("thumb cache write failed: {e}");
                     }
                 }
-                return Ok(d);
+                return Ok((d, cand.clone()));
             }
             Err(e) => {
                 log::debug!("candidate {cand:?} failed: {e}");

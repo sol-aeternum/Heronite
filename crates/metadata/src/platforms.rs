@@ -11,6 +11,7 @@
 use std::path::Path;
 
 use heronite_data::models::LocalGameMeta;
+use heronite_data::CollectionGame;
 
 /// A database a source matches platforms against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +476,23 @@ pub fn resolve(meta: &LocalGameMeta, record_platforms: &[String]) -> Option<&'st
     let mut named = record_platforms.iter().filter_map(|n| by_name(n)).filter(|p| !p.id.starts_with("pc"));
     let first = named.next()?;
     named.all(|p| p == first).then_some(first)
+}
+
+/// Stable platform key for per-system choices. Only actual emulated games
+/// get a system: a PC port whose metadata also names console platforms is
+/// still a PC game. Explicit platform ids (including future catalog ids)
+/// win; custom profiles and imported entries use the existing resolver.
+pub fn emulated_system_id(game: &CollectionGame) -> Option<&str> {
+    if game.launch_kind.as_deref() != Some("emulator") {
+        return None;
+    }
+    let record = game.metadata.as_deref().map_or(&[][..], |m| m.platforms.as_slice());
+    resolved_system_id(game.meta.as_deref()?, record)
+}
+
+fn resolved_system_id<'a>(meta: &'a LocalGameMeta, record_platforms: &[String]) -> Option<&'a str> {
+    let explicit = meta.platform_id.as_deref().filter(|id| !id.is_empty());
+    explicit.filter(|id| *id != "other").or_else(|| resolve(meta, record_platforms).map(|p| p.id)).or(explicit)
 }
 
 #[cfg(test)]

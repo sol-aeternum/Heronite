@@ -21,6 +21,9 @@ pub struct CollectionSettingsFile {
     pub screenshots: Option<ScreenshotsSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataSettings>,
+    /// Opt-in adaptive cover choices; absent leaves existing views unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_covers: Option<crate::adaptive_covers::AdaptiveCoverSettings>,
     /// Size cap of the downloaded art and its resized copies, in MB (0 = no cap).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_cache_limit_mb: Option<u32>,

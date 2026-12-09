@@ -15,6 +15,7 @@ use heronite_ext::manifest::Tone;
 use heronite_i18n::tr;
 use heronite_images::Variant;
 
+use super::super::adaptive_size;
 use super::super::category_badges::{self as cats, CategoryBadge};
 use super::super::data::parse_day;
 use super::super::focus_left::STAR;
@@ -44,6 +45,12 @@ pub(crate) fn label_room() -> f32 {
     } else {
         26.
     }
+}
+
+/// Height of the image region of a full tile in design px.
+fn tile_art_height(h: f32) -> f32 {
+    let t = look::theme();
+    h - if t.tiles.header { HEADER_H } else { 0. } - if t.tiles.titles == TileTitles::Bar { BAR_H } else { 0. }
 }
 
 /// Whether a game added on `added` ("YYYY-MM-DD...") is still new.
@@ -95,6 +102,22 @@ impl CollectionView {
     pub(super) fn console_tile_size(&self) -> (f32, f32) {
         let t = look::theme();
         look::tile_size(t.tiles.shape, t.tiles.size, self.cover_aspect)
+    }
+
+    /// Reference portrait height for an adaptive row, independent of the
+    /// fixed tile shape and desktop's selected cover aspect.
+    pub(super) fn console_adaptive_height(&self) -> f32 {
+        look::tile_size(TileShape::Portrait, look::theme().tiles.size, 1.5).1
+    }
+
+    /// Full dimensions of one box front within the adaptive row's height
+    /// and available width. The tile's header and bar keep their normal
+    /// thickness; only the art region is scaled by its shape and optional
+    /// approximate physical package size.
+    pub(super) fn adaptive_tile_size(&self, key: &str, row_h: f32, room: f32) -> (f32, f32) {
+        let chrome = -tile_art_height(0.);
+        let (ratio, box_area) = self.adaptive_cover_geometry(key);
+        adaptive_size::cover_size(ratio, row_h, room, chrome, box_area)
     }
 
     /// The art of a tile of `shape` for `key`, `w`×`h` design px: the
@@ -164,6 +187,26 @@ impl CollectionView {
         load: bool,
         window: &Window,
     ) -> Div {
+        self.console_tile_frame(key, Some(shape), w, h, focused, load, window)
+    }
+
+    /// Adaptive cover with the same focus chrome, badges, title and lazy
+    /// loading behaviour as fixed tiles. None means its original art is
+    /// drawn whole instead of taking the shape family's cropped art.
+    pub(super) fn console_adaptive_tile(&mut self, key: &SharedString, w: f32, h: f32, focused: bool, load: bool, window: &Window) -> Div {
+        self.console_tile_frame(key, None, w, h, focused, load, window)
+    }
+
+    fn console_tile_frame(
+        &mut self,
+        key: &SharedString,
+        shape: Option<TileShape>,
+        w: f32,
+        h: f32,
+        focused: bool,
+        load: bool,
+        window: &Window,
+    ) -> Div {
         if !load && !focused {
             return div().flex_none().w(u(w)).h(u(h));
         }
@@ -171,10 +214,13 @@ impl CollectionView {
         let priority = if focused { 200 } else { 50 };
         let (has_header, has_bar) = (theme.tiles.header, theme.tiles.titles == TileTitles::Bar);
         // The strip and the bar are part of the tile: the art takes what is left.
-        let art_h = h - if has_header { HEADER_H } else { 0. } - if has_bar { BAR_H } else { 0. };
-        let (src, own) = self.console_shaped_art(key, shape, w, art_h, priority, window);
+        let art_h = tile_art_height(h);
+        let (src, own) = match shape {
+            Some(shape) => self.console_shaped_art(key, shape, w, art_h, priority, window),
+            None => (self.adaptive_art(key, w, art_h, kit::scale() * window.scale_factor(), priority), true),
+        };
         // A wide cover of its own already shows the game's name.
-        let landscape_art = shape == TileShape::Landscape && theme.tiles.titles == TileTitles::Never && !own;
+        let landscape_art = shape == Some(TileShape::Landscape) && theme.tiles.titles == TileTitles::Never && !own;
         let logo = landscape_art.then(|| self.console_logo(key, w * 0.62, art_h * 0.36, true, window)).flatten();
         let game = self.lib.as_ref().and_then(|l| l.get(key)).cloned();
         let title = game.as_ref().map_or(String::new(), |g| g.title.clone());
@@ -195,6 +241,7 @@ impl CollectionView {
             wide_title: (landscape_art && logo.is_none() && src.is_some()).then(|| title.clone()),
             src,
             logo,
+            contain: shape.is_none(),
             grey: theme.tiles.grey_uninstalled && missing,
             badge: if theme.tiles.badges == Badges::Off { None } else { running },
             favourite: all_badges && game.as_ref().is_some_and(|g| g.favourite),
@@ -249,7 +296,7 @@ impl CollectionView {
                 .child(title)
         });
         // A game in a row and the same one in another never share an animation.
-        let id = (key.clone(), shape as usize);
+        let id = (key.clone(), shape.map_or(TileShape::ALL.len(), |shape| shape as usize));
         div()
             .flex_none()
             .relative()
@@ -268,6 +315,7 @@ impl CollectionView {
 struct TileArt {
     src: Option<ImageSource>,
     logo: Option<ImageSource>,
+    contain: bool,
     /// The name over the art (a wide tile without a logo).
     wide_title: Option<String>,
     grey: bool,
@@ -351,7 +399,16 @@ impl TileArt {
         });
         let picture = match self.src.clone() {
             Some(s) => {
-                round(img(s).size_full().object_fit(ObjectFit::Cover).grayscale(self.grey), top_r, bottom_r, inner).into_any_element()
+                let fit = if self.contain { ObjectFit::Contain } else { ObjectFit::Cover };
+                let picture = img(s).size_full().object_fit(fit).grayscale(self.grey);
+                // GPUI adds an intrinsic aspect ratio to images without an
+                // explicit one. In a flex column that can grow a landscape
+                // image beyond its equal-height tile (even with Contain).
+                // Pin adaptive art to the frame; ObjectFit still preserves
+                // the image's own proportions inside those bounds.
+                let picture =
+                    if self.contain { picture.absolute().inset_0().aspect_ratio(self.design_w / self.art_h.max(1.)) } else { picture };
+                round(picture, top_r, bottom_r, inner).into_any_element()
             }
             // Without a picture the tile shows the name itself.
             None => round(

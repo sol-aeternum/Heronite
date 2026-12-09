@@ -6,6 +6,7 @@
 //! finds its place. The shell (`super`) draws the top bar, the hint bar and
 //! the background around them.
 
+mod adaptive_row;
 mod carousel;
 mod cinema;
 mod dashboard;
@@ -368,6 +369,7 @@ fn columns(shelf: &Shelf, more: bool) -> usize {
 /// The focus of a layout of shelves of covers (Shelves and Cinema).
 pub(crate) struct ShelfNav {
     pub shelf: usize,
+    adaptive_focus: Option<adaptive_row::Focus>,
     lines: ShelfLines,
     /// The shelves, up and down.
     shelves: Glide,
@@ -380,7 +382,7 @@ pub(crate) struct ShelfNav {
 
 impl Default for ShelfNav {
     fn default() -> Self {
-        Self { shelf: 0, lines: ShelfLines::default(), shelves: Glide::new(Axis::Y), from: (1., 0.), moves: 0 }
+        Self { shelf: 0, adaptive_focus: None, lines: ShelfLines::default(), shelves: Glide::new(Axis::Y), from: (1., 0.), moves: 0 }
     }
 }
 
@@ -419,6 +421,16 @@ impl CollectionView {
         let wrap = look::theme().nav.wrap;
         // Shelves end a cut shelf with a "View all" tile.
         let more = spec.layout == Layout::Shelves;
+        let adaptive = more && self.adaptive_covers_enabled();
+        let adaptive_height = self.console_adaptive_height();
+        let adaptive_page = if adaptive && matches!(pad, Pad::LT | Pad::RT) {
+            let si = nav(self.tab_nav(tab)).shelf.min(shelves.len() - 1);
+            let shelf = &shelves[si];
+            self.adaptive_row(&shelf.keys, adaptive_height, shelves::GAP, shelves::adaptive_cover_room(window), shelf.cut())
+        } else {
+            None
+        };
+        let view = shelves::adaptive_view_width(window);
         let nav = nav(self.tab_nav(tab));
         nav.lines.fit(shelves.len());
         let si = nav.shelf.min(shelves.len() - 1);
@@ -434,7 +446,9 @@ impl CollectionView {
             Pad::LT | Pad::RT if more => {
                 let page = ((f32::from(crate::ui::content_size(window).width) / kit::scale() / (tw + 18.)).floor() as isize - 1).max(1);
                 let back = pad == Pad::LT;
-                nav.lines.cols[si] = step(ci, n, if back { -page } else { page }, false);
+                nav.lines.cols[si] = adaptive_page
+                    .as_ref()
+                    .map_or_else(|| step(ci, n, if back { -page } else { page }, false), |row| row.page(ci, back, view));
             }
             Pad::A | Pad::X => {
                 match key {
@@ -460,7 +474,7 @@ impl CollectionView {
             };
         }
         nav.shelves.go(Goal::Start(si));
-        nav.lines.glides[si].go(Goal::Reveal { ix: ci, margin: tw * 0.6 });
+        nav.lines.glides[si].go(Goal::Reveal { ix: ci, margin: if adaptive { adaptive_height * 0.35 } else { tw * 0.6 } });
         true
     }
 

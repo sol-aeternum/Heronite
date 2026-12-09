@@ -154,6 +154,7 @@ impl GameSettingsDialog {
                         .icon(Icon::Image)
                         .enabled(self.busy.is_none())
                         .desc(tr!("Covers, backgrounds and logos, from the web or a file")),
+                    self.console_adaptive_row(),
                     Row::header(tr!("Details")),
                     Row::text("f:name", tr!("Name"), d.name.read(cx).value().to_string()),
                     Row::text("f:sort-name", tr!("Sorting name"), d.sort_name.read(cx).value().to_string())
@@ -439,6 +440,9 @@ impl PadTarget for GameSettingsDialog {
         match self.console_list.on_pad(pad, &rows) {
             Outcome::Activate(id) if self.console_action_activate(&id, window, cx) => {}
             Outcome::Changed(id, value) if self.console_action_changed(&id, &value, cx) => {}
+            Outcome::Changed(id, Value::Choice { index, .. }) if id.as_ref() == super::adaptive::ID => {
+                self.save_adaptive_override(index, cx);
+            }
             Outcome::Changed(id, Value::Choice { index, .. }) if id.as_ref() == "run-as" => {
                 let exe = self.launch.as_ref().map(|l| l.executable.read(cx).value().to_string()).unwrap_or_default();
                 if let Some(l) = self.launch.as_mut() {

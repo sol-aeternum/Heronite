@@ -2,6 +2,7 @@
 
 mod achievements;
 mod actions;
+mod adaptive_size;
 mod add_game;
 mod age_rows;
 mod backdrop;
