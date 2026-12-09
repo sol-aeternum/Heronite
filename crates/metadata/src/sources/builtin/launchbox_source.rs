@@ -33,11 +33,23 @@ pub(super) fn region_label(region: &str) -> &'static str {
 }
 
 /// The box art regions of LaunchBox's descriptor `d`, best first, from its
-/// option and the interface language.
-pub(crate) fn box_regions(d: &SourceDescriptor, ctx: &SourceContext<'_>) -> Vec<String> {
+/// option and the interface language. Physical media may supply a dump's
+/// filename to prefer its release region while the option is automatic.
+pub(crate) fn box_regions(d: &SourceDescriptor, ctx: &SourceContext<'_>, rom: Option<&str>) -> Vec<String> {
     let opt = d.options.iter().find(|o| o.key == BOX_REGION).expect("the LaunchBox region option");
     let chosen = crate::sources::options::option_value(ctx.paths, ctx.settings(), d, opt);
-    lb_map::region_order(chosen.as_text(), heronite_i18n::current())
+    let preference = chosen.as_text();
+    let region = if preference.is_empty() || preference == lb_map::AUTO_REGION {
+        match rom.and_then(crate::libretro::names::single_rom_region) {
+            Some("USA") => "North America",
+            Some("UK") => "United Kingdom",
+            Some("Netherlands") => "The Netherlands",
+            region => region.unwrap_or(preference),
+        }
+    } else {
+        preference
+    };
+    lb_map::region_order(region, heronite_i18n::current())
 }
 
 /// The LaunchBox Games Database, from its local index ([`launchbox`]).
@@ -48,7 +60,7 @@ pub(super) struct LaunchBoxSource {
 
 impl LaunchBoxSource {
     fn regions(&self, ctx: &SourceContext<'_>) -> Vec<String> {
-        box_regions(self.d, ctx)
+        box_regions(self.d, ctx, None)
     }
 
     /// The family of the box art of `lb`, read from its size only while

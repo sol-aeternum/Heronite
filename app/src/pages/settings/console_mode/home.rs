@@ -278,6 +278,7 @@ pub(super) fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context
         .flex_col()
         .child(themes(d, &st, col_w, window, cx))
         .child(in_use(d, &st, col_w, window, cx))
+        .child(super::cards(d, &[Card::Appearance], window, cx).0)
         .child(caption(tr!("Adaptive Covers")))
         .child(super::super::adaptive::desktop(d, cx))
         .child(startup(d, window, cx))

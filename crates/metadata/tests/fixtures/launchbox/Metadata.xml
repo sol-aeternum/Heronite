@@ -2785,4 +2785,137 @@ The main microprocessor of the Genesis is a 16/32-bit Motorola 68000 CPU clocked
     <Region>North America</Region>
     <CRC32>852680757</CRC32>
   </GameImage>
+  <GameImage>
+    <DatabaseID>2638</DatabaseID>
+    <FileName>1db88530-469b-4ef9-836f-e6c93f03f227.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>Australia</Region>
+    <CRC32>1263188078</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>2638</DatabaseID>
+    <FileName>33ff4667-2fbe-44ca-bced-bf71beb9b476.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>Europe</Region>
+    <CRC32>4279048499</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>2638</DatabaseID>
+    <FileName>r2_b90e1e50-ed97-48a7-a52e-f683e051a60e.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>North America</Region>
+    <CRC32>1357545281</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>82ed5fe6-a7c1-48ce-9799-2bd122eb5478.png</FileName>
+    <Type>Disc</Type>
+    <Region>Europe</Region>
+    <CRC32>1417596647</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>f4863a23-66a2-4628-992f-bf58d2e46d73.png</FileName>
+    <Type>Disc</Type>
+    <Region>Europe</Region>
+    <CRC32>929869175</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>b5576a83-9e8b-493b-a314-38f319231949.png</FileName>
+    <Type>Disc</Type>
+    <Region>North America</Region>
+    <CRC32>1039299007</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>r2_99ae7630-f8e4-4c43-8969-c3fd4a36b455.png</FileName>
+    <Type>Disc</Type>
+    <Region>Japan</Region>
+    <CRC32>97953117</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>779b194a-5d2d-453f-a243-a5393c13506c.png</FileName>
+    <Type>Disc</Type>
+    <Region>North America</Region>
+    <CRC32>2705044243</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>r2_5cc450ee-9772-446a-9b0f-702dcb778bf9.png</FileName>
+    <Type>Disc</Type>
+    <Region>Japan</Region>
+    <CRC32>1280356201</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>r2_0af72e30-15bd-4646-b4e5-bea3ad303da9.png</FileName>
+    <Type>Disc</Type>
+    <Region>Japan</Region>
+    <CRC32>2313663827</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>b3bda860-0ef2-461e-b1ff-91869f22958e.png</FileName>
+    <Type>Disc</Type>
+    <Region>North America</Region>
+    <CRC32>3109776443</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>525</DatabaseID>
+    <FileName>1d32493a-61ad-41fa-a492-6311f84f114b.png</FileName>
+    <Type>Disc</Type>
+    <Region>Europe</Region>
+    <CRC32>4133846899</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>1255</DatabaseID>
+    <FileName>f47d60c4-ee4d-4b43-9d89-6f084a1b257f.png</FileName>
+    <Type>Cart - 3D</Type>
+    <Region>United States</Region>
+    <CRC32>1926552247</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>1255</DatabaseID>
+    <FileName>b2f552ce-327a-4240-a876-845b0de6a09c.png</FileName>
+    <Type>Cart - 3D</Type>
+    <Region>Japan</Region>
+    <CRC32>39884602</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>1255</DatabaseID>
+    <FileName>a96b3c3e-20aa-4ef1-8452-52eb4865a6f2.png</FileName>
+    <Type>Cart - 3D</Type>
+    <Region>North America</Region>
+    <CRC32>4148657558</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>1255</DatabaseID>
+    <FileName>r2_0ca54db7-ba18-423e-b0e6-6614a293b482.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>North America</Region>
+    <CRC32>3453444565</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>1255</DatabaseID>
+    <FileName>fcddfe1b-0130-4d22-ad8d-27927e8f18f4.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>Japan</Region>
+    <CRC32>1463195458</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>299</DatabaseID>
+    <FileName>544c6db5-39b9-492c-957e-4412b3e99029.png</FileName>
+    <Type>Cart - 3D</Type>
+    <Region>North America</Region>
+    <CRC32>573729277</CRC32>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>299</DatabaseID>
+    <FileName>8ad979d8-d6ce-4b0e-b4bc-d17e3d5f3724.png</FileName>
+    <Type>Cart - Front</Type>
+    <Region>Europe</Region>
+    <CRC32>546931131</CRC32>
+  </GameImage>
 </LaunchBox>
