@@ -1,9 +1,10 @@
 //! Which sources a game of the Collection can have achievements on, and
 //! what each source needs to find it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use heronite_data::CollectionGame;
+use heronite_data::{AppPaths, CollectionGame, DataPaths, Library};
 
 use crate::model::{LocalPin, Source};
 use crate::prefs::Prefs;
@@ -266,9 +267,59 @@ pub fn order_of(targets: &[SourceTarget]) -> Vec<Source> {
     targets.iter().map(SourceTarget::source).collect()
 }
 
+/// The orders for repairing old index entries without refreshing their
+/// sources. Hidden games have cached achievements too.
+pub(crate) fn library_orders(paths: &DataPaths) -> anyhow::Result<HashMap<String, Vec<Source>>> {
+    let library = Library::load_with(paths, true)?;
+    let prefs = crate::prefs::read(&AppPaths::for_data(paths));
+    Ok(library.games.iter().map(|game| (game.key.clone(), order_of(&targets_with(game, &prefs)))).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_orders_follow_the_actual_targets_and_preferences_including_hidden_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("data"));
+        let app = AppPaths::for_data(&paths);
+        let write = |path: PathBuf, doc: serde_json::Value| heronite_data::json_store::write(&path, &doc).unwrap();
+        write(
+            paths.sideload_library(),
+            serde_json::json!({"games":[
+                {"runner":"sideload","app_name":"rom","title":"ROM","install":{}},
+                {"runner":"sideload","app_name":"pc","title":"PC","install":{}}
+            ]}),
+        );
+        write(
+            paths.local_meta(),
+            serde_json::json!({"games":{
+                "rom":{"appName":"rom","runner":"sideload","source":"emulator","launchKind":"emulator",
+                    "emulatorName":"RPCS3","platformId":"sony_playstation3","selectedRomPath":dir.path().join("game.chd")},
+                "pc":{"appName":"pc","runner":"sideload","source":"manual","launchKind":"executable",
+                    "remappedExecutable":dir.path().join("game.exe")}
+            }}),
+        );
+        write(paths.store_config(), serde_json::json!({"games":{"hidden":[{"appName":"rom","title":"ROM"}]}}));
+        write(
+            paths.steam_owned(),
+            serde_json::json!({"games":[{"appId":"1","name":"PC"},{"appId":"2","name":"ROM"}],"updatedAt":"2026-01-02T03:04:05Z"}),
+        );
+
+        let order = library_orders(&paths).unwrap();
+        assert_eq!(order["sideload_rom"], [Source::Rpcs3, Source::RetroAchievements]);
+        assert_eq!(order["sideload_pc"], [Source::Steam]);
+        assert!(!order.contains_key("sideload_missing"));
+        assert!(!app.achievement_prefs().exists());
+
+        // A user's enabled targets, not the presence of a cached provider,
+        // decide which set the index will show.
+        crate::prefs::write(&app, &Prefs { emulator_trophies: false, game_files: true, ..Prefs::default() }).unwrap();
+        let order = library_orders(&paths).unwrap();
+        assert_eq!(order["sideload_rom"], [Source::RetroAchievements]);
+        assert_eq!(order["sideload_pc"], [Source::Local, Source::Steam]);
+    }
 
     #[test]
     fn only_games_started_from_their_own_files_have_game_files() {

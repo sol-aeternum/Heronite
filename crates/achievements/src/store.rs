@@ -18,10 +18,11 @@ use crate::model::{GameAchievements, Source};
 /// A game's file: the app name with anything that is not safe in a file
 /// name replaced.
 pub fn game_file(paths: &DataPaths, runner: &str, app_name: &str) -> PathBuf {
-    let safe = |s: &str| -> String {
-        s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
-    };
-    paths.achievements_dir().join(safe(runner)).join(format!("{}.json", safe(app_name)))
+    paths.achievements_dir().join(safe_component(runner)).join(format!("{}.json", safe_component(app_name)))
+}
+
+pub(crate) fn safe_component(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
 }
 
 fn index_file(paths: &DataPaths) -> PathBuf {
@@ -34,10 +35,16 @@ pub fn read(paths: &DataPaths, runner: &str, app_name: &str) -> GameAchievements
     if !file.exists() {
         return GameAchievements::default();
     }
-    json_store::read(&file).unwrap_or_else(|e| {
+    let mut game: GameAchievements = json_store::read(&file).unwrap_or_else(|e| {
         log::warn!("achievements of {runner}_{app_name}: {e:#}");
         GameAchievements::default()
-    })
+    });
+    // A copy from an older version (including a restored backup) must not
+    // put client warnings back in achievement lists or the Timeline.
+    for set in &mut game.sets {
+        set.remove_client_warnings();
+    }
+    game
 }
 
 /// Writes a game's copy and its line of the index.
@@ -208,6 +215,58 @@ mod tests {
 
     fn json_of(file: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_polluted_copy_excludes_warnings_from_lists_counts_rarity_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let file = game_file(&paths, "sideload", "rom");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let real = serde_json::json!({"id": "123", "name": "Real", "unlocked": true, "unlockedAt": "2026-10-01T10:00:00Z",
+            "points": 0, "rarity": 0.0});
+        let locked = serde_json::json!({"id": "124", "name": "Locked", "points": 5, "rarity": 7.0});
+        let warning = serde_json::json!({"id": "101000001", "name": "Warning: Unknown Emulator", "unlocked": true,
+            "unlockedAt": "2026-10-02T10:00:00Z", "points": 0, "rarity": 0.0});
+        let doc = serde_json::json!({"sets": [
+            {"source": "retroachievements", "externalId": "7", "fetchedAt": "2026-10-03T10:00:00Z",
+             "achievements": [real, locked, warning]},
+            {"source": "steam", "externalId": "8", "fetchedAt": "2026-10-03T10:00:00Z", "achievements": [warning]}
+        ]});
+        std::fs::write(&file, doc.to_string()).unwrap();
+
+        let game = read(&paths, "sideload", "rom");
+        let set = game.set(Source::RetroAchievements).unwrap();
+        assert_eq!(set.achievements.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["123", "124"]);
+        assert_eq!((set.unlocked(), set.total(), set.rare_unlocked()), (1, 2, 1));
+        assert!(!set.is_complete());
+        assert_eq!(set.points(), Some((0, 5)));
+        assert_eq!(set.last_unlocked_at(), set.achievements[0].unlocked_at);
+        assert_eq!(set.recent(), [&set.achievements[0]]);
+        assert_eq!(game.set(Source::Steam).unwrap().total(), 1);
+        // A read alone does not rewrite the user's cache.
+        assert_eq!(json_of(&file), doc);
+    }
+
+    #[test]
+    fn a_cached_warning_only_set_is_not_a_completed_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let file = game_file(&paths, "sideload", "rom");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"sets":[{"source":"retroachievements","externalId":"7","fetchedAt":"2026-10-03T10:00:00Z",
+                "achievements":[{"id":"101000001","name":"Warning: Unknown Emulator","unlocked":true,"points":0,"rarity":0.0}]}]}"#,
+        )
+        .unwrap();
+        let game = read(&paths, "sideload", "rom");
+        let set = game.set(Source::RetroAchievements).unwrap();
+        assert_eq!((set.unlocked(), set.total(), set.rare_unlocked()), (0, 0, 0));
+        assert!(!set.is_complete());
+        assert!(set.recent().is_empty());
+        assert!(game.primary(&[Source::RetroAchievements]).is_none());
+        assert!(Summary::of(&game, &[Source::RetroAchievements]).is_none());
     }
 
     #[test]

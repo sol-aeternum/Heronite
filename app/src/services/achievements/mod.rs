@@ -189,6 +189,11 @@ pub fn on_language_changed(cx: &mut App) {
 /// fetched in another interface language for a localized source).
 fn is_stale(copy: &GameAchievements, order: &[Source], lang: &str, now: DateTime<Utc>) -> bool {
     order.iter().any(|s| match (copy.set(*s), copy.empty_at.get(s)) {
+        // An older RA set may have contained only a client warning. Treat
+        // that now-empty set as "no achievements", as a fresh read would.
+        (Some(set), at) if *s == Source::RetroAchievements && set.achievements.is_empty() => {
+            now - set.fetched_at.max(at.copied().unwrap_or(set.fetched_at)) > STALE_NONE
+        }
         (Some(set), _) => now - set.fetched_at > STALE || (s.is_localized() && set.lang.as_deref() != Some(lang)),
         (None, Some(at)) => now - *at > STALE_NONE,
         (None, None) => true,
@@ -1046,5 +1051,26 @@ mod tests {
         retro.fetched_at = now;
         let game = GameAchievements { sets: vec![retro], ..Default::default() };
         assert!(!super::is_stale(&game, &[Source::RetroAchievements], "zh-CN", now));
+    }
+
+    #[test]
+    fn an_empty_cached_retro_set_uses_the_last_successful_read_of_no_achievements() {
+        let now = Utc::now();
+        let mut retro = set(Source::RetroAchievements, vec![], vec![]);
+        let mut game = GameAchievements { sets: vec![retro.clone()], ..Default::default() };
+        let order = &[Source::RetroAchievements];
+        game.sets[0].fetched_at = now - chrono::Duration::days(1);
+        assert!(!super::is_stale(&game, order, "en", now));
+        game.sets[0].fetched_at = now - chrono::Duration::days(4);
+        assert!(super::is_stale(&game, order, "en", now));
+        game.empty_at.insert(Source::RetroAchievements, now);
+        assert!(!super::is_stale(&game, order, "en", now));
+        assert!(super::is_stale(&game, order, "en", now + chrono::Duration::days(4)));
+
+        // Genuine achievement sets still follow the normal refresh interval.
+        retro.achievements.push(unlock("123", 40));
+        retro.fetched_at = now - chrono::Duration::days(1);
+        game.sets[0] = retro;
+        assert!(super::is_stale(&game, order, "en", now));
     }
 }

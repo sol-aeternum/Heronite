@@ -11,6 +11,7 @@ use heronite_metadata::Http;
 use serde_json::Value;
 
 use super::api::{kind_of, Listed, MEDIA};
+use super::is_warning_id;
 use crate::accounts::RetroAccount;
 use crate::model::{Achievement, AchievementSet, Source};
 
@@ -158,7 +159,11 @@ pub fn parse_patch(doc: &Value, game_id: u32) -> Option<AchievementSet> {
         .iter()
         .filter(|a| a.get("Flags").and_then(Value::as_u64).unwrap_or(CORE) == CORE)
         .filter_map(|a| {
-            let id = a.get("ID")?.as_u64()?;
+            let id = u32::try_from(a.get("ID")?.as_u64()?).ok()?;
+            if is_warning_id(id) {
+                log::debug!("RetroAchievements client warning {id}: {}: {}", text(a, "Title"), text(a, "Description"));
+                return None;
+            }
             let badge = text(a, "BadgeName");
             let url = |k: &str, fallback: String| Some(text(a, k)).filter(|u| !u.is_empty()).unwrap_or(fallback);
             Some(Achievement {
@@ -186,9 +191,18 @@ pub fn parse_patch(doc: &Value, game_id: u32) -> Option<AchievementSet> {
     })
 }
 
-/// `r=unlocks`' `UserUnlocks`: achievement ids.
+/// `r=unlocks`' `UserUnlocks`: achievement ids (the server can mark a client
+/// warning as earned in casual mode so it only pops up in hardcore mode).
 pub fn parse_unlocks(doc: &Value) -> Vec<String> {
-    doc.get("UserUnlocks").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|id| id.to_string()).collect()
+    doc.get("UserUnlocks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter_map(|id| u32::try_from(id).ok())
+        .filter(|&id| !is_warning_id(id))
+        .map(|id| id.to_string())
+        .collect()
 }
 
 /// A game's achievements and which ones the account has (softcore and
@@ -254,5 +268,34 @@ mod tests {
         assert_eq!((first.rarity, first.points, first.icon_locked.as_str()), (Some(42.5), Some(5), "https://m/Badge/7_lock.png"));
         assert_eq!(set.achievements[1].icon, format!("{MEDIA}/Badge/9.png"));
         assert_eq!(parse_unlocks(&json!({"Success":true,"UserUnlocks":[11,13],"GameID":6})), ["11", "13"]);
+    }
+
+    #[test]
+    fn patch_and_unlocks_exclude_client_warnings_by_id_not_points_or_rarity() {
+        let doc = json!({"Success":true,"PatchData":{"ID":6,"Title":"Super Test","Achievements":[
+            {"ID":11,"Title":"First","Flags":3,"Points":5,"Rarity":42.5},
+            {"ID":101000001,"Title":"Warning: Unknown Emulator","Flags":3,"Points":0,"Rarity":0.0},
+            {"ID":101000000,"Title":"Genuine zero-point achievement","Flags":3,"Points":0,"Rarity":0.0},
+            {"ID":101000002,"Title":"Another warning","Flags":3,"Points":5,"Rarity":25.0}]}});
+        let set = parse_patch(&doc, 6).unwrap();
+        assert_eq!(set.total(), 2);
+        let ids: Vec<_> = set.achievements.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["11", "101000000"]);
+        assert_eq!((set.achievements[1].points, set.achievements[1].rarity), (Some(0), Some(0.0)));
+        assert_eq!(
+            parse_unlocks(&json!({"Success":true,"UserUnlocks":[11,101000001,101000000,101000002],"GameID":6})),
+            ["11", "101000000"]
+        );
+    }
+
+    #[test]
+    fn warnings_alone_are_not_an_achievement_set() {
+        let doc = json!({"Success":true,"PatchData":{"ID":6,"Title":"No achievements","Achievements":[
+            {"ID":101000001,"Title":"Warning: Unknown Emulator","Flags":3,"Points":0,"Rarity":0.0}]}});
+        let set = parse_patch(&doc, 6).unwrap();
+        assert_eq!((set.total(), set.unlocked()), (0, 0));
+        assert!(!set.is_complete());
+        assert!(set.points().is_none());
+        assert!(parse_unlocks(&json!({"Success":true,"UserUnlocks":[101000001],"GameID":6})).is_empty());
     }
 }
