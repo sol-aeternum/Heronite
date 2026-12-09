@@ -52,6 +52,10 @@ impl Source {
     pub fn is_localized(self) -> bool {
         matches!(self, Source::Steam | Source::Gog | Source::Epic | Source::Local | Source::ShadPs4)
     }
+
+    pub(crate) fn is_client_warning(self, id: &str) -> bool {
+        self == Source::RetroAchievements && id.parse().is_ok_and(crate::sources::retro::is_warning_id)
+    }
 }
 
 /// A PlayStation trophy's grade.
@@ -266,6 +270,11 @@ pub struct AchievementSet {
 }
 
 impl AchievementSet {
+    /// Older copies include RA's client warnings in the earned achievements.
+    pub(crate) fn remove_client_warnings(&mut self) {
+        self.achievements.retain(|a| !self.source.is_client_warning(&a.id));
+    }
+
     /// The known group the achievement is in.
     pub fn group_of(&self, a: &Achievement) -> Option<&AchievementGroup> {
         let id = a.group.as_deref()?;

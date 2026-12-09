@@ -11,7 +11,7 @@ use heronite_metadata::Http;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::consoles;
+use super::{consoles, is_warning_id};
 use crate::accounts::RetroAccount;
 use crate::model::{Achievement, AchievementSet, Kind, Source};
 use crate::sources::Ctx;
@@ -262,7 +262,7 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
 /// without achievements has `"Achievements": []`.
 pub fn parse_set(doc: &Value, game_id: u32, now: DateTime<Utc>) -> Option<AchievementSet> {
     let players = ["NumDistinctPlayers", "NumDistinctPlayersCasual"].iter().find_map(|k| doc.get(*k).and_then(Value::as_f64)).unwrap_or(0.);
-    let mut items: Vec<(i64, u64, Achievement)> = match doc.get("Achievements")? {
+    let mut items: Vec<(i64, u32, Achievement)> = match doc.get("Achievements")? {
         Value::Object(map) => map.values().filter_map(|a| parse_achievement(a, players)).collect(),
         _ => Vec::new(),
     };
@@ -279,8 +279,12 @@ pub fn parse_set(doc: &Value, game_id: u32, now: DateTime<Utc>) -> Option<Achiev
     })
 }
 
-fn parse_achievement(a: &Value, players: f64) -> Option<(i64, u64, Achievement)> {
-    let id = a.get("ID")?.as_u64()?;
+fn parse_achievement(a: &Value, players: f64) -> Option<(i64, u32, Achievement)> {
+    let id = u32::try_from(a.get("ID")?.as_u64()?).ok()?;
+    if is_warning_id(id) {
+        log::debug!("RetroAchievements client warning {id}: {}: {}", text(a, "Title"), text(a, "Description"));
+        return None;
+    }
     let date = |key: &str| a.get(key).and_then(Value::as_str).filter(|d| !d.is_empty());
     let (earned, earned_hardcore) = (date("DateEarned"), date("DateEarnedHardcore"));
     let badge = text(a, "BadgeName");
@@ -385,6 +389,25 @@ mod tests {
         let empty = json!({"ID":2,"Title":"Nothing","NumDistinctPlayers":5,"Achievements":[]});
         assert!(parse_set(&empty, 2, Utc::now()).unwrap().achievements.is_empty());
         assert!(parse_set(&json!({"ID": 3}), 3, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn web_api_excludes_client_warnings_but_keeps_zero_point_achievements() {
+        let mut doc = sample();
+        doc["Achievements"]["11"]["Points"] = json!(0);
+        let warning = json!({"ID":101000001,"Title":"Warning: Unknown Emulator","Points":0,"NumAwarded":0,
+            "DateEarned":"2026-11-02 03:04:05","DisplayOrder":4});
+        doc["Achievements"]["101000001"] = warning.clone();
+        let set = parse_set(&doc, 1, Utc::now()).unwrap();
+        assert_eq!((set.total(), set.unlocked(), set.rare_unlocked()), (3, 2, 1));
+        assert_eq!(set.points(), Some((3, 8)));
+        assert_eq!(set.recent()[0].id, "11");
+        let a = &set.achievements[2];
+        assert_eq!((a.id.as_str(), a.points, a.rarity), ("11", Some(0), Some(0.0)));
+        doc["Achievements"] = json!({"101000001": warning});
+        let set = parse_set(&doc, 1, Utc::now()).unwrap();
+        assert_eq!((set.total(), set.unlocked()), (0, 0));
+        assert!(!set.is_complete());
     }
 
     #[test]

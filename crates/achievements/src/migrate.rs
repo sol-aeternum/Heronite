@@ -1,6 +1,8 @@
-//! The GOG achievements cache of Heroic's layout
-//! (`store_cache/gog_achievements.json`, keyed by product id) moved into the
-//! local copy once, then removed.
+//! One-time repairs and migrations of the local achievements cache.
+
+mod retro_warnings;
+
+pub use retro_warnings::{needs_retro_warnings, retro_warnings, RetroWarningsReport};
 
 use anyhow::Result;
 use chrono::Utc;
