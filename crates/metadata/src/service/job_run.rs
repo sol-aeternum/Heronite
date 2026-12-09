@@ -64,8 +64,8 @@ struct Plan {
     /// A family's download: the games (`runner:appName`) with a picture of
     /// it set by hand, which need none.
     custom: HashSet<String>,
-    /// A GameDB-only refresh of cover/background sharpens the artwork
-    /// already supplied by GameDB; it is not a provider replacement job.
+    /// An explicitly requested and validated GameDB artwork upgrade,
+    /// never a provider replacement job.
     gamedb_art: Option<HashMap<ArtKind, HashSet<String>>>,
 }
 
@@ -186,15 +186,12 @@ impl MetadataService {
         let offered: Vec<String> =
             self.bulk_sources(settings).into_iter().filter(|d| self.sources().has_lookup(&d.id)).map(|d| d.id).collect();
         let only_sources = args.sources.clone().filter(|list| !offered.iter().all(|id| list.contains(id)));
-        let tags = args.fields.as_ref().is_some_and(|list| list.iter().any(|f| f == extra_fields::STEAM_TAGS))
+        let tags = !args.gamedb_artwork_upgrade
+            && args.fields.as_ref().is_some_and(|list| list.iter().any(|f| f == extra_fields::STEAM_TAGS))
             && is_on(settings, ids::STEAM_TAGS)
             && args.sources.as_ref().is_none_or(|list| list.iter().any(|s| s == ids::STEAM_TAGS));
         let pictures = ArtKind::ALL.into_iter().filter(|k| fields.contains(&k.as_str())).collect();
-        let gamedb_art = (args.mode == Some(UpdateMode::Refresh)
-            && args.sources.as_deref().is_some_and(|s| s == [crate::gamedb::ID])
-            && !fields.is_empty()
-            && fields.iter().all(|f| matches!(*f, "cover" | "hero")))
-        .then(|| {
+        let gamedb_art = args.gamedb_artwork_upgrade.then(|| {
             [ArtKind::Cover, ArtKind::Hero]
                 .into_iter()
                 .filter(|k| fields.contains(&k.as_str()))
@@ -232,6 +229,22 @@ impl MetadataService {
     /// `runBulkMetadata`: runs job `id` (the caller owns the queue) and
     /// returns its final progress, for the caller to publish with `finish`.
     pub(super) fn run_job(&self, id: u64, args: &BulkArgs, on_progress: &dyn Fn(&BulkProgress)) -> BulkProgress {
+        // A malformed opt-in is not a general refresh. Reject it before
+        // reading records/settings, making any requests, or dropping the
+        // last valid job's Undo and its backed-up artwork.
+        if args.gamedb_artwork_upgrade && !args.valid_gamedb_artwork_upgrade() {
+            let reason = "GameDB artwork upgrade requires Refresh, GameDB alone, and only Cover or Background fields";
+            let mut p = initial(id, args);
+            self.publish(&mut p, on_progress);
+            p.results = args.games.iter().map(|g| Arc::new(result_of(g, GameOutcome::Failed(reason.into()), Vec::new()))).collect();
+            p.processed = p.total;
+            p.failed = p.total;
+            p.errors = args.games.iter().take(8).map(|g| format!("{}: {reason}", g.title)).collect();
+            if p.errors.is_empty() {
+                p.errors.push(reason.into());
+            }
+            return BulkProgress { state: BulkState::Done, percent: 100, finished_at_ms: now_ms(), ..p };
+        }
         {
             let _gate = self.undo_gate.lock();
             self.jobs.lock().undo = None;
@@ -479,8 +492,10 @@ impl MetadataService {
             };
             let Some(source) = source else { continue };
             let old = kind.of_record(&before).unwrap_or_default();
-            // For a remote low-resolution URL the image ID itself is still
-            // known. Do not change which picture it is in a quality job.
+            // For a remote low-resolution URL or a marked local copy, the
+            // image ID is still known: do not change which picture it is.
+            // Legacy local copies have no such provenance; the saved
+            // match's current validated artwork is all we can recover.
             if let Some(id) = crate::gamedb::image_id_from_url(old)
                 .or_else(|| gamedb_art_source(&before, kind).and_then(crate::gamedb::image_id_from_url))
             {

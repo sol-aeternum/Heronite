@@ -1,4 +1,5 @@
-//! A quality-only refresh of already matched GameDB artwork.
+//! Explicit upgrades of already matched GameDB artwork, distinct from the
+//! ordinary metadata Fill / Refresh / Replace jobs.
 use std::fs;
 use std::path::PathBuf;
 
@@ -49,6 +50,8 @@ impl Setup {
         let dir = tempfile::tempdir().unwrap();
         let paths = DataPaths::at(dir.path());
         let server = Server::start(|req| match req.path() {
+            "/gamedb/buckets/ga.json" => Resp::json(json!({"1":{"name":"Game"}})),
+            "/gamedb/platforms/all.json" => Resp::json(json!({"6":{"id":6,"name":"PC (Microsoft Windows)"}})),
             "/cdn/igdb/image/upload/t_1080p/cover.jpg" => Resp::image(png_high()),
             "/cdn/igdb/image/upload/t_1080p/hero.jpg" => Resp::image(hero_high()),
             "/cdn/igdb/image/upload/t_1080p/bad.jpg" => Resp::status(404),
@@ -73,6 +76,7 @@ impl Setup {
         let entry = json!({
             "id":id,"name":"Game", "platforms":[6], "summary":"new description",
             "cover":{"image_id":cover}, "screenshots":[{"image_id":"hero"}], "themes":themes,
+            "external_games":[{"uid":"123","external_game_source":{"id":1,"name":"Steam"}}],
         });
         let path = self.paths.source_cache_dir("gamedb").join(format!("v1/games/{id}.json"));
         json_store::write(&path, &entry).unwrap();
@@ -112,15 +116,28 @@ impl Setup {
         self.service.get_game_metadata("sideload", app).unwrap().unwrap()
     }
 
-    fn refresh(&self, apps: &[&str]) -> BulkProgress {
-        let games = apps
-            .iter()
+    fn games(apps: &[&str]) -> Vec<BulkItem> {
+        apps.iter()
             .map(|a| BulkItem { app_name: (*a).into(), runner: "sideload".into(), title: "Game".into(), steam_app_id: None })
-            .collect();
-        self.service.run_bulk_metadata(
-            &BulkArgs::update(games, UpdateMode::Refresh, Some(vec!["cover".into(), "hero".into()]), Some(vec!["gamedb".into()])),
-            &|_| {},
-        )
+            .collect()
+    }
+
+    fn art_job(apps: &[&str], mode: UpdateMode) -> BulkArgs {
+        BulkArgs::update(Self::games(apps), mode, Some(vec!["cover".into(), "hero".into()]), Some(vec!["gamedb".into()]))
+    }
+
+    fn run(&self, args: &BulkArgs) -> BulkProgress {
+        self.service.run_bulk_metadata(args, &|_| {})
+    }
+
+    fn upgrade(&self, apps: &[&str]) -> BulkProgress {
+        self.run(&BulkArgs::gamedb_artwork_upgrade(Self::games(apps), vec!["cover".into(), "hero".into()]))
+    }
+
+    fn pinned(&self, app: &str) -> CollectionGameMetadata {
+        let mut md = self.md(app, 1);
+        record::set_source_match(&mut md, "gamedb", SourceMatch { id: "1".into(), pinned: true, ..Default::default() }, None);
+        md
     }
 }
 
@@ -130,7 +147,7 @@ fn thumb_key(path: &std::path::Path) -> thumbs::ThumbKey {
 }
 
 #[test]
-fn sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_art() {
+fn explicitly_sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_art() {
     let s = Setup::new();
     s.detail(1, "cover", false);
     let mut cover = s.md("cover", 1);
@@ -170,10 +187,21 @@ fn sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_art() {
         unchanged.push((app, serde_json::to_value(&md).unwrap(), path));
         s.put(&md);
     }
+    // The saved match's artwork may have changed. With recorded source
+    // provenance, an upgrade must keep the exact picture rather than use
+    // the catalogue's current, different cover ID.
+    let mut mismatch = s.md("different_picture", 1);
+    let mismatch_path = s.local(&mut mismatch, ArtKind::Cover, "gamedb", &png_low());
+    mismatch.extra.insert("gamedbCoverSource".into(), json!(url("cover_big_2x", "different_cover")));
+    unchanged.push(("different_picture", serde_json::to_value(&mismatch).unwrap(), mismatch_path));
+    s.put(&mismatch);
+    // A saved GameDB match with no chosen artwork is not an upgrade target.
+    let missing = s.md("no_art", 1);
+    s.put(&missing);
     let art = json!({"games":{"sideload:custom":{"coverUrl":"localart://art/custom/cover.png"}}});
     json_store::write(&s.paths.art(), &art).unwrap();
-    let apps = ["cover", "hero", "remote", "steam", "manual", "locked", "custom", "already"];
-    let done = s.refresh(&apps);
+    let apps = ["cover", "hero", "remote", "steam", "manual", "locked", "custom", "already", "different_picture", "no_art"];
+    let done = s.upgrade(&apps);
     assert_eq!(done.tally().updated, 3);
     assert_eq!(s.server.count(|_| true), 2, "only the two old local pictures need network requests");
     assert_eq!(s.server.count(|r| r.path().starts_with("/gamedb/")), 0, "reuse the exact cached catalogue record");
@@ -200,6 +228,7 @@ fn sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_art() {
         assert_eq!(serde_json::to_value(s.get(app)).unwrap(), *old);
         assert_eq!(fs::read(path).unwrap(), png_low());
     }
+    assert_eq!(serde_json::to_value(s.get("no_art")).unwrap(), serde_json::to_value(&missing).unwrap());
     assert_eq!(json_store::read_value(&s.paths.art()).unwrap(), art);
 
     assert!(s.service.undo_bulk_metadata().unwrap().is_some());
@@ -208,9 +237,9 @@ fn sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_art() {
     assert_eq!(serde_json::to_value(s.get("cover")).unwrap(), before);
     assert_eq!(s.get("remote").hero_url, remote.hero_url);
 
-    s.refresh(&apps);
+    s.upgrade(&apps);
     let requests = s.server.count(|_| true);
-    s.refresh(&apps);
+    s.upgrade(&apps);
     assert_eq!(s.server.count(|_| true), requests, "once upgraded, no repeated CDN or catalogue requests (even a small source)");
 }
 
@@ -227,7 +256,7 @@ fn failed_or_filtered_refresh_leaves_offline_art_and_identity_intact() {
         s.put(&md);
         let before = serde_json::to_value(&md).unwrap();
         let old_key = thumb_key(&path);
-        let done = s.refresh(&[app]);
+        let done = s.upgrade(&[app]);
         if app != "adult" {
             assert!(matches!(done.results[0].outcome, GameOutcome::Failed(_)));
         }
@@ -237,11 +266,11 @@ fn failed_or_filtered_refresh_leaves_offline_art_and_identity_intact() {
     }
     assert_eq!(s.server.count(|_| true), 3, "adult artwork never reaches the CDN");
     s.service.set_source_field_enabled("gamedb", "cover", false).unwrap();
-    s.refresh(&["error"]);
+    s.upgrade(&["error"]);
     assert_eq!(s.server.count(|_| true), 3);
     s.service.set_source_field_enabled("gamedb", "cover", true).unwrap();
     s.service.set_source_enabled("gamedb", false).unwrap();
-    s.refresh(&["error"]);
+    s.upgrade(&["error"]);
     assert_eq!(s.server.count(|_| true), 3);
 }
 
@@ -254,9 +283,161 @@ fn a_missing_upgraded_file_is_retried() {
     md.extra.insert("gamedbCoverSource".into(), json!(url("1080p", "cover")));
     s.put(&md);
     fs::remove_file(&path).unwrap();
-    s.refresh(&["missing"]);
+    s.upgrade(&["missing"]);
     assert_eq!(s.server.count(|_| true), 1);
     assert_eq!(fs::read(path).unwrap(), png_high());
+}
+
+#[test]
+fn ordinary_gamedb_refresh_fetches_missing_art_and_replaces_provider_art() {
+    let s = Setup::new();
+    s.detail(1, "cover", false);
+    // A fetched game with no art and no previously saved GameDB match must
+    // still use the ordinary lookup (here verified by its own Steam ID).
+    let mut missing = s.md("steam_123", 1);
+    record::clear_source_match(&mut missing, "gamedb");
+    s.put(&missing);
+    assert!(record::source_match(&missing, "gamedb").is_none());
+
+    // Refresh can replace another provider's chosen artwork under the normal
+    // merge rules when GameDB is the only source requested.
+    let mut other_provider = s.pinned("other_provider");
+    let old_cover = s.local(&mut other_provider, ArtKind::Cover, "steam", &png_low());
+    let old_hero = s.local(&mut other_provider, ArtKind::Hero, "igdb", &hero_low());
+    s.put(&other_provider);
+    // Normal Refresh can also follow a changed artwork ID in GameDB, unlike
+    // the narrower upgrade path for known source IDs.
+    let mut current_provider = s.pinned("current_provider");
+    current_provider.cover_url = Some(url("cover_big_2x", "old_cover_id"));
+    current_provider.field_sources.insert("cover".into(), "gamedb".into());
+    s.put(&current_provider);
+
+    let apps = ["steam_123", "other_provider", "current_provider"];
+    // A serialized request from before the opt-in flag was introduced has
+    // exactly the same normal Refresh semantics as a newly constructed job.
+    let args: BulkArgs = serde_json::from_value(json!({
+        "games": Setup::games(&apps), "mode": "refresh", "fields": ["cover", "hero"],
+        "sources": ["gamedb"], "downloadImages": true
+    }))
+    .unwrap();
+    assert!(!args.gamedb_artwork_upgrade);
+    let done = s.run(&args);
+    assert_eq!(done.tally().updated, apps.len());
+    assert_eq!(s.server.count(|r| r.path() == "/gamedb/buckets/ga.json"), 1, "ordinary lookup still discovers a new match");
+    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/igdb/image/upload/t_1080p/")), 6);
+    for app in apps {
+        let saved = s.get(app);
+        assert_eq!(saved.field_sources["cover"], "gamedb");
+        assert_eq!(saved.field_sources["hero"], "gamedb");
+        assert_eq!(saved.description.as_deref(), Some("old description"));
+        assert_eq!(saved.field_sources["description"], "manual");
+        assert_eq!(record::source_match(&saved, "gamedb").unwrap().id, "1");
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("1080p", "cover").as_str()));
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Hero), Some(url("1080p", "hero").as_str()));
+        assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/cover.png"))).unwrap(), png_high());
+        assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/hero.png"))).unwrap(), hero_high());
+    }
+    assert!(s.service.undo_bulk_metadata().unwrap().is_some());
+    assert_eq!(s.get("steam_123").cover_url, missing.cover_url);
+    assert_eq!(s.get("steam_123").hero_url, missing.hero_url);
+    assert!(record::source_match(&s.get("steam_123"), "gamedb").is_none());
+    assert_eq!(s.get("other_provider").field_sources["cover"], "steam");
+    assert_eq!(s.get("other_provider").field_sources["hero"], "igdb");
+    assert_eq!(fs::read(&old_cover).unwrap(), png_low());
+    assert_eq!(fs::read(&old_hero).unwrap(), hero_low());
+    assert_eq!(s.get("current_provider").cover_url, current_provider.cover_url);
+}
+
+#[test]
+fn ordinary_art_modes_keep_their_fill_refresh_and_replace_rules() {
+    let s = Setup::new();
+    s.detail(1, "cover", false);
+    let mut md = s.pinned("normal_modes");
+    md.cover_url = Some("https://example.com/steam-cover.jpg".into());
+    md.field_sources.insert("cover".into(), "steam".into());
+    s.put(&md);
+    let fill = Setup::art_job(&["normal_modes"], UpdateMode::Fill);
+    assert!(!fill.gamedb_artwork_upgrade);
+    assert_eq!(s.run(&fill).tally().updated, 1);
+    let mut saved = s.get("normal_modes");
+    assert_eq!(saved.cover_url, md.cover_url, "Fill never replaces an existing picture");
+    assert_eq!(saved.field_sources["cover"], "steam");
+    assert_eq!(saved.hero_url, Some(url("1080p", "hero")));
+    assert_eq!(saved.field_sources["hero"], "gamedb");
+
+    saved.cover_url = Some("https://example.com/custom-cover.jpg".into());
+    saved.field_sources.insert("cover".into(), "manual".into());
+    saved.hero_url = Some("https://example.com/custom-hero.jpg".into());
+    saved.field_sources.insert("hero".into(), "manual".into());
+    record::set_locked(&mut saved, "hero", true);
+    s.put(&saved);
+    let refresh = Setup::art_job(&["normal_modes"], UpdateMode::Refresh);
+    assert!(!refresh.gamedb_artwork_upgrade);
+    s.run(&refresh);
+    assert_eq!(s.get("normal_modes").cover_url, saved.cover_url, "Refresh preserves edits by hand");
+    assert_eq!(s.get("normal_modes").field_sources["cover"], "manual");
+
+    let replace = Setup::art_job(&["normal_modes"], UpdateMode::Replace);
+    assert!(!replace.gamedb_artwork_upgrade);
+    assert_eq!(s.run(&replace).tally().updated, 1);
+    let replaced = s.get("normal_modes");
+    assert_eq!(replaced.cover_url, Some(url("1080p", "cover")), "Replace may overwrite unlocked manual art");
+    assert_eq!(replaced.field_sources["cover"], "gamedb");
+    assert_eq!(replaced.hero_url, saved.hero_url, "Replace still respects explicit locks");
+    assert_eq!(replaced.field_sources["hero"], "manual");
+    assert!(record::is_locked(&replaced, "hero"));
+    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/")), 0, "the normal download setting still applies");
+}
+
+#[test]
+fn incompatible_explicit_upgrades_are_rejected_without_requests_or_side_effects() {
+    let s = Setup::new();
+    s.detail(1, "cover", false);
+    let mut md = s.md("upgrade_first", 1);
+    let previous = s.local(&mut md, ArtKind::Cover, "gamedb", &png_low());
+    s.put(&md);
+    assert_eq!(s.upgrade(&["upgrade_first"]).tally().updated, 1);
+    assert_eq!(fs::read(&previous).unwrap(), png_high());
+
+    let mut target = s.pinned("invalid_target");
+    let target_cover = s.local(&mut target, ArtKind::Cover, "steam", &png_low());
+    s.put(&target);
+    json_store::update_value(&s.paths.collection_settings(), |v| {
+        v["metadata"]["steamTags"] = json!(true);
+        Ok(())
+    })
+    .unwrap();
+    let before = serde_json::to_value(&target).unwrap();
+    let requests = s.server.count(|_| true);
+    // Test the raw payload rather than the validated constructor, as old or
+    // external callers can create incompatible combinations. A malformed
+    // upgrade must never fall back to an ordinary metadata or tag job.
+    let cases = [
+        (Some(UpdateMode::Fill), Some(vec!["cover"]), Some(vec!["gamedb"])),
+        (Some(UpdateMode::Replace), Some(vec!["cover"]), Some(vec!["gamedb"])),
+        (None, Some(vec!["cover"]), Some(vec!["gamedb"])),
+        (Some(UpdateMode::Refresh), Some(vec!["cover", "description"]), Some(vec!["gamedb"])),
+        (Some(UpdateMode::Refresh), Some(vec!["cover", "steamTags"]), None),
+        (Some(UpdateMode::Refresh), Some(vec!["cover", "unknown_field"]), Some(vec!["gamedb"])),
+        (Some(UpdateMode::Refresh), Some(vec![]), Some(vec!["gamedb"])),
+        (Some(UpdateMode::Refresh), None, Some(vec!["gamedb"])),
+        (Some(UpdateMode::Refresh), Some(vec!["cover"]), None),
+        (Some(UpdateMode::Refresh), Some(vec!["cover"]), Some(vec!["gamedb", "steam"])),
+    ];
+    for (mode, fields, sources) in cases {
+        let args: BulkArgs = serde_json::from_value(json!({
+            "games": Setup::games(&["invalid_target"]), "mode": mode, "fields": fields, "sources": sources,
+            "downloadImages":true,"gamedbArtworkUpgrade":true
+        }))
+        .unwrap();
+        assert!(matches!(s.run(&args).results[0].outcome, GameOutcome::Failed(_)), "invalid job: {args:?}");
+        assert_eq!(s.server.count(|_| true), requests);
+        assert_eq!(serde_json::to_value(s.get("invalid_target")).unwrap(), before);
+        assert_eq!(fs::read(&target_cover).unwrap(), png_low());
+    }
+    // Rejected requests also must not consume the previous valid Undo.
+    assert!(s.service.undo_bulk_metadata().unwrap().is_some());
+    assert_eq!(fs::read(&previous).unwrap(), png_low());
 }
 
 #[test]
