@@ -60,6 +60,8 @@ pub const SCHEME: &str = "heronite";
 /// The scheme's earlier name, still accepted.
 pub const OLD_SCHEME: &str = "heronite-rs";
 
+mod terminal;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchRequest {
     /// `None`: search every runner (like `findGame` without a runner).
