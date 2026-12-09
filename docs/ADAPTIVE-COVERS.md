@@ -53,9 +53,31 @@ Metadata and artwork records are not rewritten, and the mode does not fetch addi
 library rescrape. The original fixed shape paths and their texture IDs remain
 available to themes and hero panels.
 
+The adaptive layouts use a common portrait-height row envelope, with covers
+resting on the same bottom baseline. Square and wider covers are scaled down
+instead of competing with portrait covers for visual area. A continuous
+shape-based scale works even for unusual original artwork, with approximate
+physical packaging sizes for known emulated systems (see below). The artwork's
+aspect ratio is preserved; shorter covers do not stretch to fill the row.
+
+### Relative box scale
+
+A standard DVD-style portrait case is the reference. The shape-based scale
+reduces a square to about 78% and a 7:5 landscape to about 64% of the reference
+artwork height; it also prevents extremely wide originals from dominating.
+Known emulated systems add a conservative area-based cap using representative
+retail packaging (approximately 128×128 mm for GB/GBC, 125×125 mm for GBA,
+135×125 mm for DS/3DS, 142×125 mm for PlayStation/Dreamcast, 190×127 mm for
+SNES/N64, 105×170 mm for Switch, 105×177 mm for PSP, 105×135 mm for Vita,
+and 135×171 mm for Blu-ray-style PS3/PS4, relative to a 135×190 mm DVD case).
+These are visual scale hints, not exact measurements of every edition or
+region. They only reduce the shape-based size, never increase it. PC and
+unknown systems use the shape-based scale alone. A game-specific shape or
+Original Aspect still controls its proportions, independent of the size hint.
+
 The grid lays out the filtered/sorted sequence in stable, left-aligned rows
-of equal cover height. A cover that does not fit starts the next row; it does
-not move earlier or later to fill a hole. Up/down navigation selects the cover
+using these actual cover sizes. A cover that does not fit starts the next row;
+it does not move earlier or later to fill a hole. Up/down navigation selects the cover
 in the adjacent row nearest the horizontal centre of the current tile. Page
 navigation and scroll reveal use the packed positions. Offscreen artwork is
 not decoded merely to lay out the library.

@@ -15,6 +15,7 @@ use heronite_ext::manifest::Tone;
 use heronite_i18n::tr;
 use heronite_images::Variant;
 
+use super::super::adaptive_size;
 use super::super::category_badges::{self as cats, CategoryBadge};
 use super::super::data::parse_day;
 use super::super::focus_left::STAR;
@@ -103,16 +104,20 @@ impl CollectionView {
         look::tile_size(t.tiles.shape, t.tiles.size, self.cover_aspect)
     }
 
-    /// One consistent height for an adaptive grid, independent of the
-    /// theme's fixed tile shape and the desktop's selected cover aspect.
+    /// Reference portrait height for an adaptive row, independent of the
+    /// fixed tile shape and desktop's selected cover aspect.
     pub(super) fn console_adaptive_height(&self) -> f32 {
         look::tile_size(TileShape::Portrait, look::theme().tiles.size, 1.5).1
     }
 
-    /// Width from the actual artwork region of a tile: store headers and
-    /// name bars take the same amount of vertical room in every frame.
-    pub(super) fn adaptive_tile_width(&self, key: &str, h: f32) -> f32 {
-        (self.adaptive_tile_ratio(key) * tile_art_height(h)).max(1.)
+    /// Full dimensions of one box front within the adaptive row's height
+    /// and available width. The tile's header and bar keep their normal
+    /// thickness; only the art region is scaled by its shape and optional
+    /// approximate physical package size.
+    pub(super) fn adaptive_tile_size(&self, key: &str, row_h: f32, room: f32) -> (f32, f32) {
+        let chrome = -tile_art_height(0.);
+        let (ratio, box_area) = self.adaptive_cover_geometry(key);
+        adaptive_size::cover_size(ratio, row_h, room, chrome, box_area)
     }
 
     /// The art of a tile of `shape` for `key`, `w`×`h` design px: the

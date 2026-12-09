@@ -426,13 +426,7 @@ impl CollectionView {
         let adaptive_page = if adaptive && matches!(pad, Pad::LT | Pad::RT) {
             let si = nav(self.tab_nav(tab)).shelf.min(shelves.len() - 1);
             let shelf = &shelves[si];
-            self.adaptive_row(
-                &shelf.keys,
-                adaptive_height,
-                shelves::GAP,
-                shelves::adaptive_cover_room(window),
-                shelf.cut().then_some(adaptive_height),
-            )
+            self.adaptive_row(&shelf.keys, adaptive_height, shelves::GAP, shelves::adaptive_cover_room(window), shelf.cut())
         } else {
             None
         };
