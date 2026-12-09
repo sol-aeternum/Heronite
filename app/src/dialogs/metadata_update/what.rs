@@ -81,9 +81,18 @@ impl MetadataUpdate {
         let fields = self.fields_on();
         let fields = (fields.len() < bulk_fields().len()).then_some(fields);
         // Every source that is on: `None`, so the job may mark a game no
-        // source has as failed.
-        let sources = (!self.sources_off.is_empty()).then(|| self.sources_on());
+        // source has as failed. The artwork-only GameDB refresh, however,
+        // must name that source explicitly even if it is the sole choice.
+        let sources = (!self.sources_off.is_empty() || self.gamedb_art_refresh()).then(|| self.sources_on());
         BulkArgs::update(self.chosen().to_vec(), self.mode, fields, sources)
+    }
+
+    fn gamedb_art_refresh(&self) -> bool {
+        let fields = self.fields_on();
+        self.mode == UpdateMode::Refresh
+            && self.sources_on() == ["gamedb"]
+            && !fields.is_empty()
+            && fields.iter().all(|f| matches!(f.as_str(), "cover" | "hero"))
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -288,6 +297,11 @@ impl MetadataUpdate {
             )
             .child(self.render_fields(cx))
             .child(self.render_sources(cx))
+            .when(self.gamedb_art_refresh(), |d| {
+                d.child(div().text_size(px(12.)).text_color(theme::text_muted()).child(tr!(
+                    "Refreshes existing GameDB covers and backgrounds at higher resolution. Other artwork and locked fields stay as they are."
+                )))
+            })
     }
 
     /// "7 games · empty fields only · 15 fields · 5 sources".

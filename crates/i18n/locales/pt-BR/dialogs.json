@@ -344,6 +344,7 @@
   "replaces hand edits": "substitui edições manuais",
   "How": "Como",
   "From": "De",
+  "Refreshes existing GameDB covers and backgrounds at higher resolution. Other artwork and locked fields stay as they are.": "Atualiza as capas e os fundos existentes do GameDB em resolução mais alta. Outras imagens e campos bloqueados permanecem como estão.",
   "In your order. Click one to leave it out of this update.": "Na sua ordem. Clique em uma para deixá-la de fora desta atualização.",
   "Nothing for these games: {sources}.": "Nada para estes jogos: {sources}.",
   "{n} source": "{n} fonte",

@@ -344,6 +344,7 @@
   "replaces hand edits": "с заменой ручных правок",
   "How": "Способ обновления",
   "From": "Источники",
+  "Refreshes existing GameDB covers and backgrounds at higher resolution. Other artwork and locked fields stay as they are.": "Обновляет существующие обложки и фоновые изображения GameDB до более высокого разрешения. Остальные изображения и заблокированные поля остаются без изменений.",
   "In your order. Click one to leave it out of this update.": "В заданном порядке. Нажмите на источник, чтобы исключить его из этого обновления.",
   "Nothing for these games: {sources}.": "Нет данных для этих игр: {sources}.",
   "{n} source": "{n} источник",

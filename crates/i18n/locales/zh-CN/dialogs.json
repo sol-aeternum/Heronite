@@ -344,6 +344,7 @@
   "replaces hand edits": "替换手动修改",
   "How": "方式",
   "From": "来源",
+  "Refreshes existing GameDB covers and backgrounds at higher resolution. Other artwork and locked fields stay as they are.": "以更高分辨率刷新现有的 GameDB 封面和背景图。其他图片和已锁定的字段保持不变。",
   "In your order. Click one to leave it out of this update.": "按你的顺序。点击一个可将其排除在本次更新之外。",
   "Nothing for these games: {sources}.": "这些游戏没有内容：{sources}。",
   "{n} source": "{n} 个来源",
