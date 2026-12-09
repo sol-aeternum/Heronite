@@ -139,7 +139,10 @@ def fixture(name, n, adaptive, panel="title"):
         # Every installed executable is harmless /bin/true. ROM placeholders have
         # no actual ROM data. Odd installed flags exercise filters.
         installed=i%5!=4 and base!=0
-        entry={"runner":"sideload","app_name":app,"title":title,"is_installed":installed,
+        # The existing sideload-import cover finder treats empty raw art fields
+        # as unfetched. The placeholder sentinel avoids irrelevant network lookups;
+        # the metadata/local-art chain above it still supplies our originals.
+        entry={"runner":"sideload","app_name":app,"title":title,"is_installed":installed,"art_square":"fallback",
                "is_linux_native":True,"install":{"executable":"/bin/true" if installed else str(root / "not-installed"),"platform":"linux","is_dlc":False}}
         entries.append(entry)
         if i%7==2: fav.append({"appName":app,"title":title})
