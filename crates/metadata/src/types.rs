@@ -174,13 +174,20 @@ impl MetadataCandidate {
     pub fn hit(&self) -> SourceHit {
         let md = &self.metadata;
         let platform = (!md.platforms.is_empty()).then(|| md.platforms.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+        // GameDB's saved cover is for display at full size; a match list
+        // needs only the small cover, constructed from the validated ID.
+        let thumb_url = if self.source == crate::gamedb::ID {
+            crate::igdb::igdb_image_url(md.cover_url.as_deref().and_then(crate::gamedb::image_id_from_url), "cover_small")
+        } else {
+            md.cover_url.clone().filter(|u| u.starts_with("http"))
+        };
         SourceHit {
             source: self.source.clone(),
             id: self.match_id.clone(),
             title: self.match_name.clone(),
             year: self.match_year,
             platform,
-            thumb_url: md.cover_url.clone().filter(|u| u.starts_with("http")),
+            thumb_url,
             matched_by: self.matched_by,
             alt_title: None,
             thumb_adult: self.adult_pictures.iter().any(|f| f == "cover"),

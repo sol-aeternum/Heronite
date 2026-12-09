@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use heronite_data::models::CollectionGameMetadata;
 use heronite_data::paths::DataPaths;
 use heronite_images::public;
 
@@ -63,6 +64,46 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, dest)
 }
 
+fn gamedb_source_key(kind: ArtKind) -> Option<&'static str> {
+    match kind {
+        ArtKind::Cover => Some("gamedbCoverSource"),
+        ArtKind::Hero => Some("gamedbHeroSource"),
+        _ => None,
+    }
+}
+
+/// The actual CDN address of a GameDB picture. Localart URLs do not encode
+/// the CDN size; record it on successful downloads so a
+/// quality refresh can skip copies that are already upgraded (including
+/// source pictures whose original resolution was smaller than 1080p).
+pub fn gamedb_art_source(md: &CollectionGameMetadata, kind: ArtKind) -> Option<&str> {
+    let key = gamedb_source_key(kind)?;
+    (md.field_sources.get(kind.as_str())?.as_str() == crate::gamedb::ID).then_some(())?;
+    let url = kind.of_record(md)?;
+    if url.starts_with("localart://metadata-art/") {
+        md.extra.get(key)?.as_str().filter(|u| crate::gamedb::image_id_from_url(u).is_some())
+    } else {
+        crate::gamedb::image_id_from_url(url).map(|_| url)
+    }
+}
+
+pub(crate) fn record_gamedb_art_source(md: &mut CollectionGameMetadata, kind: ArtKind, source: Option<&str>) {
+    let Some(key) = gamedb_source_key(kind) else { return };
+    let is_gamedb = md.field_sources.get(kind.as_str()).is_some_and(|s| s == crate::gamedb::ID);
+    if is_gamedb && kind.of_record(md).is_some_and(|u| u.starts_with("localart://metadata-art/")) {
+        if let Some(source) = source.filter(|u| crate::gamedb::image_id_from_url(u).is_some()) {
+            md.extra.insert(key.into(), serde_json::Value::String(source.into()));
+            return;
+        }
+        // An already-kept picture may pass through a metadata merge as its
+        // localart URL. Its source has not changed.
+        if source == kind.of_record(md) {
+            return;
+        }
+    }
+    md.extra.shift_remove(key);
+}
+
 /// `materializeMetadataImage`: turns a candidate image into what is stored in
 /// `metadata.json`.
 ///
@@ -81,6 +122,34 @@ pub fn materialize_metadata_image(
     kind: ArtKind,
     source: Option<&str>,
     download: bool,
+) -> Option<String> {
+    materialize_image(paths, http, runner, app_name, kind, source, download, false)
+}
+
+/// For an explicit refresh of an existing offline picture, a response
+/// that is not an image must leave the old file intact.
+pub(crate) fn refresh_metadata_image(
+    paths: &DataPaths,
+    http: &Http,
+    runner: &str,
+    app_name: &str,
+    kind: ArtKind,
+    source: &str,
+    download: bool,
+) -> Option<String> {
+    materialize_image(paths, http, runner, app_name, kind, Some(source), download, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_image(
+    paths: &DataPaths,
+    http: &Http,
+    runner: &str,
+    app_name: &str,
+    kind: ArtKind,
+    source: Option<&str>,
+    download: bool,
+    strict: bool,
 ) -> Option<String> {
     let source = source.map(str::trim).filter(|s| !s.is_empty())?;
     if source.starts_with("localart:") {
@@ -115,7 +184,8 @@ pub fn materialize_metadata_image(
         let body = if public::is_extension_url(source) {
             public::fetch(source, MAX_IMAGE_BYTES, std::time::Duration::from_secs(20)).map_err(anyhow::Error::msg)?
         } else {
-            let resp = http.get(source).timeout_secs(20).max_bytes(MAX_IMAGE_BYTES).send()?;
+            let (routed, _) = http.route(source);
+            let resp = http.get(routed).timeout_secs(20).max_bytes(MAX_IMAGE_BYTES).send()?;
             if resp.status != 200 {
                 anyhow::bail!("HTTP {}", resp.status);
             }
@@ -123,7 +193,11 @@ pub fn materialize_metadata_image(
         };
         // What the bytes are, not what the address says: an AVIF or GIF served
         // under `.jpg` is saved as one.
-        let ext = sniff_image_ext(&body, true).unwrap_or("jpg");
+        let detected = sniff_image_ext(&body, true);
+        if strict && (detected.is_none() || heronite_images::validate_image(&body).is_err()) {
+            return Ok(None);
+        }
+        let ext = detected.unwrap_or("jpg");
         if !ALLOWED_EXT.contains(&ext) || body.len() < 32 {
             return Ok(None);
         }
