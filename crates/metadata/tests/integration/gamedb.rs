@@ -1,6 +1,9 @@
 //! Exercise the opt-in source through the same preview, bulk merge and
 //! saved preferences used by the application.
 
+mod performance;
+mod store_index;
+
 use crate::common::{Req, Resp, Server};
 use heronite_data::{json_store, paths::DataPaths};
 use heronite_metadata::store_media::{shots::ShotsGame, MediaGame};

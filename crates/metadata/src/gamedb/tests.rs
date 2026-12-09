@@ -1,3 +1,5 @@
+use super::recovery_tests::offline_gate;
+use super::store_index_tests::empty_index;
 use super::*;
 use serde_json::{json, Value};
 
@@ -101,14 +103,15 @@ fn numeric_alias_reuses_verified_cached_records() {
     let ctx = SourceContext::new(&paths, &http);
     let owned = game("Assassin's Creed 2", Some("steam-33230"), None);
     let id = own_id(&owned);
+    empty_index(&ctx, id.unwrap());
     save(&root(&ctx).join("buckets/as.json"), &BTreeMap::from([(127, BucketHit { name: "Assassin's Creed II".into() })]));
     save(&detail_path(&ctx, 127), &parse(row(127, "Assassin's Creed II", 1, "33230")));
     // Both raw records come from the existing cache; no service requests.
-    let (found, how) = Gate::default().lookup(&ctx, &owned, id).unwrap().unwrap();
+    let (found, how) = offline_gate().lookup(&ctx, &owned, id).unwrap().unwrap();
     assert_eq!(found.id, 127);
     assert_eq!(how, MatchedBy::SteamId);
     assert!(root(&ctx).join("matches-v1/steam-33230.json").exists());
-    let (cached, how) = Gate::default().lookup(&ctx, &owned, id).unwrap().unwrap();
+    let (cached, how) = offline_gate().lookup(&ctx, &owned, id).unwrap().unwrap();
     assert_eq!((cached.id, how), (127, MatchedBy::SteamId));
 }
 
@@ -229,6 +232,7 @@ fn raw_spelling_and_new_cached_store_title_retry_recent_misses() {
     // different match cache key. A verified primary row is enough here.
     let base = game("F.E.A.R.", Some("steam-21090"), None);
     let base_own = own_id(&base);
+    empty_index(&ctx, base_own.unwrap());
     let key = MatchKey {
         identity: "steam-21090".into(),
         title: "F E A R".into(),
@@ -241,11 +245,12 @@ fn raw_spelling_and_new_cached_store_title_retry_recent_misses() {
     let path = match_path(&ctx, &key, base_own);
     save(&path, &MatchCache { key, value: None });
     assert_eq!(normalize_title("F E A R"), normalize_title(&base.title));
-    assert_eq!(Gate::default().lookup(&ctx, &base, base_own).unwrap().unwrap().0.id, 517);
+    assert_eq!(offline_gate().lookup(&ctx, &base, base_own).unwrap().unwrap().0.id, 517);
     // Cache a new miss for this exact raw title, then the ordinary Steam
     // details reader supplies its full store title. No remote Steam calls.
     let owned = game("F.E.A.R.", Some("steam-21110"), None);
     let own = own_id(&owned);
+    empty_index(&ctx, own.unwrap());
     let key = MatchKey {
         identity: "steam-21110".into(),
         title: owned.title.clone(),
@@ -258,7 +263,7 @@ fn raw_spelling_and_new_cached_store_title_retry_recent_misses() {
     let path = match_path(&ctx, &key, own);
     save(&path, &MatchCache { key, value: None });
     save(&paths.steam_details("21110", "english"), &json!({"steamAppId":"21110","name":"F.E.A.R.: Extraction Point"}));
-    let (row, how) = Gate::default().lookup(&ctx, &owned, own).unwrap().unwrap();
+    let (row, how) = offline_gate().lookup(&ctx, &owned, own).unwrap().unwrap();
     assert_eq!(row.id, 518);
     assert_eq!(how, MatchedBy::SteamId);
     let new = fresh::<MatchCache>(&path, FRESH).unwrap();

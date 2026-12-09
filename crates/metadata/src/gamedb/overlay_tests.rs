@@ -1,4 +1,5 @@
 use super::recovery_tests::{empty_buckets, offline_gate, seed_bucket, seed_game};
+use super::store_index_tests::empty_index;
 use super::*;
 use crate::http::{Endpoints, Http};
 use heronite_data::paths::DataPaths;
@@ -39,6 +40,7 @@ fn real_library_labels_recover_renamed_products_with_native_proof() {
         let ctx = SourceContext::new(&paths, &http);
         let game = owned(native, primary, Some(overlay));
         let own = own_id(&game);
+        empty_index(&ctx, own.unwrap());
         empty_buckets(&ctx, primary);
         empty_buckets(&ctx, overlay);
         seed_bucket(&ctx, &bucket_of(catalogue), &[(id, catalogue.to_owned())]);
@@ -63,6 +65,7 @@ fn overlay_hint_is_raw_distinct_and_never_used_as_a_title_guess() {
     let ctx = SourceContext::new(&paths, &http);
     let mut game = owned(123, "Parent Label", Some("Actual Expansion"));
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
     empty_buckets(&ctx, "Actual Expansion");
     seed_bucket(&ctx, "ac", &[(1, "Actual Expansion".into())]);
@@ -95,6 +98,7 @@ fn an_extra_title_cannot_overflow_the_original_native_alias_budget() {
     let game = owned(123, "Test Racers", Some("Zombie Sled"));
     let steam = "Alpha Runner";
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     let original: BTreeSet<_> = [&game.title[..], steam].into_iter().flat_map(aliases::native_buckets).collect();
     let enlarged: BTreeSet<_> = [&game.title[..], steam, "Zombie Sled"].into_iter().flat_map(aliases::native_buckets).collect();
     assert!(original.len() <= MAX_ALIAS_BUCKETS && enlarged.len() > MAX_ALIAS_BUCKETS);
@@ -115,6 +119,7 @@ fn changing_overlay_title_retries_a_current_negative_decision() {
     let ctx = SourceContext::new(&paths, &http);
     let mut game = owned(123, "Parent Label", Some("Old Label"));
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
     empty_buckets(&ctx, "Old Label");
     empty_buckets(&ctx, "Actual Expansion");
@@ -134,6 +139,7 @@ fn accented_bucket_recovers_only_a_complete_exact_native_set() {
     let ctx = SourceContext::new(&paths, &http);
     let game = owned(587620, "Okami HD", None);
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     let catalogue = "Ōkami HD";
     assert_eq!(bucket_of(catalogue), "@");
     assert_eq!(normalize_title(catalogue), normalize_title(&game.title));
@@ -175,6 +181,7 @@ fn supplementary_outage_is_not_a_negative_or_title_only_decision() {
     let ctx = SourceContext::new(&paths, &http);
     let mut game = owned(123, "Unlinked Game", None);
     let own = own_id(&game);
+    empty_index(&ctx, own.unwrap());
     empty_buckets(&ctx, &game.title);
     seed_bucket(&ctx, "un", &[(1, "Unlinked Game".into())]);
     seed_game(&ctx, 1, "Unlinked Game", true, None);
