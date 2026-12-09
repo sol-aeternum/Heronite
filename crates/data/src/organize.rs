@@ -460,6 +460,28 @@ pub fn title_order(a: &CollectionGame, b: &CollectionGame) -> Ordering {
     locale_cmp(&a.sort_key, &b.sort_key).then_with(|| locale_cmp(&a.title, &b.title))
 }
 
+/// Flat A-Z order by the same normalized Series facet that Group by Series
+/// uses, or the sorting name for standalone games. Only games in the same
+/// series are ordered by release date, oldest first, with unknown dates last.
+pub fn series_release_order(a: &CollectionGame, b: &CollectionGame) -> Ordering {
+    fn series(g: &CollectionGame) -> Option<&str> {
+        g.facets[FacetKind::Series.index()].first().map(|f| f.key.as_str())
+    }
+    let (sa, sb) = (series(a), series(b));
+    locale_cmp(sa.unwrap_or(&a.sort_key), sb.unwrap_or(&b.sort_key))
+        // Keep distinct series (and standalones) apart when their names collate equally.
+        .then_with(|| sa.cmp(&sb))
+        .then_with(|| {
+            if sa.is_none() {
+                return Ordering::Equal;
+            }
+            let date = |g: &CollectionGame| g.details.release_date.as_deref().and_then(release_ymd);
+            let (da, db) = (date(a), date(b));
+            da.is_none().cmp(&db.is_none()).then_with(|| da.cmp(&db))
+        })
+        .then_with(|| title_order(a, b))
+}
+
 /// Compares two games for `sort`: by its value (bigger and newer first,
 /// `descending` turns it around; games without one stay last), ties and the
 /// title sort by [`CollectionGame::sort_key`].
@@ -493,7 +515,7 @@ impl Keyed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::tests_support::game;
+    use crate::library::tests_support::{game, game_with};
 
     #[test]
     fn sort_names_drop_articles_and_read_numbers() {
@@ -520,6 +542,48 @@ mod tests {
         assert_eq!(release_ymd("2016"), Some((2016, 0, 0)));
         assert_eq!(release_ymd("Q3 2024"), Some((2024, 0, 0)));
         assert_eq!(release_ymd("Coming soon"), None);
+    }
+
+    fn series_game(title: &str, series: Option<&str>, date: Option<&str>, sorting_name: Option<&str>) -> Game {
+        game_with(title, "sideload", |info, _, metadata, _, _| {
+            info.title = title.into();
+            metadata.series = series.map(str::to_owned);
+            metadata.release_date = date.map(str::to_owned);
+            metadata.sort_name = sorting_name.map(str::to_owned);
+        })
+    }
+
+    #[test]
+    fn series_sort_keeps_sequels_in_release_order_among_standalone_games() {
+        let series = Some("Deus Ex");
+        let mut games = [
+            series_game("Quasimorph", None, Some("2023"), None),
+            series_game("Deus Ex: Human Revolution", series, Some("2011-08-23"), None),
+            series_game("Deus Ex: Undated", series, None, None),
+            series_game("Deus Ex: Invisible War", Some("  DÉUS   EX  "), Some("2003"), Some("Invisible War")),
+            series_game("Deus Ex", series, Some("2000-06-23"), None),
+            series_game("The Zoo", Some(" "), None, Some("Alpha")),
+        ];
+        games.sort_by(|a, b| series_release_order(a, b));
+        assert_eq!(
+            games.map(|g| g.title.clone()),
+            ["The Zoo", "Deus Ex", "Deus Ex: Invisible War", "Deus Ex: Human Revolution", "Deus Ex: Undated", "Quasimorph"]
+        );
+    }
+
+    #[test]
+    fn series_sort_uses_partial_dates_and_title_order_for_ties_and_unknown_dates() {
+        let series = Some("Series");
+        let mut games = [
+            series_game("Alpha", series, Some("2020-02-01"), None),
+            series_game("Zeta", series, Some("Feb 1, 2020"), Some("Aardvark")),
+            series_game("Year only", series, Some("Q3 2020"), None),
+            series_game("No date", series, None, None),
+            series_game("Invalid date", series, Some("Coming soon"), Some("Zebra")),
+            series_game("Another unknown", series, Some("unavailable"), None),
+        ];
+        games.sort_by(|a, b| series_release_order(a, b));
+        assert_eq!(games.map(|g| g.title.clone()), ["Year only", "Zeta", "Alpha", "Another unknown", "No date", "Invalid date"]);
     }
 
     #[test]

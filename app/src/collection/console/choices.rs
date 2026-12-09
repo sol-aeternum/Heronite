@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 use heronite_data::collection::{search_score, FacetKind};
-use heronite_data::organize::{title_order, Organize};
+use heronite_data::console_theme::SORT_SERIES_RELEASE;
+use heronite_data::organize::{series_release_order, title_order, Organize};
 use heronite_data::text::{facet_key, locale_cmp};
 use heronite_data::{CollectionGame, Library};
 use heronite_i18n::tr;
@@ -142,8 +143,24 @@ fn sort_games(games: &mut [&CollectionGame], sort: usize, org: &Organize) {
             // Stable: the same day stays A–Z.
             games.sort_by_cached_key(|g| std::cmp::Reverse(org.added(g)));
         }
+        SORT_SERIES_RELEASE => games.sort_by(|a, b| series_release_order(a, b)),
         _ => games.sort_by(|a, b| title_order(a, b)),
     }
+}
+
+/// The ordered keys of the filtered copies. Search relevance still takes
+/// precedence, with the requested sort keeping equal scores in order.
+fn ordered_keys(mut games: Vec<&CollectionGame>, sort: usize, org: &Organize, search: &str) -> Vec<SharedString> {
+    sort_games(&mut games, sort, org);
+    let tokens = search_tokens(search);
+    if !tokens.is_empty() {
+        // Same search as the desktop Collection; stable, so the sort orders ties.
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let mut scored: Vec<(i32, &CollectionGame)> = games.into_iter().filter_map(|g| search_score(g, &tokens).map(|s| (s, g))).collect();
+        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+        games = scored.into_iter().map(|(_, g)| g).collect();
+    }
+    keys(games)
 }
 
 /// The stores, systems or genres of `games`, A–Z, each once (as first spelt).
@@ -276,18 +293,8 @@ impl CollectionView {
     /// through, in the order `f.sort` asks (the best search matches first
     /// while searching). Every copy: the caller shows each game once.
     pub(crate) fn filtered_keys(&self, f: &Filters, games: &[Arc<CollectionGame>], lib: &Library) -> Vec<SharedString> {
-        let mut games = self.passing(f, Check::All, games.iter().map(|g| g.as_ref()), lib);
-        sort_games(&mut games, f.sort, &self.organize());
-        let tokens = search_tokens(&self.console.search);
-        if !tokens.is_empty() {
-            // Same search as the desktop Collection; stable, so the sort orders ties.
-            let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-            let mut scored: Vec<(i32, &CollectionGame)> =
-                games.into_iter().filter_map(|g| search_score(g, &tokens).map(|s| (s, g))).collect();
-            scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-            games = scored.into_iter().map(|(_, g)| g).collect();
-        }
-        keys(games)
+        let games = self.passing(f, Check::All, games.iter().map(|g| g.as_ref()), lib);
+        ordered_keys(games, f.sort, &self.organize(), &self.console.search)
     }
 
     /// The copies among `games` that the filters of `f` named by `check`
@@ -414,10 +421,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use heronite_data::console_theme::SORT_SERIES_RELEASE;
     use heronite_data::organize::{GameExtras, Organize};
     use heronite_data::{CollectionGame, DataPaths, Library};
 
-    use super::{names_of, sort_games, Check, Filters, Named, Pick};
+    use super::{names_of, ordered_keys, sort_games, Check, Filters, Named, Pick};
 
     /// Alpha (Linux; Action, Puzzle), Beta and Gamma (a ROM) added by hand,
     /// Delta from Epic (spelt "action").
@@ -495,6 +503,48 @@ mod tests {
         assert_eq!(passing(&both, Check::All), Vec::<String>::new());
         assert_eq!(passing(&both, Check::AllBut(Pick::Store)), ["Alpha"]);
         assert_eq!(passing(&both, Check::Only(Pick::Genre)), ["Alpha"]);
+    }
+
+    #[test]
+    fn series_release_sort_orders_the_shared_grid_and_wheel_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        fs::create_dir_all(paths.sideload_library().parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.metadata().parent().unwrap()).unwrap();
+        fs::write(
+            paths.sideload_library(),
+            r#"{"games":[
+                {"runner":"sideload","app_name":"q","title":"Quasimorph"},
+                {"runner":"sideload","app_name":"hr","title":"Deus Ex: Human Revolution"},
+                {"runner":"sideload","app_name":"iw","title":"Deus Ex: Invisible War"},
+                {"runner":"sideload","app_name":"dx","title":"Deus Ex"},
+                {"runner":"sideload","app_name":"undated","title":"Deus Ex: Undated"}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.metadata(),
+            r#"{"games":{
+                "sideload:hr":{"appName":"hr","runner":"sideload","series":"Deus Ex","releaseDate":"2011"},
+                "sideload:iw":{"appName":"iw","runner":"sideload","series":"Deus Ex","releaseDate":"2003"},
+                "sideload:dx":{"appName":"dx","runner":"sideload","series":"Deus Ex","releaseDate":"2000"},
+                "sideload:undated":{"appName":"undated","runner":"sideload","series":"Deus Ex"}
+            }}"#,
+        )
+        .unwrap();
+        let lib = Library::load(&paths).unwrap();
+        let games = || lib.games.iter().map(|g| g.as_ref()).collect();
+        let org = Organize::default();
+        assert_eq!(
+            ordered_keys(games(), SORT_SERIES_RELEASE, &org, ""),
+            ["sideload_dx", "sideload_iw", "sideload_hr", "sideload_undated", "sideload_q"]
+        );
+        // Relevance still wins: the shorter undated title matches better.
+        assert_eq!(
+            ordered_keys(games(), SORT_SERIES_RELEASE, &org, "deus ex"),
+            ["sideload_dx", "sideload_undated", "sideload_iw", "sideload_hr"]
+        );
+        assert_eq!(ordered_keys(games(), 0, &org, ""), ["sideload_dx", "sideload_hr", "sideload_iw", "sideload_undated", "sideload_q"]);
     }
 
     #[test]
