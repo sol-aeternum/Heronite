@@ -94,10 +94,20 @@ fn offline_fallback(e: &anyhow::Error) -> bool {
     crate::http::is_unreachable(e) || crate::http::is_busy(e)
 }
 
-fn missing_platform_columns(path: &Path) -> bool {
-    fresh::<serde_json::Value>(path, FRESH)
-        .and_then(|v| Some(v.get("release_dates")?.as_array()?.iter().any(|r| r.get("platform").is_none())))
-        .unwrap_or(false)
+const MAX_CACHED_DETAIL: u64 = 4 * 1024 * 1024;
+
+fn cached_detail<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = std::fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.len() <= MAX_CACHED_DETAIL, "Oversized GameDB cached detail");
+    Ok(serde_json::from_reader(file)?)
+}
+
+fn missing_platform_columns(path: &Path) -> Result<bool> {
+    // Inspect the raw keys, even for an expired offline file. New typed cache
+    // rows serialize an explicitly unknown platform as null. Old rows lost
+    // the column entirely and may become usable on the next online lookup.
+    let value: serde_json::Value = cached_detail(path)?;
+    Ok(value["release_dates"].as_array().is_some_and(|rows| rows.iter().any(|r| r.get("platform").is_none())))
 }
 
 impl Gate {
@@ -117,14 +127,14 @@ impl Gate {
         let valid_title = |name: &str| normalize_title(name) == normalize_title(&hit.name) && compatible_plus(name, &hit.name);
         if !offline && !self.cooling_down() {
             match self.title_detail(ctx, id, hit, None, valid_title) {
-                Ok(row) if row.needs_release_platforms(platform) && missing_platform_columns(&detail_path(ctx, id)) => {
+                Ok(row) if row.needs_release_platforms(platform) && missing_platform_columns(&detail_path(ctx, id))? => {
                     // Old v1 detail files didn't serialize the release platform.
                     // A fresh fetch writes the column (even when null), so this
                     // upgrade is attempted only once per successful download.
                     let row = self
                         .fetch_detail(ctx, id)?
                         .filter(|r| valid_title(&r.name))
-                        .ok_or_else(|| anyhow::anyhow!("GameDB detail disagrees with title bucket for {id}"))?;
+                        .ok_or(DetailConflict { id, reason: "bucket lists a missing or renamed game" })?;
                     return Ok(row);
                 }
                 Err(e) if offline_fallback(&e) => {}
@@ -132,10 +142,10 @@ impl Gate {
             }
         }
         let path = detail_path(ctx, id);
-        if path.metadata()?.len() > 4 * 1024 * 1024 {
-            bail!("Oversized GameDB cached game {id}");
+        let row: Game = cached_detail(&path)?;
+        if row.needs_release_platforms(platform) && missing_platform_columns(&path)? {
+            bail!("GameDB cached detail {id} needs release platform information from an online lookup");
         }
-        let row: Game = serde_json::from_reader(std::fs::File::open(path)?)?;
         if row.id != id || !valid_title(&row.name) {
             bail!("GameDB cached detail disagrees with title bucket for {id}");
         }
@@ -213,7 +223,10 @@ impl GameDbState {
         {
             return Lookup::Skipped;
         }
-        as_lookup(self.gate.lock().lookup_rom(ctx, title, &key, platform, release, offline))
+        match self.gate.lock().lookup_rom(ctx, title, &key, platform, release, offline) {
+            Err(e) if e.is::<DetailConflict>() => Lookup::Found(RomSeries::Ambiguous),
+            result => as_lookup(result),
+        }
     }
 }
 

@@ -337,6 +337,23 @@ enum Recovery {
     Ambiguous,
 }
 
+// A completed catalogue response contradicts its bucket or requested ID.
+// Native lookup still treats this as an incomplete candidate set. ROM
+// enrichment can report the inconsistency separately from a network outage.
+#[derive(Debug)]
+struct DetailConflict {
+    id: u64,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for DetailConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GameDB detail {}: {}", self.id, self.reason)
+    }
+}
+
+impl std::error::Error for DetailConflict {}
+
 impl Gate {
     fn json<T: DeserializeOwned>(&mut self, ctx: &SourceContext<'_>, path: &str, limit: u64) -> Result<Option<T>> {
         self.json_route(ctx, path, limit, false)
@@ -458,7 +475,7 @@ impl Gate {
     fn fetch_detail(&mut self, ctx: &SourceContext<'_>, id: u64) -> Result<Option<Game>> {
         let Some(game): Option<Game> = self.json(ctx, &format!("/games/{id}.json"), 1024 * 1024)? else { return Ok(None) };
         if game.id != id || game.name.trim().is_empty() {
-            bail!("GameDB returned a different or unnamed game for ID {id}");
+            bail!(DetailConflict { id, reason: "different or unnamed game" });
         }
         save(&detail_path(ctx, id), &game);
         Ok(Some(game))
@@ -486,12 +503,12 @@ impl Gate {
             let bucket = root(ctx).join("buckets").join(format!("{}.json", bucket_of(&hit.name)));
             let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
             if modified(&path).zip(modified(&bucket)).is_some_and(|(detail, bucket)| detail >= bucket) {
-                bail!("GameDB bucket and game record disagree for ID {id}");
+                bail!(DetailConflict { id, reason: "bucket and game record disagree" });
             }
         }
-        let Some(row) = self.fetch_detail(ctx, id)? else { bail!("GameDB bucket lists missing game {id}") };
+        let Some(row) = self.fetch_detail(ctx, id)? else { bail!(DetailConflict { id, reason: "bucket lists a missing game" }) };
         if !matches(&row) {
-            bail!("GameDB bucket and game record disagree for ID {id}");
+            bail!(DetailConflict { id, reason: "bucket and game record disagree" });
         }
         Ok(row)
     }

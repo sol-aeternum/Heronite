@@ -3,10 +3,12 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::{archive, write};
 use crate::common::{Resp, Server};
-use heronite_data::{json_store, DataPaths, Library};
+use heronite_data::{json_store, CollectionGame, DataPaths, Library};
 use heronite_metadata::launchbox::{self, LaunchBox};
 use heronite_metadata::service::RomSeriesOptions;
 use heronite_metadata::sources::download::DownloadProgress;
@@ -15,6 +17,7 @@ use serde_json::{json, Value};
 
 const SYSTEM: &str = "nintendo_gameboyadvance";
 const TITLE: &str = "Metroid Fusion";
+const SECOND_TITLE: &str = "Pokémon FireRed Version";
 const ID: &str = "2638"; // DatabaseID in the project's published Metadata.xml fixture
 
 struct Sample {
@@ -66,6 +69,12 @@ impl Sample {
                 "lockedFields":["cover"],"newerMetadata":{"nested":[true,"abc",null]},"notes":"My notes"
             });
             match id {
+                "b-retry" => {
+                    row["sourceMatches"]["launchbox"] = json!({"id":"3490","title":SECOND_TITLE,"year":2004,"matchedBy":"exactTitle"});
+                    row["releaseDate"] = json!("2004-01-29");
+                    local["games"][id]["title"] = json!(SECOND_TITLE);
+                    local["games"][id]["selectedRomPath"] = json!("FireRed.gba");
+                }
                 "good" => row["igdbId"] = json!(0), // Legacy representation of an absent official ID.
                 "other-igdb" => row["igdbId"] = json!(99),
                 "native" => local["games"][id]["launchKind"] = json!("executable"),
@@ -97,6 +106,13 @@ impl Sample {
         write(&paths.art(), json!({"games":{},"keep":"overlay"}));
         let svc = MetadataService::new(paths.clone());
         Self { _dir: dir, paths, svc, systems }
+    }
+
+    fn after(&self, cursor: Option<&str>) -> Vec<Arc<CollectionGame>> {
+        let mut games = Library::load_with(&self.paths, true).unwrap().games;
+        games.sort_by_cached_key(|g| g.metadata_key());
+        games.retain(|g| cursor.is_none_or(|key| g.metadata_key().as_str() > key));
+        games
     }
 
     fn metadata(&self) -> Value {
@@ -188,9 +204,99 @@ fn cancellation_flushes_completed_games_and_rechecks_links_and_locks_at_write_ti
     for row in ["a", "b", "d"] {
         assert!(rows[format!("sideload:{row}")].get("series").is_none());
     }
-    let again = Library::load_with(&sample.paths, true).unwrap();
-    let resumed = sample.svc.fill_emulated_series(&again.games, &sample.systems, apply, &|| false).unwrap();
+    assert_eq!(stopped.resume_after.as_deref(), Some("sideload:c"));
+    let resumed =
+        sample.svc.fill_emulated_series(&sample.after(stopped.resume_after.as_deref()), &sample.systems, apply, &|| false).unwrap();
     assert_eq!(resumed.changes, [("sideload:d".into(), "Metroid".into())]);
+}
+
+fn second_detail() -> Value {
+    json!({"id":42, "name":SECOND_TITLE, "platforms":[24], "release_dates":[{"y":2004, "platform":24}], "collections":[{"name":"Pokémon"}]})
+}
+
+#[test]
+fn transient_http_failure_flushes_the_completed_prefix_and_retries_the_failed_game() {
+    let sample = Sample::new(&["a", "b-retry", "c"]);
+    let busy = Arc::new(AtomicBool::new(true));
+    let busy_response = busy.clone();
+    let server = Server::start(move |req| match req.path() {
+        "/gamedb/buckets/po.json" => Resp::json(json!({"42":{"name":SECOND_TITLE}})),
+        "/gamedb/games/42.json" if busy_response.load(Ordering::Relaxed) => Resp::status(429),
+        "/gamedb/games/42.json" => Resp::json(second_detail()),
+        _ => Resp::status(404),
+    });
+    let apply = RomSeriesOptions { apply: true, ..Default::default() };
+    let service = MetadataService::with_endpoints(sample.paths.clone(), server.endpoints());
+    let stopped = service.fill_emulated_series(&sample.after(None), &sample.systems, apply, &|| false).unwrap();
+    assert_eq!((stopped.inspected, stopped.changed, stopped.unavailable), (2, 1, 1));
+    assert_eq!(stopped.resume_after.as_deref(), Some("sideload:a"));
+    assert_eq!(stopped.retry_key.as_deref(), Some("sideload:b-retry"));
+    let rows = &sample.metadata()["games"];
+    assert_eq!(rows["sideload:a"]["series"], "Metroid");
+    assert!(rows["sideload:b-retry"].get("series").is_none());
+    assert!(rows["sideload:c"].get("series").is_none());
+
+    // A new CLI invocation after the rate limit expires.
+    busy.store(false, Ordering::Relaxed);
+    let service = MetadataService::with_endpoints(sample.paths.clone(), server.endpoints());
+    let resumed = service.fill_emulated_series(&sample.after(stopped.resume_after.as_deref()), &sample.systems, apply, &|| false).unwrap();
+    assert_eq!(resumed.changes, [("sideload:b-retry".into(), "Pokémon".into()), ("sideload:c".into(), "Metroid".into())]);
+    assert_eq!((resumed.changed, resumed.unavailable), (2, 0));
+    let saved = fs::read(sample.paths.metadata()).unwrap();
+    let again = service.fill_emulated_series(&sample.after(None), &sample.systems, apply, &|| false).unwrap();
+    assert_eq!((again.inspected, again.changed), (0, 0));
+    assert_eq!(fs::read(sample.paths.metadata()).unwrap(), saved);
+}
+
+#[test]
+fn offline_miss_at_the_start_preserves_the_input_cursor_and_completed_skips_can_advance() {
+    let sample = Sample::new(&["a", "b-retry", "c"]);
+    let apply = RomSeriesOptions { apply: true, offline: true, limit: None };
+    let server = Server::start(|_| Resp::status(503));
+    let service = MetadataService::with_endpoints(sample.paths.clone(), server.endpoints());
+    // Start after a caller-provided cursor. The cached later game must still
+    // be available when the first uncached game can finally be resolved.
+    let games = sample.after(Some("sideload:a"));
+    let stopped = service.fill_emulated_series(&games, &sample.systems, apply, &|| false).unwrap();
+    assert_eq!((stopped.inspected, stopped.changed, stopped.unavailable), (1, 0, 1));
+    assert!(stopped.resume_after.is_none());
+    assert_eq!(stopped.retry_key.as_deref(), Some("sideload:b-retry"));
+    let started = Cell::new(false);
+    let interrupted = service.fill_emulated_series(&games, &sample.systems, apply, &|| started.replace(true)).unwrap();
+    assert!(interrupted.cancelled);
+    assert_eq!(interrupted.retry_key, stopped.retry_key);
+    assert!(interrupted.resume_after.is_none());
+
+    let cache = sample.paths.source_cache_dir("gamedb").join("v1");
+    write(&cache.join("buckets/po.json"), json!({})); // Definitive title miss in the available snapshot.
+    let resumed = service.fill_emulated_series(&games, &sample.systems, apply, &|| false).unwrap();
+    assert_eq!((resumed.inspected, resumed.skipped, resumed.changed), (2, 1, 1));
+    assert_eq!(resumed.resume_after.as_deref(), Some("sideload:c"));
+    assert!(resumed.retry_key.is_none());
+    assert_eq!(server.count(|_| true), 0);
+}
+
+#[test]
+fn dangling_detail_unassigned_series_and_unsupported_releases_are_completed_outcomes() {
+    let sample = Sample::new(&["a", "b-retry", "hack"]);
+    let cache = sample.paths.source_cache_dir("gamedb").join("v1");
+    let mut no_series = second_detail();
+    no_series["collections"] = json!([]);
+    write(&cache.join("buckets/po.json"), json!({"42":{"name":SECOND_TITLE}}));
+    write(&cache.join("games/42.json"), no_series);
+    write(&cache.join("buckets/me.json"), json!({"19":{"name":TITLE},"29":{"name":TITLE}}));
+    // The bucket lists two exact titles. A definitive HTTP 404 for the
+    // second is contradictory evidence, so the first must not be chosen.
+    let server = Server::start(|_| Resp::status(404));
+    let before = fs::read(sample.paths.metadata()).unwrap();
+    let service = MetadataService::with_endpoints(sample.paths.clone(), server.endpoints());
+    let options = RomSeriesOptions { apply: true, offline: false, limit: None };
+    let report = service.fill_emulated_series(&sample.after(None), &sample.systems, options, &|| false).unwrap();
+    assert_eq!(server.count(|r| r.path() == "/gamedb/games/29.json"), 1);
+    assert_eq!((report.inspected, report.ambiguous, report.skipped, report.changed), (3, 1, 2, 0));
+    assert!(report.retry_key.is_none());
+    assert_eq!(report.resume_after.as_deref(), Some("sideload:hack"));
+    assert_eq!(fs::read(sample.paths.metadata()).unwrap(), before);
 }
 
 #[test]

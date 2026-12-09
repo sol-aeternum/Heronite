@@ -43,7 +43,11 @@ pub struct RomSeriesReport {
     /// Inspected candidates without a compatible release or a series.
     pub skipped: usize,
     pub cancelled: bool,
-    pub last_inspected: Option<String>,
+    /// Last key in the completed prefix. Pending writes have been flushed
+    /// before a successful return from apply.
+    pub resume_after: Option<String>,
+    /// First game that still needs a lookup (temporary failure or offline cache miss).
+    pub retry_key: Option<String>,
     /// Proposed changes in inspection order, including during preview.
     pub changes: Vec<(String, String)>,
 }
@@ -156,10 +160,10 @@ impl MetadataService {
             }
             let key = game.metadata_key();
             report.inspected += 1;
-            report.last_inspected = Some(key.clone());
             let Some(release) = self.launchbox.released_game(&self.paths, matched.id.parse()?)?.filter(|lb| same_release(md, &matched, lb))
             else {
                 report.skipped += 1;
+                report.resume_after = Some(key);
                 continue;
             };
             match self.gamedb.rom_series(&ctx, system, &release, options.offline) {
@@ -167,16 +171,22 @@ impl MetadataService {
                     report.matched += 1;
                     report.changes.push((key.clone(), series.clone()));
                     if options.apply {
-                        pending.push(Change { key, matched, release, id, series, game });
+                        pending.push(Change { key: key.clone(), matched, release, id, series, game });
                         if pending.len() >= checkpoint {
                             report.changed += flush(&self.paths.metadata(), &mut pending)?;
                         }
                     }
                 }
                 Lookup::Found(RomSeries::Ambiguous) => report.ambiguous += 1,
-                Lookup::Unreachable => report.unavailable += 1,
+                Lookup::Unreachable => {
+                    report.unavailable += 1;
+                    report.retry_key = Some(key);
+                    report.cancelled = should_stop();
+                    break;
+                }
                 _ => report.skipped += 1,
             }
+            report.resume_after = Some(key);
         }
         report.changed += flush(&self.paths.metadata(), &mut pending)?;
         Ok(report)

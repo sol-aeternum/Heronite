@@ -67,7 +67,7 @@ fn missing_evidence_and_duplicate_exact_rows_cannot_break_a_tie() {
     let uncertain = [
         game(1, &[], json!([{"platform":24, "y":2001}])),
         game(1, &[24], json!([])),
-        game(1, &[24, 41], json!([{"y":2001}])), // old detail lost platform information
+        game(1, &[24, 41], json!([{"platform":null, "y":2001}])), // genuinely unknown in the downloaded detail
         game(1, &[24], json!([{"platform":24, "date":1619827200, "y":2001}])),
         game(1, &[24], json!([{"platform":24, "y":2001}])),
     ];
@@ -137,9 +137,32 @@ fn an_old_multiplatform_detail_needs_a_single_release_platform_upgrade() {
     save(&path, &old);
     let row: Game = fresh(&path, FRESH).unwrap();
     assert!(row.needs_release_platforms(24));
-    assert!(missing_platform_columns(&path));
+    assert!(missing_platform_columns(&path).unwrap());
     // A new download which itself lacks a platform still writes that fact,
     // so a later run cannot fetch it again merely because the data is sparse.
     save(&path, &row);
-    assert!(!missing_platform_columns(&path));
+    assert!(!missing_platform_columns(&path).unwrap());
+}
+
+#[test]
+fn incomplete_legacy_evidence_can_be_retried_offline_but_a_catalogue_conflict_completes_the_lookup() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(temp.path());
+    let http = Http::new(Endpoints::default());
+    let ctx = SourceContext::new(&paths, &http);
+    let state = GameDbState::default();
+    let bucket = root(&ctx).join("buckets/ex.json");
+    save(&bucket, &json!({"8":{"name":TITLE}}));
+    let path = detail_path(&ctx, 8);
+    let mut old = game(8, &[24, 41], json!([{"date":992217600,"y":2001}]));
+    save(&path, &old);
+    let expired = std::time::SystemTime::now() - FRESH - MISS_FRESH;
+    std::fs::File::open(&path).unwrap().set_modified(expired).unwrap();
+    assert!(matches!(state.rom_series(&ctx, SYSTEM, &lb(), true), Lookup::Unreachable));
+
+    old["name"] = json!("Different release");
+    save(&path, &old);
+    // The fresh detail postdates the bucket: the completed catalogue responses
+    // disagree. Resuming the batch immediately cannot resolve this entry.
+    assert!(matches!(state.rom_series(&ctx, SYSTEM, &lb(), false), Lookup::Found(RomSeries::Ambiguous)));
 }

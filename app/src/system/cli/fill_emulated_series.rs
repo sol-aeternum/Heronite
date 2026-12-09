@@ -15,7 +15,7 @@ const USAGE: &str = "Usage: heronite-rs fill-emulated-series [--limit N] [--syst
 Fill missing series for emulated games using confirmed LaunchBox matches. By default, preview the changes.
 --limit N     Inspect at most N eligible games this run.
 --system ID   Select a resolved local system, e.g. nintendo_gameboyadvance.
---after KEY   Continue after the last inspected runner:appName key in library key order.
+--after KEY   Resume after the last completed runner:appName key in library key order.
 --offline     Use cached GameDB buckets and details only.
 --apply       Save series. Close Heronite before applying.
 HERONITE_DATA_DIR selects a copy of the library. Ctrl+C stops the scan.";
@@ -116,13 +116,19 @@ fn enrich(paths: DataPaths, options: Options) -> Result<bool> {
         report.unavailable,
         report.skipped
     );
-    if let Some(key) = report.last_inspected {
-        println!("Last inspected: {key}");
+    let cursor = report.resume_after.as_deref().or(options.after.as_deref());
+    if let Some(key) = cursor {
+        println!("Resume after: {key}");
     }
+    let retry = if cursor.is_some() { "Retry with the reported resume key as --after." } else { "Retry from the start (omit --after)." };
     if report.cancelled {
-        println!("Scan cancelled.");
+        println!("Scan cancelled. {retry}");
+        return Ok(true);
     }
-    Ok(report.cancelled)
+    if let Some(key) = report.retry_key {
+        anyhow::bail!("GameDB lookup unavailable for {key}. {retry}");
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
