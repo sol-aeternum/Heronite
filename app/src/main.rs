@@ -132,6 +132,24 @@ fn main() {
         }
         SingleInstance::Primary { server, messages } => (server, messages),
     };
+    // Repair the local RetroAchievements counts once, before any reader or
+    // refresh sees them. A restored older backup may need the repair again.
+    // Do not rewrite the library without holding its single-instance lock.
+    if server.is_some() {
+        let paths = heronite_data::DataPaths::detect();
+        if restored.is_some() || heronite_achievements::migrate::needs_retro_warnings(&paths) {
+            match heronite_achievements::migrate::retro_warnings(&paths) {
+                Ok(r) if r.games_changed != 0 || r.summaries_changed != 0 => log::info!(
+                    "removed {} RetroAchievements client warnings from {} games; repaired {} achievement summaries",
+                    r.warnings_removed,
+                    r.games_changed,
+                    r.summaries_changed
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!("repairing cached RetroAchievements client warnings: {e:#}"),
+            }
+        }
+    }
     services::extensions::set_off_for_this_run(extensions_off(&cli, server.is_some()));
     // SIGTERM / SIGINT / SIGHUP are a quit (see `system::signals`).
     let signals = system::signals::spawn();

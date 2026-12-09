@@ -19,6 +19,7 @@ use crate::model::{Achievement, AchievementSet};
 /// The merged set and the achievements unlocked since the copy was last
 /// written. A first read (no copy yet) is history: nothing is new.
 pub fn merge(old: Option<&AchievementSet>, mut fresh: AchievementSet, now: DateTime<Utc>) -> (AchievementSet, Vec<Achievement>) {
+    fresh.remove_client_warnings();
     let Some(old) = old else { return (fresh, Vec::new()) };
     let mut new_unlocks = Vec::new();
     for a in &mut fresh.achievements {
@@ -45,9 +46,14 @@ pub fn merge(old: Option<&AchievementSet>, mut fresh: AchievementSet, now: DateT
             _ => {}
         }
     }
-    // Unlocked achievements the source no longer lists stay in the record.
-    let gone: Vec<Achievement> =
-        old.achievements.iter().filter(|o| o.unlocked && !fresh.achievements.iter().any(|a| a.id == o.id)).cloned().collect();
+    // Unlocked achievements the source no longer lists stay in the record,
+    // but a warning was never an earned achievement.
+    let gone: Vec<Achievement> = old
+        .achievements
+        .iter()
+        .filter(|o| o.unlocked && !old.source.is_client_warning(&o.id) && !fresh.achievements.iter().any(|a| a.id == o.id))
+        .cloned()
+        .collect();
     fresh.achievements.extend(gone);
     merge_groups(old, &mut fresh);
     if fresh.title.is_none() {
@@ -81,6 +87,7 @@ pub fn merge_live(
         let (merged, new) = merge(old, fresh, now);
         return (merged, new.into_iter().filter(in_session).collect());
     }
+    fresh.remove_client_warnings();
     // Without times nothing tells a first read's unlocks apart: history.
     let mut new = Vec::new();
     for a in fresh.achievements.iter_mut().filter(|a| a.unlocked && in_session(a)) {
@@ -139,6 +146,39 @@ mod tests {
             groups: Vec::new(),
             unknown: Default::default(),
         }
+    }
+
+    fn retro_set(items: Vec<Achievement>) -> AchievementSet {
+        AchievementSet { source: Source::RetroAchievements, ..set(items) }
+    }
+
+    #[test]
+    fn client_warnings_are_never_retained_or_announced_as_unlocks() {
+        let real = Achievement { points: Some(0), rarity: Some(0.0), ..a("123", Some(19)) };
+        let warning = a("101000001", Some(19));
+        let old = retro_set(vec![a("123", None), a("124", Some(3)), a("101000002", Some(4)), a("101000001", None)]);
+        let fresh = retro_set(vec![real.clone(), warning.clone()]);
+
+        // The fresh warning is unlocked, and the other old warning no longer
+        // appears in this read. Neither joins the merged history or the notices.
+        let (merged, new) = merge(Some(&old), fresh.clone(), at(20));
+        assert_eq!(merged.achievements.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["123", "124"]);
+        assert_eq!(merged.achievements[1], old.achievements[1]);
+        assert_eq!(new, vec![Achievement { noticed_at: Some(at(20)), ..real.clone() }]);
+        assert!(merge(Some(&merged), fresh.clone(), at(21)).1.is_empty());
+        assert_eq!(merge(None, fresh.clone(), at(20)).0.achievements, std::slice::from_ref(&real));
+
+        // A first live read can announce a timed unlock, unlike a first
+        // background refresh. A warning must not become a notice either way.
+        let (first_live, live_new) = merge_live(None, fresh.clone(), at(20), at(19));
+        assert_eq!(first_live.achievements, new);
+        assert_eq!(live_new, new);
+        let (_, live_new) = merge_live(Some(&old), fresh, at(20), at(19));
+        assert_eq!(live_new, new);
+
+        // IDs are scoped to their source, not globally reserved.
+        let (_, other_new) = merge(Some(&set(vec![a("101000001", None)])), set(vec![warning.clone()]), at(20));
+        assert_eq!(other_new, [Achievement { noticed_at: Some(at(20)), ..warning }]);
     }
 
     #[test]

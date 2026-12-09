@@ -20,6 +20,12 @@ use api::Listed;
 
 pub use api::{search_games, validate_account, GameHit, Profile};
 
+/// RA reserves these ids for client warnings, not earned achievements.
+/// Match rcheevos' `RC_CLIENT_ACHIEVEMENT_WARNING_ID` and summary exclusion.
+pub(crate) fn is_warning_id(id: u32) -> bool {
+    id >= 101000001
+}
+
 pub fn fetch(ctx: &Ctx, target: &RetroTarget) -> Fetch {
     fetch_from(ctx, api::BASE, target)
 }
@@ -174,12 +180,13 @@ mod tests {
                  "DateEarned":"2024-05-06 07:08:09"}}});
         let patch = json!({"Success":true,"PatchData":{"ID":6,"Title":"Super Test, The","Achievements":[
             {"ID":1,"Title":"First","Description":"d","Flags":3,"Points":5,"BadgeName":"7","Type":"progression","Rarity":50.0},
-            {"ID":2,"Title":"Second","Description":"d","Flags":3,"Points":10,"BadgeName":"8"}]}});
+            {"ID":2,"Title":"Second","Description":"d","Flags":3,"Points":10,"BadgeName":"8"},
+            {"ID":101000001,"Title":"Warning: Unknown Emulator","Flags":3,"Points":0,"Rarity":0.0}]}});
         vec![
             ("r=systemgames", 200, list),
             ("API_GetGameInfoAndUserProgress.php", 200, game.to_string()),
             ("r=patch", 200, patch.to_string()),
-            ("h=0", 200, json!({"Success":true,"UserUnlocks":[1, 2],"GameID":6}).to_string()),
+            ("h=0", 200, json!({"Success":true,"UserUnlocks":[1, 2, 101000001],"GameID":6}).to_string()),
             ("h=1", 200, json!({"Success":true,"UserUnlocks":[2],"GameID":6}).to_string()),
         ]
     }
@@ -202,13 +209,32 @@ mod tests {
         let target = RetroTarget { roms: vec![rom], platform_id: Some("nintendo_nes".into()), ..Default::default() };
         let Fetch::Set(set) = fetch_from(&ctx, &server.base, &target) else { panic!("expected a set") };
         assert_eq!((set.external_id.as_str(), set.total(), set.unlocked()), ("6", 2, 2));
+        assert_eq!(set.rare_unlocked(), 0);
         let (first, second) = (&set.achievements[0], &set.achievements[1]);
         assert!(!first.hardcore && second.hardcore);
         assert_eq!((first.unlocked_at, first.rarity), (None, Some(50.0)));
         let requests = server.requests();
         assert!(requests.iter().all(|r| !r.contains("API_")), "{requests:?}");
+        assert!(requests.iter().all(|r| r.to_ascii_lowercase().contains("user-agent: heronite/")), "{requests:?}");
         let patch = requests.iter().find(|r| r.contains("r=patch")).unwrap();
         assert!(patch.starts_with("POST ") && patch.contains("u=me") && patch.contains("t=TOKEN") && patch.contains("g=6"));
+    }
+
+    #[test]
+    fn a_game_with_only_client_warnings_has_no_achievements() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut routes = routes();
+        routes[2].2 = json!({"Success":true,"PatchData":{"ID":6,"Title":"No achievements","Achievements":[
+            {"ID":101000001,"Title":"Warning: Unknown Emulator","Flags":3,"Points":0,"Rarity":0.0}]}})
+        .to_string();
+        routes[3].2 = json!({"Success":true,"UserUnlocks":[101000001],"GameID":6}).to_string();
+        routes[4].2 = json!({"Success":true,"UserUnlocks":[],"GameID":6}).to_string();
+        let server = serve(routes);
+        let accounts = with_token();
+        let env = Env::new(dir.path());
+        let ctx = env.ctx(&accounts);
+        let target = RetroTarget { pinned_game_id: Some(6), ..Default::default() };
+        assert_eq!(fetch_from(&ctx, &server.base, &target), Fetch::None);
     }
 
     #[test]
