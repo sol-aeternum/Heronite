@@ -395,7 +395,15 @@ impl TileArt {
         let picture = match self.src.clone() {
             Some(s) => {
                 let fit = if self.contain { ObjectFit::Contain } else { ObjectFit::Cover };
-                round(img(s).size_full().object_fit(fit).grayscale(self.grey), top_r, bottom_r, inner).into_any_element()
+                let picture = img(s).size_full().object_fit(fit).grayscale(self.grey);
+                // GPUI adds an intrinsic aspect ratio to images without an
+                // explicit one. In a flex column that can grow a landscape
+                // image beyond its equal-height tile (even with Contain).
+                // Pin adaptive art to the frame; ObjectFit still preserves
+                // the image's own proportions inside those bounds.
+                let picture =
+                    if self.contain { picture.absolute().inset_0().aspect_ratio(self.design_w / self.art_h.max(1.)) } else { picture };
+                round(picture, top_r, bottom_r, inner).into_any_element()
             }
             // Without a picture the tile shows the name itself.
             None => round(
