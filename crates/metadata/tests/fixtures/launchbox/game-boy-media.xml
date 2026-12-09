@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<LaunchBox>
+  <Game><DatabaseID>443952</DatabaseID><Name>Trip World DX</Name><Platform>Nintendo Game Boy Color</Platform></Game>
+  <Game><DatabaseID>10616</DatabaseID><Name>Tetris</Name><Platform>Nintendo Game Boy</Platform></Game>
+  <Game><DatabaseID>2638</DatabaseID><Name>Metroid Fusion</Name><Platform>Nintendo Game Boy Advance</Platform></Game>
+  <Game><DatabaseID>8627</DatabaseID><Name>Magical Tetris Challenge</Name><Platform>Nintendo Game Boy Color</Platform></Game>
+
+  <!-- Actual regional cartridge files, with the 3D entry first in provider order. -->
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Cart - 3D</Type><Region>Europe</Region><FileName>05552c18-7a53-404f-8f15-14c0d080edb2.png</FileName></GameImage>
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Cart - Front</Type><Region>Europe</Region><FileName>cb644a98-8d2a-438b-a923-8885f40f42c9.png</FileName></GameImage>
+  <GameImage><DatabaseID>10616</DatabaseID><Type>Cart - Front</Type><Region>Europe</Region><FileName>82e5aac7-2748-4328-b428-2e0468f617a1.png</FileName></GameImage>
+  <GameImage><DatabaseID>2638</DatabaseID><Type>Cart - Front</Type><Region>Europe</Region><FileName>33ff4667-2fbe-44ca-bced-bf71beb9b476.png</FileName></GameImage>
+
+  <!-- Synthetic alternatives exercise region priority, wrong types and missing usable art. -->
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Cart - Front</Type><Region>World</Region><FileName>world-cart.png</FileName></GameImage>
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Cart - Front</Type><Region>Europe</Region><FileName>opaque-scan.jpg</FileName></GameImage>
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Disc</Type><Region>Europe</Region><FileName>wrong-disc.png</FileName></GameImage>
+  <GameImage><DatabaseID>443952</DatabaseID><Type>Box - Front</Type><Region>Europe</Region><FileName>wrong-box.png</FileName></GameImage>
+  <GameImage><DatabaseID>8627</DatabaseID><Type>Clear Logo</Type><Region>World</Region><FileName>logo-only.png</FileName></GameImage>
+</LaunchBox>

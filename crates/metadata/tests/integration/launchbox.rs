@@ -548,6 +548,94 @@ fn lb_url(s: &Setup, file: &str) -> String {
     format!("{}/lbimages/{file}", s.server.base)
 }
 
+const GBC_SYSTEM: &str = "nintendo_gameboycolor";
+const GB_SYSTEM: &str = "nintendo_gameboy";
+const GBA_SYSTEM: &str = "nintendo_gameboyadvance";
+
+/// The imported name differs from the catalog, so only the saved ID can resolve this ROM.
+fn game_boy_color_setup() -> (Setup, heronite_data::CollectionGame) {
+    let s = setup();
+    s.published.lock().body = zip_of(&[("Metadata.xml", &fixture("game-boy-media.xml"))]);
+    s.svc.download_source("launchbox").unwrap();
+    write(&s.paths.sideload_library(), json!({"games":[{"runner":"sideload","app_name":"color","title":"My import","install":{}}]}));
+    write(
+        &s.paths.local_meta(),
+        json!({"games":{"color":{"appName":"color","runner":"sideload","title":"My import","source":"emulator",
+            "launchKind":"emulator","platformId":GBC_SYSTEM,"selectedRomPath":"/roms/My import (Europe).gbc"}}}),
+    );
+    write(
+        &s.paths.metadata(),
+        json!({"games":{"sideload:color":{"appName":"color","runner":"sideload","logoUrl":"file:///art/custom.png",
+            "lockedFields":["logo"],"sourceMatches":{"launchbox":{"id":"443952","pinned":true}}}}}),
+    );
+    let lib = heronite_data::Library::load(&s.paths).unwrap();
+    let game = lib.get("sideload_color").unwrap().as_ref().clone();
+    (s, game)
+}
+
+fn with_launchbox_id(game: &heronite_data::CollectionGame, id: &str) -> heronite_data::CollectionGame {
+    let mut game = game.clone();
+    let md = Arc::make_mut(game.metadata.as_mut().unwrap());
+    record::set_source_match(md, "launchbox", SourceMatch { id: id.into(), pinned: true, ..Default::default() }, None);
+    game
+}
+
+#[test]
+fn saved_game_boy_color_match_gets_ranked_carts_only_on_compatible_systems() {
+    let (s, color) = game_boy_color_setup();
+    let saved = fs::read(s.paths.metadata()).unwrap();
+    let urls = |game: &heronite_data::CollectionGame, system: &str| s.svc.launchbox_physical_media(game, system, false);
+    let expected = ["cb644a98-8d2a-438b-a923-8885f40f42c9.png", "05552c18-7a53-404f-8f15-14c0d080edb2.png", "world-cart.png"]
+        .map(|file| lb_url(&s, file));
+    assert_eq!(urls(&color, GBC_SYSTEM), expected, "matching region first, front before 3D, then worldwide");
+    assert_eq!(urls(&color, GB_SYSTEM), expected, "canonical Game Boy still covers both database platforms");
+    let mono = with_launchbox_id(&color, "10616");
+    assert_eq!(urls(&mono, GB_SYSTEM), [lb_url(&s, "82e5aac7-2748-4328-b428-2e0468f617a1.png")]);
+    let advance = with_launchbox_id(&color, "2638");
+    assert_eq!(urls(&advance, GBA_SYSTEM), [lb_url(&s, "33ff4667-2fbe-44ca-bced-bf71beb9b476.png")]);
+    assert!(urls(&mono, GBC_SYSTEM).is_empty() && urls(&advance, GBC_SYSTEM).is_empty());
+    for id in ["8627", "not-a-database-id", "999999999"] {
+        assert!(urls(&with_launchbox_id(&color, id), GBC_SYSTEM).is_empty(), "no usable cart for {id}");
+    }
+    for system in [GBA_SYSTEM, "another-gameboycolor", "other", "Nintendo Game Boy Color"] {
+        assert!(urls(&color, system).is_empty(), "{system} cannot supply art for a GBC match");
+    }
+    for kind in ["executable", "steam-uri"] {
+        let mut native = color.clone();
+        native.launch_kind = Some(kind.into());
+        assert!(urls(&native, GBC_SYSTEM).is_empty(), "{kind} with stale handheld metadata");
+    }
+    assert_eq!(fs::read(s.paths.metadata()).unwrap(), saved);
+    assert_eq!(picture_requests(&s.server), 0, "selection is local");
+}
+
+#[test]
+fn legacy_upgrade_uses_the_same_game_boy_color_platform_check_as_lookup() {
+    let (s, color) = game_boy_color_setup();
+    let saved = fs::read(s.paths.metadata()).unwrap();
+    let index = index_dir(&s.paths).join("index.sqlite");
+    rusqlite::Connection::open(index)
+        .unwrap()
+        .execute_batch("DELETE FROM images WHERE kind IN (7,8,9); DELETE FROM meta WHERE key = 'physical_media';")
+        .unwrap();
+    assert!(s.svc.launchbox_physical_media(&color, GBC_SYSTEM, false).is_empty(), "offline keeps the old index");
+    let mut unconfirmed = color.clone();
+    let md = Arc::make_mut(unconfirmed.metadata.as_mut().unwrap());
+    let guess = SourceMatch { id: "443952".into(), matched_by: Some(MatchedBy::FuzzyTitle), ..Default::default() };
+    record::set_source_match(md, "launchbox", guess, None);
+    assert!(s.svc.launchbox_physical_media(&unconfirmed, GBC_SYSTEM, true).is_empty());
+    for (id, system) in [("10616", GBC_SYSTEM), ("2638", GBC_SYSTEM), ("443952", GBA_SYSTEM), ("443952", "other"), ("443952", "custom-gbc")]
+    {
+        assert!(s.svc.launchbox_physical_media(&with_launchbox_id(&color, id), system, true).is_empty());
+    }
+    assert_eq!(archive_requests(&s.server), 1, "mismatches never trigger a legacy upgrade");
+    let upgraded = s.svc.launchbox_physical_media(&color, GBC_SYSTEM, true);
+    assert_eq!(upgraded.len(), 3, "a confirmed GBC match upgrades the old index");
+    assert_eq!(s.svc.launchbox_physical_media(&color, GBC_SYSTEM, false), upgraded, "upgraded index works offline");
+    assert_eq!(archive_requests(&s.server), 2, "one initial download and one capability upgrade");
+    assert_eq!(fs::read(s.paths.metadata()).unwrap(), saved);
+}
+
 #[test]
 fn physical_art_uses_only_a_saved_sure_match_on_its_emulated_system() {
     let s = setup();

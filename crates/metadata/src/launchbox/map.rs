@@ -98,7 +98,7 @@ pub fn box_front<'a>(game: &'a LbGame, order: &[String]) -> Option<&'a LbImage> 
 /// Jaguar and Jaguar CD). Check the indexed platform against the saved
 /// match's system, then pick the medium for that specific platform.
 pub(super) fn physical_kinds(lb_platform: &str, platform_id: &str) -> &'static [ImageKind] {
-    if !platforms::by_id(platform_id).is_some_and(|p| p.names_in(Database::LaunchBox).contains(&lb_platform)) {
+    if !platforms::launchbox_platforms_for_system(platform_id).contains(&lb_platform) {
         return &[];
     }
     match lb_platform {
