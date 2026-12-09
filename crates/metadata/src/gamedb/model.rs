@@ -237,8 +237,10 @@ fn labels<'a>(names: impl Iterator<Item = &'a Named>) -> Vec<String> {
     names
         .filter_map(|n| n.name.as_deref().map(str::trim))
         .filter(|name| {
-            let key = normalize_title(name);
-            !key.is_empty() && seen.insert(key)
+            // Preserve '+' when deduplicating competing names (a collection
+            // and its '+' edition can be different, just like game titles).
+            let parts: Vec<_> = name.split(['+', '＋']).map(normalize_title).collect();
+            parts.iter().any(|part| !part.is_empty()) && seen.insert(parts)
         })
         .map(str::to_owned)
         .collect()
@@ -323,18 +325,50 @@ impl Game {
             .map_or_else(String::new, |slug| format!("https://www.igdb.com/games/{slug}"))
     }
 
+    /// Automatic writes require collection evidence. A lone franchise is
+    /// still offered to the user in the ordinary source review.
+    pub(super) fn confirmed_series(&self) -> Option<String> {
+        let (series, _, review) = self.series();
+        series.filter(|_| !review)
+    }
+
     fn series(&self) -> (Option<String>, Vec<String>, bool) {
         let collections = labels(self.collections.iter().chain(self.collection.iter()));
-        let (options, review) = if collections.is_empty() {
-            let franchises = labels(self.franchises.iter().chain(self.franchise.iter()));
+        if let [only] = collections.as_slice() {
+            return (Some(only.clone()), collections, false);
+        }
+        let franchises = labels(self.franchises.iter().chain(self.franchise.iter()));
+        if collections.is_empty() {
+            let series = (franchises.len() == 1).then(|| franchises[0].clone());
             let review = !franchises.is_empty();
-            (franchises, review)
-        } else {
-            let review = collections.len() > 1;
-            (collections, review)
-        };
-        let series = (options.len() == 1).then(|| options[0].clone());
-        (series, options, review)
+            return (series, franchises, review);
+        }
+        // Collections carry no parent IDs. Only select a parent when the
+        // sole franchise is itself a collection and every other collection
+        // is a numbered installment of that same series. A shared prefix
+        // alone would collapse "Mario Kart" into "Mario". A single Roman
+        // letter can also be a brand, as in "Mega Man X".
+        if let [franchise] = franchises.as_slice() {
+            let parent = normalize_title(franchise);
+            let nested = |label: &str| {
+                let key = normalize_title(label);
+                if !super::compatible_plus(franchise, label) {
+                    return false;
+                }
+                key == parent
+                    || key.rsplit_once(' ').is_some_and(|(base, suffix)| {
+                        base == parent
+                            && (suffix.len() > 1 && super::roman_number(suffix).is_some()
+                                || suffix.parse::<usize>().is_ok_and(|n| (1..=super::ROMAN.len()).contains(&n) && n.to_string() == suffix))
+                    })
+            };
+            if collections.iter().all(|label| nested(label)) {
+                if let Some(label) = collections.iter().find(|label| normalize_title(label) == parent) {
+                    return (Some(label.clone()), collections, false);
+                }
+            }
+        }
+        (None, collections, true)
     }
 
     fn metadata(&self, app_name: &str, runner: &str, platforms: &Platforms) -> CollectionGameMetadata {
@@ -359,7 +393,6 @@ impl Game {
         md.critic_score = self.aggregated_rating.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)).map(|v| JsNum(v.round()));
         md.age_ratings = self.ratings();
         (md.cover_url, md.hero_url) = self.artwork_urls();
-        md.series = self.series().0;
         // Keep GameDB's ID solely in sourceMatches, never in the official
         // IGDB/Steam identity fields (especially when matched by title).
         md
@@ -368,7 +401,8 @@ impl Game {
     pub(super) fn candidate(&self, app: &str, runner: &str, how: MatchedBy, platforms: &Platforms) -> MetadataCandidate {
         let mut candidate = MetadataCandidate::new(ID, self.metadata(app, runner, platforms), Some(how)).with_id(Some(self.id.to_string()));
         candidate.match_name = Some(self.name.clone());
-        let (_, options, review) = self.series();
+        let (series, options, review) = self.series();
+        candidate.metadata.series = series;
         candidate.series_options = options;
         candidate.series_needs_review = review;
         if self.adult() {
