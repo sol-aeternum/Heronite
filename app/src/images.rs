@@ -25,7 +25,7 @@ pub type TextureLoad = (SharedString, u64, Result<Arc<Decoded>, ImageError>, Opt
 
 pub enum Loaded {
     Texture(TextureLoad),
-    PhysicalSourcesChanged { id: SharedString, generation: u64 },
+    PhysicalSourcesChanged { id: SharedString, generation: u64, foreground: bool },
 }
 
 /// The original bytes are either a local image or the download already kept
@@ -229,8 +229,8 @@ impl ImageStore {
     pub fn on_loaded_with_original(&mut self, loaded: Loaded) -> Option<(SharedString, OriginalSize)> {
         let (id, generation, res, original) = match loaded {
             Loaded::Texture(texture) => texture,
-            Loaded::PhysicalSourcesChanged { id, generation } => {
-                self.physical_sources_changed(&id, generation);
+            Loaded::PhysicalSourcesChanged { id, generation, foreground } => {
+                self.physical_sources_changed(&id, generation, foreground);
                 return None;
             }
         };
@@ -349,7 +349,10 @@ impl ImageStore {
     /// failed and in flight (its result is dropped), so the next request loads
     /// the image again. Used when the image behind an id changed.
     pub fn invalidate(&mut self, prefixes: &[String]) {
-        let hit = |k: &SharedString| prefixes.iter().any(|p| k.starts_with(p.as_str()));
+        self.invalidate_matching(|k| prefixes.iter().any(|p| k.starts_with(p.as_str())));
+    }
+
+    fn invalidate_matching(&mut self, hit: impl Fn(&SharedString) -> bool) {
         let ids: Vec<SharedString> = self.ready.keys().filter(|k| hit(k)).cloned().collect();
         for id in &ids {
             self.remove(id);
@@ -369,9 +372,9 @@ impl ImageStore {
 
     /// Forgets the failed loads so they are tried again (e.g. after the library changed on disk).
     pub fn clear_failed(&mut self) {
-        self.failed.clear();
+        // Derived images have their own retry interval and source-stamp watcher.
+        self.failed.retain(|id| self.physical.entries_contain(id));
         self.failed_logos.clear();
-        self.refresh_physical_logos();
     }
 }
 

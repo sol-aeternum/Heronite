@@ -120,17 +120,34 @@ impl CollectionView {
         let ink = (!on_art && kit::light()).then_some(look::INK_RGB);
         let id = sources.texture_id(key, pw, ph, ink);
         let variant = Variant::Fit { ink };
-        let logo = self.images.get_or_request(&id, || chain.to_vec(), pw, ph, variant, LOGO_PRIORITY)?;
+        let logo = self.images.get_or_request(&id, || chain.to_vec(), pw, ph, variant, LOGO_PRIORITY);
+        if logo.is_none() && self.images.is_failed(&id) {
+            if matches!(slot, Slot::Title { .. }) {
+                self.images.clear_physical_game(key);
+            }
+            return None;
+        }
         // The resolved texture includes the user's chosen logo and theme ink.
-        // Keep showing it while either the media or its composite is pending.
+        // Prefer the last compatible composite during revalidation; otherwise
+        // show the plain logo while the physical art is pending.
         let composite = match slot {
             Slot::Badge => None,
-            Slot::Title { display_width } => self.physical_media(&game).and_then(|(media, allow_downloads)| {
+            Slot::Title { display_width } => self.physical_media(&game).and_then(|(lookup, candidates)| {
                 let display_width = (display_width * px).round().max(1.) as u32;
-                self.images.physical_logo(key, &logo, chain, &media, ((pw, ph), (display_width.min(pw), ph)), variant, allow_downloads)
+                let (media, allow_downloads) = candidates.as_ref().map_or((None, false), |(media, online)| (Some(media.as_ref()), *online));
+                self.images.physical_logo(
+                    key,
+                    &lookup,
+                    logo.as_ref(),
+                    chain,
+                    media,
+                    ((pw, ph), (display_width.min(pw), ph)),
+                    variant,
+                    allow_downloads,
+                )
             }),
         };
-        Some(ImageSource::Render(composite.unwrap_or(logo)))
+        composite.or(logo).map(ImageSource::Render)
     }
 }
 
