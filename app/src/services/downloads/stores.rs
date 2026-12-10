@@ -239,6 +239,9 @@ impl Downloads {
         };
         let st = self.store_mut(store);
         st.logging_in = true;
+        st.library_verified_at = None;
+        st.account_generation = st.account_generation.wrapping_add(1);
+        let generation = st.account_generation;
         st.last_error = None;
         cx.notify();
         let paths = self.data_paths.clone();
@@ -260,20 +263,23 @@ impl Downloads {
                         }
                     };
                     // The library right away, like after an Epic login.
-                    let local = match refresh_blocking(&paths, store) {
-                        Ok(local) => local,
+                    let (local, verified) = match refresh_blocking(&paths, store) {
+                        Ok(local) => (local, true),
                         Err(err) => {
                             log::warn!("{}: refreshing the library after the login: {err:#}", store.runner());
-                            read_local(&paths, store)
+                            (read_local(&paths, store), false)
                         }
                     };
-                    anyhow::Ok((name, local))
+                    anyhow::Ok((name, local, verified))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.store_mut(store).logging_in = false;
                 match res {
-                    Ok((name, local)) => {
+                    Ok((name, local, verified)) => {
+                        if this.store(store).account_generation == generation {
+                            this.store_mut(store).library_verified_at = verified.then(std::time::SystemTime::now);
+                        }
                         if store == Store::Amazon {
                             this.amazon_login = None;
                         }
@@ -300,6 +306,9 @@ impl Downloads {
     }
 
     pub fn store_logout(&mut self, store: Store, cx: &mut Context<Self>) {
+        let st = self.store_mut(store);
+        st.library_verified_at = None;
+        st.account_generation = st.account_generation.wrapping_add(1);
         let paths = self.data_paths.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -317,7 +326,8 @@ impl Downloads {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(()) => {
-                        *this.store_mut(store) = StoreState::default();
+                        let generation = this.store(store).account_generation;
+                        *this.store_mut(store) = StoreState { account_generation: generation, ..StoreState::default() };
                         this.toast(cx, tr!("Logged out of {store}", store = store.name()), false);
                         this.emit(cx, DownloadsEvent::LibraryChanged);
                         this.store_reload_local(store, cx);
@@ -340,6 +350,7 @@ impl Downloads {
             return;
         }
         st.refreshing = true;
+        let generation = st.account_generation;
         st.last_error = None;
         cx.notify();
         let paths = self.data_paths.clone();
@@ -357,6 +368,9 @@ impl Downloads {
                 this.store_mut(store).refreshing = false;
                 match res {
                     Ok(local) => {
+                        if this.store(store).account_generation == generation {
+                            this.store_mut(store).library_verified_at = Some(std::time::SystemTime::now());
+                        }
                         this.apply_local(store, local);
                         let n = this.store_updates_count(store);
                         let msg = if n > 0 {

@@ -74,3 +74,22 @@ fn live_steam_dlc_independently_verifies_exact_parent() {
     assert_eq!(dlc.dlc_parent, Some(base.product));
     assert!(dlc.current_price(now).is_none_or(|p| p.currency == "AUD" && p.initial >= p.final_price));
 }
+
+#[test]
+#[ignore = "explicit live regional source contract check"]
+fn live_us_source_contracts_do_not_confuse_display_currency_with_region() {
+    use heronite_discover::{gog_price_region, FeedKind, Region};
+    let now = current_time();
+    let region = Region::UnitedStates;
+    let steam = Steam::product_region("1903340", now, region).unwrap();
+    let gog = gog_price_region("2125022825", now, region).unwrap().unwrap();
+    assert_eq!(steam.current_price(now).unwrap().currency, "USD");
+    assert_eq!(gog.currency, "USD");
+    assert!(steam.region_url(region).ends_with("?cc=us"));
+    assert!(steam.region_url(Region::Australia).ends_with("?cc=au"));
+    for kind in [FeedKind::SteamStore, FeedKind::GogDeals, FeedKind::EpicGiveaways] {
+        let feed = kind.fetch_region(now, region).unwrap();
+        assert!(feed.fresh(now));
+        assert!(feed.giveaways.iter().all(|g| g.current_price(now).is_some_and(|p| p.currency == "USD")));
+    }
+}

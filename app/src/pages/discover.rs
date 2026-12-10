@@ -2,19 +2,22 @@
 //! to this page; the Collection is only read, and actions go through its host.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures::StreamExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::{json_store, Library};
 use heronite_discover::{
-    alternative, fixtures, Feed, FeedKind, Game, Gog, OwnershipSnapshot, Placement, Preferences, Product, Provider, ShelfFocus, Steam,
-    Store,
+    alternative, fixtures, Currency, Feed, FeedKind, FxRates, Game, Gog, OwnershipSnapshot, Placement, Preferences, Product, Provider,
+    Region, ShelfFocus, Steam, Store,
 };
 use heronite_i18n::tr;
 
@@ -56,6 +59,12 @@ fn verified_art_url(game: &Game) -> Option<String> {
     })
 }
 
+fn region_file(dir: &std::path::Path, region: Region, kind: &str) -> PathBuf {
+    // Preserve the original Australian cache; US data never overwrites it.
+    let name = if region == Region::Australia { format!("{kind}.json") } else { format!("{kind}-{}.json", region.country()) };
+    dir.join(name)
+}
+
 fn art_path(dir: &std::path::Path, product: &Product) -> PathBuf {
     let store = match product.store {
         Store::Steam => "steam",
@@ -68,6 +77,14 @@ fn art_path(dir: &std::path::Path, product: &Product) -> PathBuf {
 
 pub(crate) fn gog_owned<'a>(lib: &'a Library, id: &str) -> Option<&'a Arc<heronite_data::CollectionGame>> {
     lib.games.iter().find(|g| !g.hidden && g.runner == "gog" && g.app_name == id)
+}
+
+fn store_url(store: Store, region: Region) -> &'static str {
+    if store == Store::Xbox && region == Region::UnitedStates {
+        "https://www.xbox.com/en-US/xbox-game-pass/pc-game-pass"
+    } else {
+        store.website()
+    }
 }
 
 fn store_page(store: Store) -> Page {
@@ -85,22 +102,43 @@ fn store_page(store: Store) -> Page {
     }
 }
 
-/// Use only actual launch IDs or the existing Steam library link, never a
-/// scraper's metadata ID or a title match performed by Discover. The latter
-/// can be a different edition or DRM.
-pub(crate) fn steam_owned(lib: &Library, id: &str) -> Option<(String, bool, bool)> {
-    let owned = lib.owned_steam_product(id)?;
-    lib.games.iter().filter(|g| !g.hidden && g.family.is_none()).find_map(|g| {
-        if let Some(link) = g.steam_link.as_ref().filter(|l| l.app_id == id) {
-            return Some((g.key.clone(), owned.installed, !link.installed || (!g.via_steam && g.store_installed())));
-        }
-        // A manual Steam launch URI is not enough by itself: the cached
-        // account snapshot above must prove ownership of that exact ID.
-        if g.steam_launch_id.as_deref() == Some(id) {
-            return Some((g.key.clone(), owned.installed, false));
-        }
-        None
+/// Installed or account access is not necessarily a permanent license.
+fn checked_recently(stamp: Option<&str>, max_age: i64) -> bool {
+    let Some(stamp) = stamp.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { return false };
+    (0..=max_age).contains(&(now() as i64 - stamp.timestamp()))
+}
+
+pub(crate) fn gog_verified(lib: &Library, cx: &App) -> bool {
+    // Logout intentionally retains installed entries. Only a successful
+    // refresh of the current account in this process can verify entitlement.
+    crate::services::downloads_started(cx).is_some_and(|svc| {
+        let st = svc.read(cx).store(crate::services::downloads::Store::Gog);
+        st.account.logged_in
+            && !st.account.expired
+            && !st.logging_in
+            && !st.refreshing
+            && st.library_verified_at.is_some_and(|time| {
+                let Ok(time) = time.duration_since(UNIX_EPOCH) else { return false };
+                let Some(stamp) = lib.gog_library_checked_at().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+                    return false;
+                };
+                checked_recently(lib.gog_library_checked_at(), 86400) && (time.as_secs() as i64 - stamp.timestamp()).abs() <= 300
+            })
     })
+}
+
+pub(crate) fn steam_owned(lib: &Library, id: &str, cx: &App) -> Option<(String, bool, bool)> {
+    use crate::services::steam_library::SteamState;
+    let active = crate::services::steam_library_started(cx).is_some_and(|svc| svc.read(cx).state() == SteamState::Connected);
+    if !active || !checked_recently(lib.steam_library_checked_at(), 3600) {
+        return None;
+    }
+    let access = lib.owned_steam_product(id)?;
+    // Never use Collection's heuristic cross-store SteamLink/twin.
+    lib.games
+        .iter()
+        .find(|g| !g.hidden && g.family.is_none() && g.steam_link.is_none() && g.steam_launch_id.as_deref() == Some(id))
+        .map(|g| (g.key.clone(), access.installed, false))
 }
 
 #[derive(Clone)]
@@ -173,6 +211,17 @@ pub struct DiscoverPage {
     dir: PathBuf,
     lib: Option<Arc<Library>>,
     prefs: Preferences,
+    rates: Option<FxRates>,
+    fx_retry: u64,
+    region_generation: u64,
+    currency_open: bool,
+    region_open: bool,
+    art_audit_active: bool,
+    textures: RefCell<crate::images::ImageStore>,
+    visible_art: Rc<RefCell<BTreeSet<Product>>>,
+    texture_requests: RefCell<BTreeMap<SharedString, (Product, Instant)>>,
+    gog_account_verified: bool,
+    steam_access_fresh: bool,
     games: Vec<Game>,
     feeds: BTreeMap<FeedKind, Feed>,
     feed_queue: VecDeque<FeedKind>,
@@ -233,6 +282,45 @@ impl DiscoverPage {
     pub fn new(ctx: PageCtx, lib: Option<Arc<Library>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let started = Instant::now();
         let dir = ctx.data_paths.root.join("experiment-discover");
+        let (textures, mut texture_rx) = crate::images::ImageStore::discover(dir.join("decoded"));
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = texture_rx.next().await {
+                let mut batch = vec![first];
+                while let Ok(more) = texture_rx.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |this, cx| {
+                        for item in batch {
+                            let id = match &item {
+                                crate::images::Loaded::Texture((id, ..)) => Some(id.clone()),
+                                _ => None,
+                            };
+                            this.textures.get_mut().on_loaded(item);
+                            if let Some(id) = id {
+                                if let Some((product, started)) = this.texture_requests.get_mut().remove(&id) {
+                                    let failed = this.textures.get_mut().is_failed(&id);
+                                    log::info!(
+                                        "Discover decoded texture {id} {} ms {}",
+                                        started.elapsed().as_millis(),
+                                        if failed { "error" } else { "ready (not presented)" }
+                                    );
+                                    if failed && this.art_ready.remove(&product) {
+                                        this.textures.get_mut().invalidate(&[Self::texture_prefix(&product)]);
+                                        this.art_retry.insert(product, now() + 300);
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let input = fields::new_input(window, cx, "", tr!("Search Discover"));
         cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| match event {
             InputEvent::Change => {
@@ -264,18 +352,20 @@ impl DiscoverPage {
         });
         let read_dir = dir.clone();
         cx.spawn(async move |this, cx| {
-            let (prefs, games, feeds, art, snapshot) = cx
+            let (prefs, games, feeds, art, snapshot, rates) = cx
                 .background_spawn(async move {
                     let prefs = json_store::read::<Preferences>(&read_dir.join("preferences.json"));
-                    let games = json_store::read::<Vec<Game>>(&read_dir.join("listings.json"));
-                    let feeds = json_store::read::<BTreeMap<FeedKind, Feed>>(&read_dir.join("feeds.json"));
+                    let region = prefs.as_ref().map(|p| p.region).unwrap_or_default();
+                    let games = json_store::read::<Vec<Game>>(&region_file(&read_dir, region, "listings"));
+                    let feeds = json_store::read::<BTreeMap<FeedKind, Feed>>(&region_file(&read_dir, region, "feeds"));
+                    let rates = json_store::read::<Option<FxRates>>(&read_dir.join("fx.json")).ok().flatten();
                     let art = fixtures()
                         .into_iter()
                         .chain(games.as_ref().ok().into_iter().flatten().cloned())
                         .filter(|g| g.product.valid() && art_path(&read_dir, &g.product).is_file())
                         .map(|g| g.product)
                         .collect::<BTreeSet<_>>();
-                    (prefs, games, feeds, art, load_snapshot())
+                    (prefs, games, feeds, art, load_snapshot(), rates)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -293,6 +383,9 @@ impl DiscoverPage {
                 }
                 this.art_ready = art;
                 this.snapshot = snapshot;
+                this.update_entitlement(cx);
+                this.rates = rates;
+                this.check_fx(cx);
                 log::info!("Discover cache ready in {} ms", this.started.elapsed().as_millis());
                 this.feeds = feeds.unwrap_or_default();
                 if let Some(feed) =
@@ -326,9 +419,11 @@ impl DiscoverPage {
                         ) {
                             this.cycle_hero(1, cx);
                         }
-                        // Update expiry, but don't make network requests.
+                        // Refresh display expiry and retry relevant artwork only.
                         if expiry_check.elapsed() >= Duration::from_secs(30) {
                             expiry_check = Instant::now();
+                            this.audit_art(cx);
+                            this.check_fx(cx);
                             cx.notify();
                         }
                     }
@@ -343,6 +438,17 @@ impl DiscoverPage {
             dir,
             lib,
             prefs: Preferences::default(),
+            rates: None,
+            fx_retry: 0,
+            region_generation: 0,
+            currency_open: false,
+            region_open: false,
+            art_audit_active: false,
+            textures: RefCell::new(textures),
+            visible_art: Rc::new(RefCell::new(BTreeSet::new())),
+            texture_requests: RefCell::new(BTreeMap::new()),
+            gog_account_verified: false,
+            steam_access_fresh: false,
             games: fixtures(),
             feeds: BTreeMap::new(),
             feed_queue: VecDeque::new(),
@@ -400,11 +506,13 @@ impl DiscoverPage {
             self.hero_hovered = false;
         } else if self.ready {
             self.start_home(false, cx);
+            self.audit_art(cx);
         }
     }
 
     pub fn set_library(&mut self, lib: Option<Arc<Library>>, cx: &mut Context<Self>) {
         self.lib = lib;
+        self.update_entitlement(cx);
         if self.ready && self.browsing() {
             self.enqueue_owned_dlc(cx);
             self.next_listing(cx);
@@ -454,7 +562,12 @@ impl DiscoverPage {
         games
     }
 
-    fn merge(&mut self, game: Game) {
+    fn merge(&mut self, mut game: Game) {
+        if game.price.as_ref().is_some_and(|p| p.currency != self.prefs.region.currency()) {
+            game.price = None;
+            game.price_checked_at = None;
+            game.giveaway = None;
+        }
         if !game.product.valid() {
             return;
         }
@@ -477,6 +590,7 @@ impl DiscoverPage {
                 let Some(index) = oldest else { return };
                 let removed = self.games.remove(index);
                 self.art_ready.remove(&removed.product);
+                self.textures.get_mut().invalidate(&[Self::texture_prefix(&removed.product)]);
                 self.evicted_art.push(art_path(&self.dir, &removed.product));
             }
             self.games.push(game);
@@ -534,14 +648,18 @@ impl DiscoverPage {
         let prefs = self.prefs.clone();
         let games: Vec<_> = self.games.iter().filter(|g| g.checked_at.is_some()).cloned().collect();
         let feeds = self.feeds.clone();
+        let rates = self.rates.clone();
         let evicted_art = std::mem::take(&mut self.evicted_art);
         let dir = self.dir.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let result = json_store::write(&dir.join("preferences.json"), &prefs)
-                        .and_then(|()| json_store::write(&dir.join("listings.json"), &games))
-                        .and_then(|()| json_store::write(&dir.join("feeds.json"), &feeds));
+                        .and_then(|()| json_store::write(&region_file(&dir, prefs.region, "listings"), &games))
+                        .and_then(|()| {
+                            json_store::write(&region_file(&dir, prefs.region, "feeds"), &feeds)
+                                .and_then(|()| json_store::write(&dir.join("fx.json"), &rates))
+                        });
                     if result.is_ok() {
                         for path in evicted_art {
                             let _ = std::fs::remove_file(path);
@@ -581,10 +699,15 @@ impl DiscoverPage {
 
     fn enqueue_art(&mut self, product: Product, cx: &App) {
         if !self.wanted(&product, cx)
+            || (!self.browsing() && self.selected.as_ref() != Some(&product))
             || self.art_ready.contains(&product)
             || self.art_active.contains(&product)
             || self.art_queue.contains(&product)
-            || self.art_retry.get(&product).is_some_and(|until| *until > now())
+            || !heronite_discover::artwork_retry_due(
+                now(),
+                self.art_retry.get(&product).copied(),
+                self.provider_retry.get(&product.store).copied(),
+            )
         {
             return;
         }
@@ -719,7 +842,7 @@ impl DiscoverPage {
     }
 
     fn next_listing(&mut self, cx: &mut Context<Self>) {
-        if !self.shown {
+        if !self.shown || !self.ready {
             self.cancel_queued();
             return;
         }
@@ -805,8 +928,7 @@ impl DiscoverPage {
             let p = self.art_queue.remove(i).unwrap();
             if self.wanted(&p, cx)
                 && !self.art_ready.contains(&p)
-                && self.art_retry.get(&p).is_none_or(|until| *until <= now())
-                && self.provider_retry.get(&p.store).is_none_or(|until| *until <= now())
+                && heronite_discover::artwork_retry_due(now(), self.art_retry.get(&p).copied(), self.provider_retry.get(&p.store).copied())
             {
                 if let Some(url) = self.games.iter().find(|g| g.product == p).and_then(verified_art_url) {
                     self.fetch_art(p, url, cx);
@@ -818,6 +940,8 @@ impl DiscoverPage {
 
     fn fetch_meta(&mut self, store: Store, work: MetaWork, cx: &mut Context<Self>) {
         self.meta_active.insert(store);
+        let region = self.prefs.region;
+        let generation = self.region_generation;
         self.status = if matches!(&work, MetaWork::Search(_)) {
             tr!("Searching Steam…").into()
         } else {
@@ -829,16 +953,16 @@ impl DiscoverPage {
                 .background_spawn(async move {
                     let start = Instant::now();
                     let result = match task {
-                        MetaWork::Feed(kind) => kind.fetch(now()).map(MetaResult::Feed),
+                        MetaWork::Feed(kind) => kind.fetch_region(now(), region).map(MetaResult::Feed),
                         MetaWork::Product(p, parent) => match (p.store, parent) {
-                            (Store::Steam, Some(parent)) => Steam::dlc(&p.id, &parent, now()),
-                            (Store::Steam, None) => Steam.product(&p.id, now()),
+                            (Store::Steam, Some(parent)) => Steam::dlc_region(&p.id, &parent, now(), region),
+                            (Store::Steam, None) => Steam::product_region(&p.id, now(), region),
                             (Store::Gog, None) => Gog.product(&p.id, now()),
                             _ => Err("Provider unavailable".into()),
                         }
                         .map(|game| MetaResult::Product(Box::new(game))),
-                        MetaWork::GogPrice(p) => heronite_discover::gog_price(&p.id, now()).map(MetaResult::GogPrice),
-                        MetaWork::Search(query) => Steam.search(&query).map(MetaResult::Search),
+                        MetaWork::GogPrice(p) => heronite_discover::gog_price_region(&p.id, now(), region).map(MetaResult::GogPrice),
+                        MetaWork::Search(query) => Steam::search_region(&query, region).map(MetaResult::Search),
                     };
                     log::info!(
                         "Discover request {store:?} metadata {} ms {}",
@@ -849,6 +973,9 @@ impl DiscoverPage {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.region_generation != generation {
+                    return;
+                }
                 if result.is_ok() {
                     this.status = tr!("Listing updated").into();
                 }
@@ -1036,7 +1163,9 @@ impl DiscoverPage {
                     this.art_queue.retain(|p| p.store != product.store);
                 }
                 if saved {
+                    this.textures.get_mut().invalidate(&[Self::texture_prefix(&product)]);
                     this.art_ready.insert(product.clone());
+                    this.art_retry.remove(&product);
                 } else {
                     this.art_retry.insert(product.clone(), now() + 300);
                 }
@@ -1053,7 +1182,10 @@ impl DiscoverPage {
         self.nav.reset();
         self.hero_interaction = Instant::now();
         self.hero_hovered = false;
-        self.check(product, cx);
+        self.check(product.clone(), cx);
+        if let Some(alt) = alternative(&product) {
+            self.check(alt, cx);
+        }
         cx.notify();
     }
 
@@ -1067,15 +1199,14 @@ impl DiscoverPage {
         self.games.iter().chain(&self.search_results).find(|g| &g.product == product && self.visible(g.product.store, cx)).cloned()
     }
 
-    fn game_price(game: &Game) -> String {
+    fn game_price(&self, game: &Game) -> String {
         if game.is_giveaway(now()) {
             return tr!("Free to keep").into();
         }
         if let Some(price) = game.current_price(now()) {
             return format!(
-                "A${}.{:02}{}",
-                price.final_price / 100,
-                price.final_price % 100,
+                "{}{}",
+                self.display_price(price, price.final_price),
                 if price.discount_percent > 0 { format!("  ·  −{}%", price.discount_percent) } else { String::new() }
             );
         }
@@ -1088,17 +1219,216 @@ impl DiscoverPage {
         tr!("Price unavailable").into()
     }
 
+    fn display_price(&self, price: &heronite_discover::Price, cents: u64) -> String {
+        heronite_discover::displayed(price, cents, self.prefs.currency, self.rates.as_ref(), now())
+    }
+
+    fn offer_text(&self, game: &Game, _cx: &App) -> String {
+        let drm = match game.product.store {
+            Store::Steam => "Steam",
+            Store::Gog => "GOG · DRM-free",
+            _ => game.product.store.name(),
+        };
+        let Some(price) = game.current_price(now()) else {
+            let checked = game
+                .price_checked_at
+                .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                .map(|d| format!(" · {}", d.format("%d %b %H:%M UTC")))
+                .unwrap_or_default();
+            return format!("{drm} · {}{checked}", self.game_price(game));
+        };
+        let native = heronite_discover::money(&price.currency, price.final_price);
+        let shown = self.display_price(price, price.final_price);
+        let checked = chrono::DateTime::from_timestamp(price.checked_at as i64, 0)
+            .map(|d| d.format("%d %b %H:%M UTC").to_string())
+            .unwrap_or_default();
+        let fx = self.rates.as_ref().filter(|_| shown.starts_with('≈')).map(|r| format!(" · ECB {}", r.date)).unwrap_or_default();
+        let amount = if shown == native { native } else { format!("{shown} ({native}){fx}") };
+        format!("{drm} · {amount} · {checked}")
+    }
+
+    fn better_store(&self, game: &Game, cx: &App) -> Option<Store> {
+        let alt = self.alternative_game(game, cx)?;
+        heronite_discover::savings(game, &alt, self.prefs.region, now())?;
+        (alt.current_price(now())?.final_price < game.current_price(now())?.final_price).then_some(alt.product.store)
+    }
+
+    fn comparison(&self, game: &Game, cx: &App) -> Option<String> {
+        let alt = self.alternative_game(game, cx)?;
+        let amount = heronite_discover::savings(game, &alt, self.prefs.region, now())?;
+        let a = game.current_price(now())?;
+        let b = alt.current_price(now())?;
+        let store = if a.final_price < b.final_price { game.product.store } else { alt.product.store };
+        Some(format!(
+            "{} · {} · {} {}",
+            tr!("Lowest verified listed price"),
+            store.name(),
+            tr!("Save"),
+            heronite_discover::money(&a.currency, amount)
+        ))
+    }
+
+    fn check_fx(&mut self, cx: &mut Context<Self>) {
+        let time = now();
+        if !self.ready
+            || !self.shown
+            || self.prefs.region.currency() == self.prefs.currency.code()
+            || self.fx_retry > time
+            || self.rates.as_ref().is_some_and(|r| r.fresh(time))
+            || ![Store::Steam, Store::Gog, Store::Epic].into_iter().any(|s| self.visible(s, cx))
+        {
+            return;
+        }
+        self.fx_retry = time + 3600;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { FxRates::fetch(now()) }).await;
+            this.update(cx, |this, cx| {
+                if let Ok(rates) = result {
+                    this.rates = Some(rates);
+                    this.save(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_currency(&mut self, currency: Currency, cx: &mut Context<Self>) {
+        self.prefs.currency = currency;
+        self.check_fx(cx);
+        self.save(cx);
+        cx.notify();
+    }
+
+    fn set_region(&mut self, region: Region, cx: &mut Context<Self>) {
+        if region == self.prefs.region || !self.ready {
+            return;
+        }
+        self.region_generation += 1;
+        let generation = self.region_generation;
+        self.prefs.region = region;
+        self.ready = false;
+        self.cancel_queued();
+        // Wishlist identities/metadata survive a country change, never their
+        // old commercial prices, claims or eligibility assertions.
+        let wishlist: Vec<_> = self
+            .games
+            .iter()
+            .filter(|g| self.prefs.wishlist.contains(&g.product))
+            .cloned()
+            .map(|mut g| {
+                g.price = None;
+                g.price_checked_at = None;
+                g.giveaway = None;
+                g.free_to_play = false;
+                g
+            })
+            .collect();
+        self.games = fixtures();
+        for game in wishlist {
+            self.merge(game);
+        }
+        self.feeds.clear();
+        self.search_results.clear();
+        self.retry_after.clear();
+        self.feed_retry.clear();
+        self.dlc_parents.clear();
+        self.hero_product = None;
+        let dir = self.dir.clone();
+        cx.spawn(async move |this, cx| {
+            let (games, feeds) = cx
+                .background_spawn(async move {
+                    (
+                        json_store::read::<Vec<Game>>(&region_file(&dir, region, "listings")).unwrap_or_default(),
+                        json_store::read::<BTreeMap<FeedKind, Feed>>(&region_file(&dir, region, "feeds")).unwrap_or_default(),
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation != this.region_generation {
+                    return;
+                }
+                for game in games {
+                    this.merge(game);
+                }
+                this.feeds = feeds;
+                this.ready = true;
+                this.check_fx(cx);
+                this.save(cx);
+                this.start_home(false, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn audit_art(&mut self, cx: &mut Context<Self>) {
+        if self.art_audit_active || !self.ready || !self.shown || !self.hero_window_active {
+            return;
+        }
+        let mut products: Vec<_> = self.visible_art.borrow().iter().filter(|p| self.wanted(p, cx)).cloned().collect();
+        if let Some(hero) = self.hero_product.as_ref() {
+            products.sort_by_key(|p| p != hero);
+        }
+        // A late paint from the previous page can never escape the scope
+        // guard, and this audit never walks the catalogue or refreshes feeds.
+        if products.is_empty() {
+            return;
+        }
+        self.art_audit_active = true;
+        let dir = self.dir.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_spawn(async move {
+                    products
+                        .into_iter()
+                        .map(|p| {
+                            let exists = art_path(&dir, &p).is_file();
+                            (p, exists)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.art_audit_active = false;
+                for (p, exists) in files {
+                    if !this.wanted(&p, cx) || !this.visible_art.borrow().contains(&p) || this.art_active.contains(&p) {
+                        continue;
+                    }
+                    if !exists {
+                        this.art_ready.remove(&p);
+                        this.textures.get_mut().invalidate(&[Self::texture_prefix(&p)]);
+                    }
+                    this.enqueue_art(p, cx);
+                }
+                this.next_listing(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn claim_until(game: &Game) -> Option<String> {
         let end = game.giveaway.as_ref().filter(|_| game.is_giveaway(now()))?.ends_at;
         let dt = chrono::DateTime::from_timestamp(end as i64, 0)?;
         Some(tr!("Claim by {date} UTC", date = dt.format("%d %b %H:%M").to_string()))
     }
 
+    fn update_entitlement(&mut self, cx: &App) {
+        self.gog_account_verified = self.lib.as_ref().is_some_and(|l| gog_verified(l, cx));
+        self.steam_access_fresh = self.lib.as_ref().is_some_and(|l| checked_recently(l.steam_library_checked_at(), 3600))
+            && crate::services::steam_library_started(cx)
+                .is_some_and(|svc| svc.read(cx).state() == crate::services::steam_library::SteamState::Connected);
+    }
+
     fn exact_owned(&self, product: &Product) -> bool {
         self.snapshot.owns(product)
             || self.lib.as_ref().is_some_and(|lib| match product.store {
-                Store::Steam => lib.owned_steam_product(&product.id).is_some(),
-                Store::Gog => lib.games.iter().any(|g| g.runner == "gog" && g.app_name == product.id),
+                Store::Steam => false, // BIsOwned has no permanent entitlement/expiry contract.
+                Store::Gog => self.gog_account_verified && lib.games.iter().any(|g| g.runner == "gog" && g.app_name == product.id),
                 _ => false,
             })
     }
@@ -1122,10 +1452,32 @@ impl DiscoverPage {
             return None;
         }
         self.lib.as_ref().and_then(|lib| match game.product.store {
-            Store::Steam => steam_owned(lib, &game.product.id),
-            Store::Gog => gog_owned(lib, &game.product.id).map(|g| (g.key.clone(), g.store_installed(), false)),
+            Store::Steam if self.steam_access_fresh => {
+                let access = lib.owned_steam_product(&game.product.id)?;
+                lib.games
+                    .iter()
+                    .find(|g| {
+                        !g.hidden && g.family.is_none() && g.steam_link.is_none() && g.steam_launch_id.as_deref() == Some(&game.product.id)
+                    })
+                    .map(|g| (g.key.clone(), access.installed, false))
+            }
+            Store::Gog => gog_owned(lib, &game.product.id)
+                .filter(|g| g.store_installed() || self.gog_account_verified)
+                .map(|g| (g.key.clone(), g.store_installed(), false)),
             _ => None,
         })
+    }
+
+    fn primary_game(&self, game: &Game, cx: &App) -> Game {
+        if self.ownership(game).is_some() || self.exact_owned(&game.product) {
+            return game.clone();
+        }
+        if let Some(alt) = self.alternative_game(game, cx) {
+            if self.ownership(&alt).is_some() || self.exact_owned(&alt.product) || self.better_store(game, cx) == Some(alt.product.store) {
+                return alt;
+            }
+        }
+        game.clone()
     }
 
     fn action_label(&self, game: &Game) -> &'static str {
@@ -1148,7 +1500,7 @@ impl DiscoverPage {
             if connected && game.product.store == Store::Steam {
                 crate::ui::open_external(&format!("steam://store/{}", game.product.id));
             } else {
-                cx.open_url(&game.url());
+                cx.open_url(&game.region_url(self.prefs.region));
             }
             self.pending_return = Some(game.product.store);
             self.left_after_handoff = false;
@@ -1202,9 +1554,25 @@ impl DiscoverPage {
     fn status_line(&self, game: &Game) -> String {
         match self.ownership(game) {
             Some((_, true, _)) => tr!("In Collection · Installed").into(),
-            Some(_) => tr!("Owned · Not installed").into(),
+            Some(_) if self.exact_owned(&game.product) => tr!("Owned · Not installed").into(),
+            Some(_) => tr!("Steam library access · License duration unknown").into(),
             None if self.exact_owned(&game.product) => tr!("Owned · Launch availability unverified").into(),
-            None => Self::game_price(game),
+            None if game.product.store == Store::Steam && self.lib.as_ref().is_some_and(|l| l.steam_shared_product(&game.product.id)) => {
+                tr!("Family sharing · Not ownership").into()
+            }
+            None if game.product.store == Store::Steam
+                && self.lib.as_ref().is_some_and(|l| l.owned_steam_product(&game.product.id).is_some()) =>
+            {
+                if self.steam_access_fresh {
+                    tr!("Steam library access · License duration unknown").into()
+                } else {
+                    tr!("Cached Steam access · Not verified now").into()
+                }
+            }
+            None if game.product.store == Store::Gog && self.lib.as_ref().is_some_and(|l| gog_owned(l, &game.product.id).is_some()) => {
+                tr!("Cached GOG library · Ownership unverified").into()
+            }
+            None => self.game_price(game),
         }
     }
 
@@ -1411,7 +1779,7 @@ impl DiscoverPage {
                     26.,
                 ),
             )
-            .child(div().text_color(theme::text_muted()).child(tr!("Prices and availability may change.")))
+            .child(div().text_color(theme::text_muted()).child(tr!("Prices and availability may change. Checkout tax or fees may differ.")))
     }
 
     fn placeholder_card(&self, offer: bool) -> Div {
@@ -1438,11 +1806,11 @@ impl DiscoverPage {
         let owned = show_owned && self.exact_owned(&game.product);
         let was = original && !owned && current.is_some_and(|p| p.discount_percent > 0 && p.initial > p.final_price);
         let status = if !owned && !game.is_giveaway(now()) {
-            current.map_or_else(|| Self::game_price(game), |p| format!("A${}.{:02}", p.final_price / 100, p.final_price % 100))
+            current.map_or_else(|| self.game_price(game), |p| self.display_price(p, p.final_price))
         } else if owned {
-            self.status_line(game)
+            tr!("Owned").into()
         } else {
-            Self::game_price(game)
+            self.game_price(game)
         };
         div()
             .flex()
@@ -1455,10 +1823,49 @@ impl DiscoverPage {
                         .text_color(rgba(0xffffff99))
                         .line_through()
                         .text_size(px(12.))
-                        .child(current.map(|p| format!("A${}.{:02}", p.initial / 100, p.initial % 100)).unwrap_or_default()),
+                        .child(current.map(|p| self.display_price(p, p.initial)).unwrap_or_default()),
                 )
             })
             .child(div().font_weight(theme::W_BOLD).text_color(rgb(0xffffff)).child(status))
+    }
+
+    fn art_probe(&self, product: Product) -> impl IntoElement {
+        let visible = self.visible_art.clone();
+        canvas(
+            move |bounds, window, _| {
+                let mask = window.content_mask().bounds;
+                if bounds.intersects(&mask) {
+                    visible.borrow_mut().insert(product);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn texture_prefix(product: &Product) -> String {
+        format!("discover:{:?}:{}:", product.store, product.id)
+    }
+
+    fn texture(&self, game: &Game, hero: bool) -> Option<ImageSource> {
+        if !self.art_ready.contains(&game.product) {
+            return None;
+        }
+        let (width, height, priority) = if hero { (1280, 480, 100) } else { (480, 260, 50) };
+        let id: SharedString = format!("{}{}x{}", Self::texture_prefix(&game.product), width, height).into();
+        let image = self.textures.borrow_mut().get_or_request(
+            &id,
+            || vec![heronite_images::ImageRef::File(self.artwork(game))],
+            width,
+            height,
+            heronite_images::Variant::Cover,
+            priority,
+        );
+        if image.is_none() {
+            self.texture_requests.borrow_mut().entry(id).or_insert_with(|| (game.product.clone(), Instant::now()));
+        }
+        image.map(ImageSource::Render)
     }
 
     fn artwork(&self, game: &Game) -> PathBuf {
@@ -1480,6 +1887,8 @@ impl DiscoverPage {
             Some(self.action_label(game).into())
         } else if self.exact_owned(&game.product) {
             Some(tr!("Owned").into())
+        } else if let Some(store) = self.better_store(game, cx) {
+            Some(tr!("Less on {store}", store = store.name()).to_string())
         } else if current.is_some_and(|p| p.discount_percent > 0) {
             current.map(|p| format!("−{}%", p.discount_percent))
         } else {
@@ -1498,9 +1907,8 @@ impl DiscoverPage {
             .bg(theme::accent_tint())
             .hover(|d| d.bg(theme::accent_tint()))
             .cursor_pointer()
-            .when(self.art_ready.contains(&game.product), |d| {
-                d.child(img(self.artwork(game)).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
-            })
+            .children(self.texture(game, false).map(|source| img(source).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
+            .child(self.art_probe(game.product.clone()))
             .child(div().absolute().inset_0().bg(linear_gradient(
                 180.,
                 linear_color_stop(theme::black_a(0.02), 0.),
@@ -1558,7 +1966,7 @@ impl DiscoverPage {
                             .flex()
                             .justify_between()
                             .items_center()
-                            .text_size(px(12.))
+                            .text_size(if console::active() { u(15.) } else { px(12.) })
                             .child(game.product.store.name())
                             .child(self.price_block(game, offer, true)),
                     )
@@ -1634,9 +2042,8 @@ impl DiscoverPage {
             .border_color(if focused { theme::accent().into() } else { theme::ink_a(0.14) })
             .overflow_hidden()
             .bg(theme::accent_tint())
-            .when(self.art_ready.contains(&game.product), |d| {
-                d.child(img(self.artwork(game)).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
-            })
+            .children(self.texture(game, true).map(|source| img(source).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
+            .child(self.art_probe(game.product.clone()))
             .child(div().absolute().inset_0().bg(linear_gradient(
                 90.,
                 linear_color_stop(theme::black_a(0.88), 0.),
@@ -1682,6 +2089,9 @@ impl DiscoverPage {
                                     .child(format!("−{}%", p.discount_percent))
                             })),
                     )
+                    .children(self.better_store(game, cx).map(|store| {
+                        div().font_weight(theme::W_BOLD).text_size(px(14.)).child(tr!("Less on {store}", store = store.name()))
+                    }))
                     .children(Self::claim_until(game).map(|expiry| div().text_size(px(12.)).child(expiry)))
                     .child(
                         div()
@@ -1801,8 +2211,33 @@ impl DiscoverPage {
                 .items_center()
                 .gap(px(10.))
                 .child(chips.flex_1())
-                .child(div().flex_none().text_size(px(12.)).text_color(theme::text_muted()).child("AUD")),
+                .child(div().text_size(px(12.)).text_color(theme::text_muted()).child(self.prefs.region.country()))
+                .child(div().w(px(112.)).flex_none().child(fields::select_field(
+                    "discover-currency",
+                    None,
+                    self.prefs.currency.code(),
+                    !self.ready,
+                    self.currency_open,
+                    Currency::ALL.into_iter().map(|c| (c.code().into(), c == self.prefs.currency)).collect(),
+                    cx,
+                    |this, _, cx| {
+                        this.currency_open = !this.currency_open;
+                        cx.notify();
+                    },
+                    |this, i, _, cx| {
+                        this.currency_open = false;
+                        this.set_currency(Currency::ALL[i], cx);
+                    },
+                ))),
         );
+        if self.prefs.currency.code() != self.prefs.region.currency() && !self.rates.as_ref().is_some_and(|r| r.fresh(now())) {
+            body = body.child(
+                div()
+                    .text_color(theme::text_muted())
+                    .text_size(px(12.))
+                    .child(tr!("Reference rate unavailable · Showing native store currency")),
+            );
+        }
         if self.busy() || !self.status.is_empty() {
             body = body.child(div().text_size(px(12.)).text_color(theme::text_muted()).child(self.status.clone()));
         }
@@ -1822,72 +2257,145 @@ impl DiscoverPage {
         }
         if self.settings {
             let rows = self.settings_rows(cx);
-            return body.children(rows.into_iter().map(|row| {
-                let id = row.id.clone();
-                let text = match row.value {
-                    Value::Toggle(on) => format!("{}  ·  {}", row.label, if on { tr!("On") } else { tr!("Off") }),
-                    _ => row.label.to_string(),
-                };
-                let text = row.desc.as_ref().map_or(text.clone(), |d| format!("{text}  ·  {d}"));
-                button(SharedString::from(format!("desktop-{id}")), ButtonKind::Glass, text)
-                    .on_click(cx.listener(move |this, _, _, cx| this.setting(id.as_ref(), cx)))
-            }));
+            return body
+                .child(fields::select_field(
+                    "discover-region",
+                    Some(tr!("Purchasing country")),
+                    self.prefs.region.country(),
+                    !self.ready,
+                    self.region_open,
+                    Region::ALL.into_iter().map(|r| (r.country().into(), r == self.prefs.region)).collect(),
+                    cx,
+                    |this, _, cx| {
+                        this.region_open = !this.region_open;
+                        cx.notify();
+                    },
+                    |this, i, _, cx| {
+                        this.region_open = false;
+                        this.set_region(Region::ALL[i], cx);
+                    },
+                ))
+                .children(rows.into_iter().filter(|row| row.id.as_ref() != "region" && row.id.as_ref() != "currency").map(|row| {
+                    let id = row.id.clone();
+                    let text = match row.value {
+                        Value::Choice { options, index } => format!("{} · {} ▾", row.label, options[index]),
+                        Value::Toggle(on) => format!("{}  ·  {}", row.label, if on { tr!("On") } else { tr!("Off") }),
+                        _ => row.label.to_string(),
+                    };
+                    let text = row.desc.as_ref().map_or(text.clone(), |d| format!("{text}  ·  {d}"));
+                    button(SharedString::from(format!("desktop-{id}")), ButtonKind::Glass, text)
+                        .on_click(cx.listener(move |this, _, _, cx| this.setting(id.as_ref(), cx)))
+                }));
         }
         if let Some(game) = self.selected_game(cx) {
             let wish = game.product.clone();
             let check = game.product.clone();
             let wished = self.prefs.wishlist.contains(&wish);
-            let action = game.clone();
-            return body
-                .child(button("discover-back", ButtonKind::Glass, tr!("Back")).on_click(cx.listener(|this, _, _, cx| {
-                    this.back(cx);
-                })))
-                .child(self.hero(&game, false, cx))
-                .child(self.title(game.title.clone(), 28.))
-                .child(div().text_color(theme::text_muted()).child(format!("{} · {}", game.product.store.name(), game.release)))
-                .child(game.description.clone())
-                .child(self.title(tr!("Official offers"), 21.))
-                .when(game.dlc_parent.is_some(), |d| d.child(tr!("Downloadable content · Requires base game")))
-                .when(self.exact_owned(&game.product), |d| d.child(self.status_line(&game)))
-                .when(!self.exact_owned(&game.product) && !self.eligible_dlc(&game), |d| d.child(tr!("Ownership could not be verified")))
-                .child(self.price_block(&game, true, false))
-                .children(Self::claim_until(&game).map(|expiry| div().child(expiry)))
+            let action = self.primary_game(&game, cx);
+            let primary_label = self.action_label(&action);
+            let selected = game.clone();
+            let alternate = self.alternative_game(&game, cx);
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
                 .child(
-                    game.price_checked_at
-                        .or(game.checked_at)
-                        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
-                        .map(|t| format!("{} UTC", t.format("%Y-%m-%d %H:%M")))
-                        .unwrap_or_else(|| tr!("Not checked").into()),
+                    button("discover-action", ButtonKind::Primary, format!("{} · {}", primary_label, action.product.store.name()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.action(&action, cx))),
                 )
-                .child(self.title(tr!("Alternative storefront offers"), 21.))
-                .children(self.alternative_game(&game, cx).map(|alt| {
-                    let product = alt.product.clone();
-                    button("discover-alt", ButtonKind::Glass, format!("{} · {}", alt.product.store.name(), Self::game_price(&alt)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_game(product.clone(), cx)))
-                }))
-                .when(self.alternative_game(&game, cx).is_none(), |d| d.child(tr!("No verified alternatives")))
-                .child(tr!("Prices and availability may change."))
+                .child(
+                    button("discover-add", ButtonKind::Glass, if wished { tr!("Remove from wishlist") } else { tr!("Add to wishlist") })
+                        .on_click(cx.listener(move |this, _, _, cx| this.wish(wish.clone(), cx))),
+                )
+                .child(button("discover-price", ButtonKind::Glass, tr!("Check listing")).on_click(cx.listener(move |this, _, _, cx| {
+                    let p = check.clone();
+                    this.check(p.clone(), cx);
+                    if let Some(alt) = alternative(&p) {
+                        this.check(alt, cx);
+                    }
+                })));
+            return body
+                .child(div().flex().child(button("discover-back", ButtonKind::Glass, tr!("Back")).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.back(cx);
+                    },
+                ))))
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(8.))
+                        .items_center()
+                        .gap(px(18.))
                         .child(
-                            button("discover-action", ButtonKind::Primary, self.action_label(&game))
-                                .on_click(cx.listener(move |this, _, _, cx| this.action(&action, cx))),
+                            div()
+                                .relative()
+                                .w(px(240.))
+                                .h(px(108.))
+                                .flex_none()
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .bg(theme::accent_tint())
+                                .children(self.texture(&game, false).map(|source| img(source).size_full().object_fit(ObjectFit::Cover)))
+                                .child(self.art_probe(game.product.clone())),
                         )
                         .child(
-                            button(
-                                "discover-add",
-                                ButtonKind::Glass,
-                                if wished { tr!("Remove from wishlist") } else { tr!("Add to wishlist") },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.wish(wish.clone(), cx))),
-                        )
-                        .child(
-                            button("discover-price", ButtonKind::Glass, tr!("Check listing"))
-                                .on_click(cx.listener(move |this, _, _, cx| this.check(check.clone(), cx))),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(self.title(game.title.clone(), 28.))
+                                .child(div().text_color(theme::text_muted()).child(game.release.clone()))
+                                .child(actions),
                         ),
+                )
+                .child(game.description.clone())
+                .when(game.dlc_parent.is_some(), |d| d.child(tr!("Downloadable content · Requires base game")))
+                .when(self.exact_owned(&game.product) || self.ownership(&game).is_some(), |d| d.child(self.status_line(&game)))
+                .when(!self.exact_owned(&game.product) && self.ownership(&game).is_none() && !self.eligible_dlc(&game), |d| {
+                    d.child(tr!("Ownership could not be verified"))
+                })
+                .child(self.title(tr!("Official offers"), 21.))
+                .children(
+                    self.comparison(&game, cx)
+                        .map(|note| div().bg(theme::accent_tint()).rounded(px(8.)).p(px(12.)).font_weight(theme::W_BOLD).child(note)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(theme::ink_a(0.04))
+                        .child(div().flex_1().min_w_0().child(self.offer_text(&game, cx)))
+                        .child(
+                            button("discover-selected-offer", ButtonKind::Glass, game.product.store.name())
+                                .on_click(cx.listener(move |this, _, _, cx| this.action(&selected, cx))),
+                        ),
+                )
+                .children(alternate.as_ref().map(|alt| {
+                    let product = alt.product.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(theme::ink_a(0.04))
+                        .child(div().flex_1().min_w_0().child(self.offer_text(alt, cx)))
+                        .child(
+                            button("discover-alt", ButtonKind::Glass, alt.product.store.name())
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_game(product.clone(), cx))),
+                        )
+                }))
+                .when(alternate.is_none(), |d| d.child(tr!("No verified alternatives")))
+                .children(Self::claim_until(&game).map(|expiry| div().child(expiry)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child(tr!("Prices and availability may change. Checkout tax or fees may differ.")),
                 );
         }
         let games = self.games(cx);
@@ -1917,7 +2425,7 @@ impl DiscoverPage {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.visible(store, cx) {
-                        cx.open_url(store.website());
+                        cx.open_url(store_url(store, this.prefs.region));
                     }
                 }))
             }),
@@ -1944,6 +2452,19 @@ impl DiscoverPage {
 
     fn settings_rows(&self, cx: &App) -> Vec<Row> {
         let mut rows = vec![
+            Row::choice(
+                "currency",
+                tr!("Display currency"),
+                Currency::ALL.iter().map(|c| c.code().into()).collect(),
+                Currency::ALL.iter().position(|c| *c == self.prefs.currency).unwrap_or(0),
+            ),
+            Row::choice(
+                "region",
+                tr!("Purchasing country"),
+                Region::ALL.iter().map(|r| r.country().into()).collect(),
+                Region::ALL.iter().position(|r| *r == self.prefs.region).unwrap_or(0),
+            )
+            .desc(tr!("Use your real purchasing country")),
             Row::toggle("connected", tr!("Connected only"), self.prefs.connected_only),
             Row::toggle("hide-owned", tr!("Hide owned games from recommendations"), self.prefs.hide_owned),
         ];
@@ -1959,7 +2480,7 @@ impl DiscoverPage {
             let detail = if store == Store::Epic {
                 tr!("Free-to-keep giveaways")
             } else if matches!(store, Store::Gog | Store::Steam) {
-                tr!("Australian prices & offers")
+                tr!("Regional prices & offers")
             } else if store == Store::Xbox && !cfg!(windows) {
                 tr!("Website only · PC Game Pass requires Windows")
             } else {
@@ -1977,7 +2498,15 @@ impl DiscoverPage {
         if !self.ready {
             return;
         }
-        if id == "hide-owned" {
+        if id == "currency" {
+            let i = Currency::ALL.iter().position(|c| *c == self.prefs.currency).unwrap_or(0);
+            self.set_currency(Currency::ALL[(i + 1) % Currency::ALL.len()], cx);
+            return;
+        } else if id == "region" {
+            let i = Region::ALL.iter().position(|r| *r == self.prefs.region).unwrap_or(0);
+            self.set_region(Region::ALL[(i + 1) % Region::ALL.len()], cx);
+            return;
+        } else if id == "hide-owned" {
             self.prefs.hide_owned = !self.prefs.hide_owned;
         } else if id == "connected" {
             self.prefs.connected_only = !self.prefs.connected_only;
@@ -2006,38 +2535,33 @@ impl DiscoverPage {
             return self.settings_rows(cx);
         }
         if let Some(game) = self.selected_game(cx) {
+            let primary = self.primary_game(&game, cx);
             let mut rows = vec![
                 Row::header(game.title.clone()),
-                Row::info("price", game.product.store.name(), Self::game_price(&game)),
-                Row::info(
-                    "checked",
-                    tr!("Last checked (UTC)"),
-                    game.price_checked_at
-                        .or(game.checked_at)
-                        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
-                        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
-                        .unwrap_or_else(|| tr!("Not checked").into()),
-                ),
-                Row::info("release", tr!("Release"), game.release.clone()),
-                Row::action("action", self.action_label(&game)).desc(self.status_line(&game)),
-                Row::action("check", tr!("Check listing")),
-                Row::action(
-                    "wish",
-                    if self.prefs.wishlist.contains(&game.product) { tr!("Remove from wishlist") } else { tr!("Add to wishlist") },
-                ),
+                Row::action("action", format!("{} · {}", self.action_label(&primary), primary.product.store.name()))
+                    .desc(self.status_line(&primary)),
+                Row::header(tr!("Official offers")),
+                Row::action("offer", game.product.store.name()).desc(self.offer_text(&game, cx)),
             ];
-            if let Some(expiry) = Self::claim_until(&game) {
-                rows.insert(2, Row::info("expiry", tr!("Free to keep"), expiry));
-            }
-            if game.dlc_parent.is_some() {
-                rows.insert(1, Row::info("dlc-type", tr!("Downloadable content · Requires base game"), ""));
-            }
-            rows.push(Row::header(tr!("Alternative storefront offers")));
             if let Some(alt) = self.alternative_game(&game, cx) {
-                rows.push(Row::action("alternative", alt.product.store.name()).desc(Self::game_price(&alt)));
+                rows.push(Row::action("alternative", alt.product.store.name()).desc(self.offer_text(&alt, cx)));
+                if let Some(note) = self.comparison(&game, cx) {
+                    rows.push(Row::info("best", note, ""));
+                }
             } else {
                 rows.push(Row::info("alternative-none", tr!("No verified alternatives"), ""));
             }
+            if let Some(expiry) = Self::claim_until(&game) {
+                rows.push(Row::info("expiry", tr!("Free to keep"), expiry));
+            }
+            if game.dlc_parent.is_some() {
+                rows.push(Row::info("dlc-type", tr!("Downloadable content · Requires base game"), ""));
+            }
+            rows.push(Row::action("check", tr!("Check listing")));
+            rows.push(Row::action(
+                "wish",
+                if self.prefs.wishlist.contains(&game.product) { tr!("Remove from wishlist") } else { tr!("Add to wishlist") },
+            ));
             return rows;
         }
         Vec::new()
@@ -2059,7 +2583,7 @@ impl DiscoverPage {
         let mut rows = vec![row("", controls, "")];
         let stores = self.store_rows(cx);
         rows.push(row(
-            "",
+            tr!("Browse offers by store"),
             std::iter::once(BrowseItem::Filter(None)).chain(stores.iter().map(|s| BrowseItem::Filter(Some(*s)))).collect(),
             "",
         ));
@@ -2105,7 +2629,7 @@ impl DiscoverPage {
             BrowseItem::HeroPlaceholder => {}
             BrowseItem::Store(store) => {
                 if self.visible(store, cx) {
-                    cx.open_url(store.website());
+                    cx.open_url(store_url(store, self.prefs.region));
                 }
             }
         }
@@ -2153,14 +2677,27 @@ impl DiscoverPage {
             .gap(u(10.))
             .children(rows.iter().enumerate().map(|(i, row)| {
                 let mut area = div().flex().flex_col().flex_none().gap(u(6.)).w_full();
-                if !row.title.is_empty() {
+                if !row.title.is_empty() && i != 1 {
                     area = area.child(
-                        div().flex().items_center().justify_between().child(self.title(row.title, 21.)).children(
-                            (row.title == tr!("Trending · Steam most played worldwide"))
-                                .then(|| self.chart_note())
-                                .flatten()
-                                .map(|note| div().text_size(px(12.)).text_color(theme::text_muted()).child(note)),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(12.))
+                            .child(self.title(row.title, 21.))
+                            .children((row.items.len() > 5).then(|| {
+                                div().text_size(u(14.)).text_color(theme::text_muted()).child(format!(
+                                    "{} / {}  ›",
+                                    if focus.row == i { focus.column + 1 } else { 1 },
+                                    row.items.len()
+                                ))
+                            }))
+                            .child(div().flex_1())
+                            .children(
+                                (row.title == tr!("Trending · Steam most played worldwide"))
+                                    .then(|| self.chart_note())
+                                    .flatten()
+                                    .map(|note| div().text_size(px(12.)).text_color(theme::text_muted()).child(note)),
+                            ),
                     );
                 }
                 if row.items.is_empty() {
@@ -2186,7 +2723,18 @@ impl DiscoverPage {
                             cx,
                         )
                     }));
-                area.child(row_view)
+                if i == 1 {
+                    area.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(9.))
+                            .child(div().flex_none().text_size(u(13.)).text_color(theme::text_muted()).child(row.title))
+                            .child(row_view.flex_1().min_w_0().w_auto()),
+                    )
+                } else {
+                    area.child(row_view)
+                }
             }))
     }
 
@@ -2256,22 +2804,25 @@ impl DiscoverPage {
                     self.open_game(alt.product, cx);
                 }
             }
-            "action" | "check" | "wish" => {
+            "action" | "offer" | "check" | "wish" => {
                 if let Some(game) = self.selected_game(cx) {
                     match id {
-                        "action" => self.action(&game, cx),
-                        "check" => self.check(game.product, cx),
+                        "action" => self.action(&self.primary_game(&game, cx), cx),
+                        "offer" => self.action(&game, cx),
+                        "check" => {
+                            let alt = alternative(&game.product);
+                            self.check(game.product, cx);
+                            if let Some(alt) = alt {
+                                self.check(alt, cx);
+                            }
+                        }
                         _ => self.wish(game.product, cx),
                     }
                 }
             }
             _ => {
-                if let Some(id) = id.strip_prefix("game:").and_then(|id| id.rsplit(':').next()) {
-                    if let Some(game) = self.games(cx).into_iter().find(|g| g.product.id == id) {
-                        self.open_game(game.product, cx);
-                    }
-                } else if let Some(store) = self.store_rows(cx).into_iter().find(|s| id == format!("store:{s:?}")) {
-                    cx.open_url(store.website());
+                if let Some(store) = self.store_rows(cx).into_iter().find(|s| id == format!("store:{s:?}")) {
+                    cx.open_url(store_url(store, self.prefs.region));
                 }
             }
         }
@@ -2294,9 +2845,19 @@ impl DiscoverPage {
                         .flex()
                         .flex_col()
                         .gap(u(16.))
-                        .child(self.hero(g, false, cx))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(u(210.))
+                                .rounded(px(10.))
+                                .overflow_hidden()
+                                .bg(theme::accent_tint())
+                                .children(self.texture(g, true).map(|source| img(source).size_full().object_fit(ObjectFit::Cover)))
+                                .child(self.art_probe(g.product.clone())),
+                        )
+                        .child(div().text_color(theme::text_muted()).child(g.release.clone()))
                         .child(g.description.clone())
-                        .child(g.release.clone())
                 }))
                 .child(div().flex_1().min_w_0().child(list))
                 .into_any_element()
@@ -2338,7 +2899,12 @@ impl DiscoverPage {
                                 .text_color(theme::text_muted())
                                 .text_size(px(13.))
                                 .when(!self.status.is_empty(), |d| d.child(self.status.clone()))
-                                .child(tr!("Australia · AUD · Experimental")),
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    self.prefs.region.country(),
+                                    self.prefs.currency.code(),
+                                    tr!("Experimental")
+                                )),
                         ),
                     )
                     .child(content),
@@ -2349,16 +2915,19 @@ impl DiscoverPage {
 }
 
 impl Render for DiscoverPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.visible_art.borrow_mut().clear();
+        self.textures.get_mut().drop_evicted(window);
+        self.update_entitlement(cx);
         if self.browsing() {
             self.hero_product = self.spotlight(&self.games(cx)).map(|g| g.product);
             if self.ready && !self.layout_reported {
                 self.layout_reported = true;
-                log::info!("Discover usable layout {} ms", self.started.elapsed().as_millis());
+                log::info!("Discover layout constructed (not presented) {} ms", self.started.elapsed().as_millis());
             }
             if !self.hero_art_reported && self.hero_product.as_ref().is_some_and(|p| self.art_ready.contains(p)) {
                 self.hero_art_reported = true;
-                log::info!("Discover visible hero art {} ms", self.started.elapsed().as_millis());
+                log::info!("Discover hero path ready (not presented) {} ms", self.started.elapsed().as_millis());
             }
             if !self.offer_reported
                 && self
@@ -2374,8 +2943,7 @@ impl Render for DiscoverPage {
             return self.render_console(cx);
         }
         let body = self.desktop(cx);
-        stores::sheet("discover-page", Page::Discover, tr!("Your next game · Experimental storefront · Australia"), cx, body)
-            .into_any_element()
+        stores::sheet("discover-page", Page::Discover, tr!("Your next game · Experimental storefront"), cx, body).into_any_element()
     }
 }
 
@@ -2399,6 +2967,14 @@ impl PadTarget for DiscoverPage {
         let used = match self.nav.on_pad(pad, &rows) {
             Outcome::Activate(id) => {
                 self.activate(id.as_ref(), window, cx);
+                true
+            }
+            Outcome::Changed(id, Value::Choice { index, .. }) => {
+                match id.as_ref() {
+                    "currency" => self.set_currency(Currency::ALL[index], cx),
+                    "region" => self.set_region(Region::ALL[index], cx),
+                    _ => {}
+                }
                 true
             }
             Outcome::Changed(id, Value::Toggle(_)) => {

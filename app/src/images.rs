@@ -104,6 +104,16 @@ pub struct ImageStore {
 impl ImageStore {
     pub fn new(images_cache: std::path::PathBuf, app: &AppPaths) -> (Self, UnboundedReceiver<Loaded>) {
         let opts = Opts { video_still: Some(heronite_media::stills::video_still), ..Opts::new(images_cache, Some(app.thumbs_dir())) };
+        Self::with_opts(opts)
+    }
+
+    /// Discover submits only already-downloaded local files. Its decoded
+    /// artwork never enters the Collection thumbnail or media caches.
+    pub fn discover(dir: std::path::PathBuf) -> (Self, UnboundedReceiver<Loaded>) {
+        Self::with_opts(Opts::new(dir, None))
+    }
+
+    fn with_opts(opts: Opts) -> (Self, UnboundedReceiver<Loaded>) {
         let loader = Loader::new(LoaderConfig { threads: 3, opts });
         let (tx, rx) = unbounded();
         let store = Self {

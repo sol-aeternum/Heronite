@@ -2,7 +2,7 @@
 //! is not a product: Steam app IDs must pass the existing appdetails check.
 //! Epic offers are verified in the promotion feed itself.
 
-use super::{download_art, hex_id, http_agent, valid_slug, Game, Price, Product, Store};
+use super::{download_art, hex_id, http_agent, valid_slug, Game, Price, Product, Region, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -32,20 +32,25 @@ impl FeedKind {
     }
 
     pub fn fetch(self, now: u64) -> Result<Feed, String> {
+        self.fetch_region(now, Region::Australia)
+    }
+
+    pub fn fetch_region(self, now: u64, region: Region) -> Result<Feed, String> {
+        let country = region.country();
+        let currency = region.currency();
+        let locale = region.locale();
         let url = match self {
-            Self::SteamChart => "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/",
-            Self::SteamStore => "https://store.steampowered.com/api/featuredcategories?cc=au&l=english",
-            Self::GogDeals => "https://catalog.gog.com/v1/catalog?limit=12&order=desc:discount&productType=in:game&countryCode=AU&currencyCode=AUD&locale=en-US",
-            Self::EpicGiveaways => {
-                "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=en-AU&country=AU&allowCountries=AU"
-            }
+            Self::SteamChart => "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/".into(),
+            Self::SteamStore => format!("https://store.steampowered.com/api/featuredcategories?cc={country}&l=english"),
+            Self::GogDeals => format!("https://catalog.gog.com/v1/catalog?limit=12&order=desc:discount&productType=in:game&countryCode={country}&currencyCode={currency}&locale=en-US"),
+            Self::EpicGiveaways => format!("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale={locale}&country={country}&allowCountries={country}"),
         };
-        let value = response(url, 512 * 1024)?;
+        let value = response(&url, 512 * 1024)?;
         let feed = match self {
             Self::SteamChart => parse_chart(&value, now),
-            Self::SteamStore => parse_steam_store(&value, now),
-            Self::GogDeals => parse_gog_deals(&value, now),
-            Self::EpicGiveaways => parse_epic(&value, now),
+            Self::SteamStore => parse_steam_store_region(&value, now, region),
+            Self::GogDeals => parse_gog_deals_region(&value, now, region),
+            Self::EpicGiveaways => parse_epic_region(&value, now, region),
         };
         feed.ok_or_else(|| "Invalid discovery feed response".into())
     }
@@ -133,6 +138,10 @@ pub fn parse_chart(body: &Value, now: u64) -> Option<Feed> {
 /// package, demo or hardware product. Never trust its displayed price or
 /// release assertion until exact appdetails validates the base game.
 pub fn parse_steam_store(body: &Value, now: u64) -> Option<Feed> {
+    parse_steam_store_region(body, now, Region::Australia)
+}
+
+pub fn parse_steam_store_region(body: &Value, now: u64, region: Region) -> Option<Feed> {
     if body["status"].as_u64() != Some(1) {
         return None;
     }
@@ -142,7 +151,7 @@ pub fn parse_steam_store(body: &Value, now: u64) -> Option<Feed> {
     {
         let mut seen = BTreeSet::new();
         for row in body[name]["items"].as_array()?.iter().take(limit) {
-            if row["type"].as_u64() != Some(0) || row["currency"].as_str() != Some("AUD") {
+            if row["type"].as_u64() != Some(0) || row["currency"].as_str() != Some(region.currency()) {
                 continue;
             }
             let Some(product) = row["id"].as_u64().and_then(steam_product) else {
@@ -159,12 +168,16 @@ pub fn parse_steam_store(body: &Value, now: u64) -> Option<Feed> {
 /// A bounded candidate page from GOG's Australian catalogue. Do not use
 /// the indexed price as an offer: validate exact product and /prices.
 pub fn parse_gog_deals(body: &Value, now: u64) -> Option<Feed> {
+    parse_gog_deals_region(body, now, Region::Australia)
+}
+
+pub fn parse_gog_deals_region(body: &Value, now: u64, region: Region) -> Option<Feed> {
     let mut feed = Feed::new(FeedKind::GogDeals, now);
     let mut seen = BTreeSet::new();
     for row in body["products"].as_array()?.iter().take(12) {
         if row["productType"].as_str() != Some("game")
-            || row["price"]["baseMoney"]["currency"].as_str() != Some("AUD")
-            || row["price"]["finalMoney"]["currency"].as_str() != Some("AUD")
+            || row["price"]["baseMoney"]["currency"].as_str() != Some(region.currency())
+            || row["price"]["finalMoney"]["currency"].as_str() != Some(region.currency())
             || row["price"]["discount"].as_str().is_none()
         {
             continue;
@@ -225,11 +238,15 @@ pub fn epic_artwork(url: &str) -> Result<Vec<u8>, String> {
 /// unambiguous official product-home mapping. Upcoming mystery offers,
 /// DLC, bundles, free-to-play, trials, and subscription benefits stay out.
 pub fn parse_epic(body: &Value, now: u64) -> Option<Feed> {
+    parse_epic_region(body, now, Region::Australia)
+}
+
+pub fn parse_epic_region(body: &Value, now: u64, region: Region) -> Option<Feed> {
     let mut feed = Feed::new(FeedKind::EpicGiveaways, now);
     let mut seen = BTreeSet::new();
     let elements = body["data"]["Catalog"]["searchStore"]["elements"].as_array()?;
     for item in elements.iter().take(64) {
-        let game = parse_epic_game(item, now);
+        let game = parse_epic_game(item, now, region);
         if let Some(game) = game {
             if seen.insert(game.product.clone()) {
                 feed.giveaways.push(game);
@@ -242,7 +259,7 @@ pub fn parse_epic(body: &Value, now: u64) -> Option<Feed> {
     Some(feed)
 }
 
-fn parse_epic_game(item: &Value, now: u64) -> Option<Game> {
+fn parse_epic_game(item: &Value, now: u64, region: Region) -> Option<Game> {
     if item["offerType"].as_str()? != "BASE_GAME"
         || item["status"].as_str()? != "ACTIVE"
         || item["isCodeRedemptionOnly"].as_bool()?
@@ -256,7 +273,7 @@ fn parse_epic_game(item: &Value, now: u64) -> Option<Game> {
     let product = Product { store: Store::Epic, id: format!("{namespace}-{offer}") };
     let price = &item["price"]["totalPrice"];
     let initial = price["originalPrice"].as_u64()?;
-    if price["currencyCode"].as_str()? != "AUD"
+    if price["currencyCode"].as_str()? != region.currency()
         || price["currencyInfo"]["decimals"].as_u64()? != 2
         || initial == 0
         || price["discountPrice"].as_u64()? != 0
@@ -311,7 +328,7 @@ fn parse_epic_game(item: &Value, now: u64) -> Option<Game> {
         controllers: false,
         local_multiplayer: false,
         price: Some(Price {
-            currency: "AUD".into(),
+            currency: region.currency().into(),
             initial,
             final_price: 0,
             discount_percent: 100,
@@ -333,26 +350,32 @@ fn parse_epic_game(item: &Value, now: u64) -> Option<Game> {
 /// metadata. Match both self and product links; accept only one AUD entry.
 /// Amounts are integer minor units, not decimal strings or USD casts.
 pub fn gog_price(id: &str, now: u64) -> Result<Option<Price>, String> {
+    gog_price_region(id, now, Region::Australia)
+}
+pub fn gog_price_region(id: &str, now: u64, region: Region) -> Result<Option<Price>, String> {
     if !(Product { store: Store::Gog, id: id.into() }).valid() {
         return Err("Invalid product ID".into());
     }
-    let value = response(&format!("https://api.gog.com/products/{id}/prices?countryCode=AU"), 64 * 1024)?;
-    Ok(parse_gog_price(&value, id, now))
+    let value = response(&format!("https://api.gog.com/products/{id}/prices?countryCode={}", region.country()), 64 * 1024)?;
+    Ok(parse_gog_price_region(&value, id, now, region))
 }
 
 pub fn parse_gog_price(d: &Value, id: &str, now: u64) -> Option<Price> {
-    if d["_links"]["self"]["href"].as_str()? != format!("/api/products/{id}/prices?countryCode=AU")
+    parse_gog_price_region(d, id, now, Region::Australia)
+}
+pub fn parse_gog_price_region(d: &Value, id: &str, now: u64, region: Region) -> Option<Price> {
+    if d["_links"]["self"]["href"].as_str()? != format!("/api/products/{id}/prices?countryCode={}", region.country())
         || d["_links"]["product"]["href"].as_str()? != format!("https://api.gog.com/products/{id}")
     {
         return None;
     }
-    let mut prices = d["_embedded"]["prices"].as_array()?.iter().filter(|p| p["currency"]["code"].as_str() == Some("AUD"));
+    let mut prices = d["_embedded"]["prices"].as_array()?.iter().filter(|p| p["currency"]["code"].as_str() == Some(region.currency()));
     let p = prices.next()?;
     if prices.next().is_some() {
         return None;
     }
     let cents = |v: &Value| {
-        let s = v.as_str()?.strip_suffix(" AUD")?;
+        let s = v.as_str()?.strip_suffix(&format!(" {}", region.currency()))?;
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -366,7 +389,7 @@ pub fn parse_gog_price(d: &Value, id: &str, now: u64) -> Option<Price> {
     // Rounded from the exact AUD minor units; no dependence on localized
     // price text or a cross-currency conversion.
     let discount_percent = (((initial - final_price) as u128 * 100 + initial as u128 / 2) / initial as u128) as u64;
-    Some(Price { currency: "AUD".into(), initial, final_price, discount_percent, checked_at: now, expires_at: None })
+    Some(Price { currency: region.currency().into(), initial, final_price, discount_percent, checked_at: now, expires_at: None })
 }
 
 #[cfg(test)]
@@ -426,15 +449,15 @@ mod tests {
     fn epic_promo_requires_current_exact_aud_free_to_keep_base_game() {
         let now = timestamp(&json!("2026-12-09T16:00:00Z")).unwrap();
         let raw = epic_offer();
-        let game = parse_epic_game(&raw, now).unwrap();
+        let game = parse_epic_game(&raw, now, Region::Australia).unwrap();
         assert!(game.product.valid());
         assert!(game.is_giveaway(now));
         assert_eq!(game.current_price(now).unwrap().initial, 2499);
         assert_eq!(game.url(), "https://store.epicgames.com/p/example");
         assert!(!game.is_giveaway(now + 900));
         assert!(game.current_price(now + 900).is_none());
-        assert!(parse_epic_game(&raw, now + 86400).is_none());
-        assert!(parse_epic_game(&raw, now - 10 * 86400).is_none());
+        assert!(parse_epic_game(&raw, now + 86400, Region::Australia).is_none());
+        assert!(parse_epic_game(&raw, now - 10 * 86400, Region::Australia).is_none());
         for (pointer, value) in [
             ("/offerType", json!("BUNDLE")),
             ("/status", json!("INACTIVE")),
@@ -451,7 +474,7 @@ mod tests {
         ] {
             let mut invalid = raw.clone();
             *invalid.pointer_mut(pointer).unwrap() = value;
-            assert!(parse_epic_game(&invalid, now).is_none(), "{pointer}");
+            assert!(parse_epic_game(&invalid, now, Region::Australia).is_none(), "{pointer}");
         }
         let mut feed = json!({"data":{"Catalog":{"searchStore":{"elements":[raw.clone(),raw]}}}});
         assert_eq!(parse_epic(&feed, now).unwrap().giveaways.len(), 1);
@@ -484,6 +507,10 @@ mod tests {
         let price = parse_gog_price(&raw, "123", 100).unwrap();
         assert_eq!((price.initial, price.final_price, price.discount_percent), (6995, 5595, 20));
         assert_eq!(price.currency, "AUD");
+        assert!(parse_gog_price_region(&raw, "123", 100, Region::UnitedStates).is_none());
+        let mut us = raw.clone();
+        us["_links"]["self"]["href"] = json!("/api/products/123/prices?countryCode=US");
+        assert_eq!(parse_gog_price_region(&us, "123", 100, Region::UnitedStates).unwrap().final_price, 10);
         assert!(price.expires_at.is_none());
         assert!(parse_gog_price(&raw, "124", 100).is_none());
         let mut dup = raw.clone();

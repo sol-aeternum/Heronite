@@ -569,6 +569,7 @@ pub struct Library {
     pub age_order: Vec<RatingSystem>,
     // The same read-only Steam account snapshot used by the Collection joins.
     steam_owned: SteamOwnedFile,
+    gog_library_checked_at: Option<String>,
     index: HashMap<String, usize>,
     files: Vec<PathBuf>,
     stamp: FileStamp,
@@ -752,6 +753,7 @@ impl Library {
         let zoom_enabled =
             config.settings.as_ref().and_then(|s| s.get("experimentalFeatures")).and_then(|e| e.get("zoomPlatform")).is_some_and(js_truthy);
 
+        let gog_library_checked_at = gog.timestamp.as_ref().and_then(|t| t.get("games")).and_then(Value::as_str).map(str::to_owned);
         let mut gog_games = cache_list(gog, "games");
         apply_installed(&mut gog_games, std::mem::take(&mut gog_installed.installed));
         let mut zoom_games = Vec::new();
@@ -858,6 +860,7 @@ impl Library {
             settings,
             age_order,
             steam_owned: owned,
+            gog_library_checked_at,
             index,
             files,
             stamp,
@@ -868,6 +871,20 @@ impl Library {
     /// shares, arbitrary metadata IDs and title similarity are not ownership.
     pub fn owned_steam_product(&self, app_id: &str) -> Option<&crate::steam_owned::SteamOwnedGame> {
         self.steam_owned.known().then(|| self.steam_owned.get(app_id)).flatten()
+    }
+
+    /// Read-only evidence for experimental Discover. This does not assert a
+    /// permanent Steam license: the client also reports temporary access.
+    pub fn steam_library_checked_at(&self) -> Option<&str> {
+        self.steam_owned.updated_at.as_deref()
+    }
+
+    pub fn steam_shared_product(&self, app_id: &str) -> bool {
+        self.steam_owned.family.iter().any(|g| g.app_id == app_id)
+    }
+
+    pub fn gog_library_checked_at(&self) -> Option<&str> {
+        self.gog_library_checked_at.as_deref()
     }
 
     /// A game by its `runner_appName` key.

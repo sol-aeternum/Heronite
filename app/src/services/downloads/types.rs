@@ -119,6 +119,9 @@ pub struct StoreState {
     pub logging_in: bool,
     /// Last problem of login / refresh, for the store's page.
     pub last_error: Option<String>,
+    /// Last successful normal account library refresh in this process.
+    pub library_verified_at: Option<std::time::SystemTime>,
+    pub(super) account_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

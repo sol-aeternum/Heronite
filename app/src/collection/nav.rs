@@ -1278,7 +1278,7 @@ impl CollectionView {
                 }
                 match product.store {
                     Store::Steam => {
-                        let owned = self.lib.as_ref().and_then(|lib| pages::discover::steam_owned(lib, &product.id));
+                        let owned = self.lib.as_ref().and_then(|lib| pages::discover::steam_owned(lib, &product.id, cx));
                         if let Some((key, installed, linked)) = owned {
                             if !installed {
                                 if let Err(err) = self.runtime.install_with_steam(&product.id) {
@@ -1295,7 +1295,15 @@ impl CollectionView {
                         }
                     }
                     Store::Gog => {
-                        if let Some(game) = self.lib.as_ref().and_then(|lib| pages::discover::gog_owned(lib, &product.id)).cloned() {
+                        if let Some(game) = self
+                            .lib
+                            .as_ref()
+                            .and_then(|lib| {
+                                pages::discover::gog_owned(lib, &product.id)
+                                    .filter(|g| g.store_installed() || pages::discover::gog_verified(lib, cx))
+                            })
+                            .cloned()
+                        {
                             self.show_game(&game.key, window, cx);
                             if game.store_installed() {
                                 self.primary_action_on(&game, cx);

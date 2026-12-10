@@ -8,7 +8,9 @@ use std::{
 };
 
 mod feeds;
+mod pricing;
 pub use feeds::*;
+pub use pricing::*;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Store {
@@ -164,8 +166,12 @@ pub struct Game {
 
 impl Game {
     pub fn url(&self) -> String {
+        self.region_url(Region::Australia)
+    }
+
+    pub fn region_url(&self, region: Region) -> String {
         if self.product.store == Store::Steam && self.product.id.parse::<u32>().is_ok() {
-            format!("https://store.steampowered.com/app/{}/?cc=au", self.product.id)
+            format!("https://store.steampowered.com/app/{}/?cc={}", self.product.id, region.country().to_ascii_lowercase())
         } else if self.product.store == Store::Gog {
             self.slug
                 .as_deref()
@@ -182,14 +188,16 @@ impl Game {
     }
 
     pub fn current_price(&self, now: u64) -> Option<&Price> {
-        self.price.as_ref().filter(|p| p.currency == "AUD" && p.fresh(now) && (self.product.store != Store::Epic || self.is_giveaway(now)))
+        self.price.as_ref().filter(|p| {
+            matches!(p.currency.as_str(), "AUD" | "USD") && p.fresh(now) && (self.product.store != Store::Epic || self.is_giveaway(now))
+        })
     }
 
     pub fn is_giveaway(&self, now: u64) -> bool {
         self.product.store == Store::Epic
             && self.giveaway.as_ref().is_some_and(|g| g.active(now))
             && self.price.as_ref().is_some_and(|p| {
-                p.currency == "AUD"
+                matches!(p.currency.as_str(), "AUD" | "USD")
                     && p.initial > 0
                     && p.final_price == 0
                     && p.discount_percent == 100
@@ -206,11 +214,20 @@ pub struct Preferences {
     pub connected_only: bool,
     pub wishlist: BTreeSet<Product>,
     pub hide_owned: bool,
+    pub region: Region,
+    pub currency: Currency,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { disabled: BTreeSet::new(), connected_only: false, wishlist: BTreeSet::new(), hide_owned: true }
+        Self {
+            disabled: BTreeSet::new(),
+            connected_only: false,
+            wishlist: BTreeSet::new(),
+            hide_owned: true,
+            region: Region::default(),
+            currency: Currency::default(),
+        }
     }
 }
 
@@ -297,6 +314,11 @@ pub fn carousel_index(index: usize, length: usize, step: isize) -> Option<usize>
     (length > 0).then(|| (index as isize + step).rem_euclid(length as isize) as usize)
 }
 
+/// A visible artwork retry cannot bypass either per-product or provider backoff.
+pub fn artwork_retry_due(now: u64, retry_at: Option<u64>, provider_retry_at: Option<u64>) -> bool {
+    retry_at.is_none_or(|t| t <= now) && provider_retry_at.is_none_or(|t| t <= now)
+}
+
 pub fn carousel_autoplay(motion_full: bool, browsing: bool, pointer_hover: bool, controller_hero_focus: bool, idle_secs: u64) -> bool {
     motion_full && browsing && !pointer_hover && !controller_hero_focus && idle_secs >= 9
 }
@@ -344,6 +366,15 @@ impl Provider for Steam {
         Store::Steam
     }
     fn search(&self, query: &str) -> Result<Vec<Game>, String> {
+        Self::search_region(query, Region::Australia)
+    }
+    fn product(&self, id: &str, now: u64) -> Result<Game, String> {
+        Self::product_region(id, now, Region::Australia)
+    }
+}
+
+impl Steam {
+    pub fn search_region(query: &str, region: Region) -> Result<Vec<Game>, String> {
         if query.trim().is_empty() || query.chars().count() > 100 {
             return Ok(Vec::new());
         }
@@ -351,7 +382,7 @@ impl Provider for Steam {
         let mut response = agent
             .get("https://store.steampowered.com/api/storesearch/")
             .query("term", query)
-            .query("cc", "au")
+            .query("cc", region.country().to_ascii_lowercase())
             .query("l", "english")
             .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
             .call()
@@ -361,30 +392,33 @@ impl Provider for Steam {
         parse_search(&body).ok_or_else(|| "No search response".into())
     }
 
-    fn product(&self, id: &str, now: u64) -> Result<Game, String> {
+    pub fn product_region(id: &str, now: u64, region: Region) -> Result<Game, String> {
         if id.parse::<u32>().is_err() {
             return Err("Invalid app ID".into());
         }
-        let body = steam_details(id)?;
-        parse_steam(&body, id, now).ok_or_else(|| "No verified base-game listing".into())
+        let body = steam_details(id, region)?;
+        parse_steam_kind(&body, id, None, now, region).ok_or_else(|| "No verified base-game listing".into())
     }
 }
 
 impl Steam {
     pub fn dlc(id: &str, parent: &Product, now: u64) -> Result<Game, String> {
+        Self::dlc_region(id, parent, now, Region::Australia)
+    }
+    pub fn dlc_region(id: &str, parent: &Product, now: u64, region: Region) -> Result<Game, String> {
         if parent.store != Store::Steam || !parent.valid() || !(Product { store: Store::Steam, id: id.into() }).valid() {
             return Err("Invalid DLC identity".into());
         }
-        parse_steam_dlc(&steam_details(id)?, id, parent, now).ok_or_else(|| "No verified DLC listing".into())
+        parse_steam_kind(&steam_details(id, region)?, id, Some(parent), now, region).ok_or_else(|| "No verified DLC listing".into())
     }
 }
 
-fn steam_details(id: &str) -> Result<serde_json::Value, String> {
+fn steam_details(id: &str, region: Region) -> Result<serde_json::Value, String> {
     let agent = http_agent(12);
     let mut response = agent
         .get("https://store.steampowered.com/api/appdetails")
         .query("appids", id)
-        .query("cc", "au")
+        .query("cc", region.country().to_ascii_lowercase())
         .query("l", "english")
         .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
         .call()
@@ -436,14 +470,14 @@ pub fn parse_search(body: &serde_json::Value) -> Option<Vec<Game>> {
 }
 
 pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
-    parse_steam_kind(body, id, None, now)
+    parse_steam_kind(body, id, None, now, Region::Australia)
 }
 
 pub fn parse_steam_dlc(body: &serde_json::Value, id: &str, parent: &Product, now: u64) -> Option<Game> {
-    parse_steam_kind(body, id, Some(parent), now)
+    parse_steam_kind(body, id, Some(parent), now, Region::Australia)
 }
 
-fn parse_steam_kind(body: &serde_json::Value, id: &str, parent: Option<&Product>, now: u64) -> Option<Game> {
+fn parse_steam_kind(body: &serde_json::Value, id: &str, parent: Option<&Product>, now: u64, region: Region) -> Option<Game> {
     let result = body.get(id)?;
     if result["success"].as_bool() != Some(true) {
         return None;
@@ -465,7 +499,7 @@ fn parse_steam_kind(body: &serde_json::Value, id: &str, parent: Option<&Product>
     let price = (|| {
         let p = &d["price_overview"];
         let currency = p["currency"].as_str()?;
-        if currency != "AUD" {
+        if currency != region.currency() {
             return None;
         }
         let initial = p["initial"].as_u64()?;
@@ -741,6 +775,7 @@ mod tests {
         assert!(!parse_steam(&raw, "620", 100).unwrap().price.unwrap().fresh(3700));
         raw["620"]["data"]["price_overview"]["currency"] = json!("USD");
         assert!(parse_steam(&raw, "620", 100).unwrap().price.is_none());
+        assert_eq!(parse_steam_kind(&raw, "620", None, 100, Region::UnitedStates).unwrap().price.unwrap().currency, "USD");
         raw["620"]["data"]["type"] = json!("dlc");
         assert!(parse_steam(&raw, "620", 100).is_none());
         raw["620"]["data"]["type"] = json!("game");
@@ -843,6 +878,14 @@ mod iteration_tests {
 
     fn product(id: &str) -> Product {
         Product { store: Store::Steam, id: id.into() }
+    }
+
+    #[test]
+    fn artwork_retry_respects_both_cooldowns() {
+        assert!(!artwork_retry_due(299, Some(300), None));
+        assert!(artwork_retry_due(300, Some(300), None));
+        assert!(!artwork_retry_due(300, Some(300), Some(360)));
+        assert!(artwork_retry_due(360, Some(300), Some(360)));
     }
 
     #[test]
