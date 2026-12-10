@@ -165,7 +165,7 @@ impl Systems {
             let name = heronite_metadata::platforms::normalize(s);
             matches!(name.as_str(), "gameboycolor" | "nintendogameboycolor")
         });
-        let game_boy = if id == Some(GBC) || (id.is_none() && color_name) {
+        let game_boy = if id == Some(GBC) || (id.is_none_or(|id| id == "custom:gameboycolor") && color_name) {
             GameBoySupport::Color
         } else if display.id == GB && ext("gb") {
             if ext("gbc") {
@@ -213,7 +213,11 @@ impl Systems {
             };
             // Imports through the combined template saved its family id for
             // both kinds of cartridge. Only this exact profile can refine it.
-            if snapshot.is_some_and(|s| s != id && !(s == GB && matches!(profile.game_boy, GameBoySupport::Combined))) {
+            if snapshot.is_some_and(|s| {
+                s != id
+                    && !(s == GB && matches!(profile.game_boy, GameBoySupport::Combined))
+                    && !(s == "custom:gameboycolor" && id == GBC && matches!(profile.game_boy, GameBoySupport::Color))
+            }) {
                 return None;
             }
             id

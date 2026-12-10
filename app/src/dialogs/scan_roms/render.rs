@@ -63,7 +63,6 @@ impl ScanRomsDialog {
             panel()
                 .gap(px(8.))
                 .child(text_field(tr!("Name"), &self.custom_name))
-                .child(text_field(tr!("System"), &self.custom_system))
                 .child(path_field(
                     "custom-exe-pick",
                     Some(tr!("Executable")),

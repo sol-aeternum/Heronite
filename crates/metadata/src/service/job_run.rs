@@ -26,7 +26,7 @@ use super::fetch::{asks_details, decide_in, found, mark_not_found, review_candid
 use super::gather::Gathered;
 use super::undo::{clear_backups, Pictures, UndoLog};
 use super::{tag_fill, MetadataService, Offline, NO_DATA};
-use crate::images::{gamedb_art_source, record_gamedb_art_source, refresh_metadata_image};
+use crate::images::{gamedb_art_source, record_gamedb_art_source, refresh_metadata_image, PreviousResolution};
 use crate::job::{FieldChange, GameOutcome, GameResult, JobKind, NoChangeReason, SkipReason, UpdateMode};
 use crate::merge::{has_field_value, read_field};
 use crate::record;
@@ -119,15 +119,20 @@ fn changed_fields(
         .collect()
 }
 
-fn old_gamedb_variant(url: &str, kind: ArtKind) -> bool {
+fn old_gamedb_bounds(url: &str, kind: ArtKind) -> Option<(u32, u32)> {
     const CDN: &str = "https://images.igdb.com/igdb/image/upload/";
-    let variant = url.strip_prefix(CDN).and_then(|p| p.split_once('/')).map(|(size, _)| size);
-    crate::gamedb::image_id_from_url(url).is_some()
-        && match kind {
-            ArtKind::Cover => variant == Some("t_cover_big_2x"),
-            ArtKind::Hero => matches!(variant, Some("t_720p" | "t_screenshot_huge")),
-            _ => false,
-        }
+    crate::gamedb::image_id_from_url(url)?;
+    let (variant, _) = url.strip_prefix(CDN)?.split_once('/')?;
+    match (kind, variant) {
+        (ArtKind::Cover, "t_cover_big_2x") => Some((528, 748)),
+        (ArtKind::Hero, "t_720p" | "t_screenshot_huge") => Some((1280, 720)),
+        (ArtKind::Cover | ArtKind::Hero, "t_1080p") => Some((1920, 1080)),
+        _ => None,
+    }
+}
+
+fn old_gamedb_variant(url: &str, kind: ArtKind) -> bool {
+    old_gamedb_bounds(url, kind).is_some()
 }
 
 fn gamedb_art_to_refresh(paths: &heronite_data::paths::DataPaths, md: &CollectionGameMetadata, kind: ArtKind) -> bool {
@@ -504,15 +509,31 @@ impl MetadataService {
                 }
             }
             let kept = old.starts_with("localart://metadata-art/");
-            let Some(next) = refresh_metadata_image(&self.paths, &self.http, runner, &game.app_name, kind, source, kept || download) else {
-                continue;
+            let previous_size = if kept {
+                self.paths
+                    .resolve_localart(old, None)
+                    .and_then(|p| crate::picture_size::file_size(&p))
+                    .map(|(w, h)| PreviousResolution::Local(w, h))
+            } else {
+                old_gamedb_bounds(old, kind).map(|(w, h)| PreviousResolution::RemoteFit(w, h))
             };
-            // Never replace an existing offline image with a web address
-            // when its higher-resolution download did not succeed.
-            if (kept || download) && !next.starts_with("localart:") {
-                failed = true;
-                continue;
-            }
+            let next = match refresh_metadata_image(
+                &self.paths,
+                &self.http,
+                runner,
+                &game.app_name,
+                kind,
+                source,
+                kept || download,
+                previous_size,
+            ) {
+                Ok(Some(next)) => next,
+                Ok(None) => continue,
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
+            };
             *kind.of_record_mut(&mut after) = Some(next);
             record_gamedb_art_source(&mut after, kind, Some(source));
             saved_any = true;

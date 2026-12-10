@@ -435,8 +435,8 @@ fn live_shape_maps_available_fields_without_invented_roles_or_ids() {
     assert_eq!(c.metadata.series.as_deref(), Some("Deus Ex"));
     assert_eq!(c.metadata.critic_score.unwrap().get(), 91.0);
     assert_eq!(c.metadata.age_ratings.len(), 1);
-    assert_eq!(c.metadata.cover_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_1080p/co123.jpg"));
-    assert_eq!(c.metadata.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_1080p/ar123.jpg"));
+    assert_eq!(c.metadata.cover_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_original/co123.jpg"));
+    assert_eq!(c.metadata.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_original/ar123.jpg"));
     assert_eq!(c.hit().thumb_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_cover_small/co123.jpg"));
     assert_eq!(c.metadata.websites, ["https://www.igdb.com/games/deus-ex"]);
     assert!(c.metadata.steam_app_id.is_none() && c.metadata.igdb_id.is_none() && c.metadata.igdb_slug.is_none());
@@ -466,7 +466,7 @@ fn artwork_uses_validated_ids_and_full_screenshot_as_hero_fallback() {
     let candidate = parse(value.clone()).candidate("owned", "steam", MatchedBy::SteamId, &Platforms::new());
     assert!(candidate.metadata.cover_url.is_none());
     assert!(candidate.hit().thumb_url.is_none());
-    assert_eq!(candidate.metadata.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_1080p/sc_1-2.jpg"));
+    assert_eq!(candidate.metadata.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_original/sc_1-2.jpg"));
     value["screenshots"] = json!([]);
     let candidate = parse(value).candidate("owned", "steam", MatchedBy::SteamId, &Platforms::new());
     assert!(candidate.metadata.hero_url.is_none());

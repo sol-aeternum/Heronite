@@ -275,8 +275,8 @@ fn full_metadata_and_screenshots_without_igdb_credentials() {
     assert_eq!(md.critic_score.map(|s| s.get()), Some(77.0));
     assert_eq!(md.age_ratings.len(), 1);
     assert_eq!(md.age_ratings[0].rating, "M");
-    assert_eq!(md.cover_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_1080p/co123.jpg"));
-    assert_eq!(md.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_1080p/ar123.jpg"));
+    assert_eq!(md.cover_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_original/co123.jpg"));
+    assert_eq!(md.hero_url.as_deref(), Some("https://images.igdb.com/igdb/image/upload/t_original/ar123.jpg"));
     assert!(md.websites.iter().any(|u| u == "https://www.igdb.com/games/deus-ex"));
     assert_eq!(md.field_sources["description"], "gamedb");
     assert_eq!(md.field_sources["ageRatings"], "gamedb");
