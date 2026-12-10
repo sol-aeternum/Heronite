@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use heronite_data::cover_family::{CoverFamilies, CoverFamily};
 use heronite_data::paths::DataPaths;
-use heronite_i18n::n_;
+use heronite_i18n::{n_, Lang};
 
 use super::{candidate, BOX_REGION};
 use crate::launchbox::{index::LbGame, map as lb_map, LaunchBox};
@@ -38,7 +38,11 @@ pub(super) fn region_label(region: &str) -> &'static str {
 pub(crate) fn box_regions(d: &SourceDescriptor, ctx: &SourceContext<'_>, rom: Option<&str>) -> Vec<String> {
     let opt = d.options.iter().find(|o| o.key == BOX_REGION).expect("the LaunchBox region option");
     let chosen = crate::sources::options::option_value(ctx.paths, ctx.settings(), d, opt);
-    let preference = chosen.as_text();
+    physical_regions(chosen.as_text(), heronite_i18n::current(), rom)
+}
+
+/// Shared by the visible artwork lookup identity and the source itself.
+pub(crate) fn physical_regions(preference: &str, lang: Lang, rom: Option<&str>) -> Vec<String> {
     let region = if preference.is_empty() || preference == lb_map::AUTO_REGION {
         match rom.and_then(crate::libretro::names::single_rom_region) {
             Some("USA") => "North America",
@@ -49,7 +53,7 @@ pub(crate) fn box_regions(d: &SourceDescriptor, ctx: &SourceContext<'_>, rom: Op
     } else {
         preference
     };
-    lb_map::region_order(region, heronite_i18n::current())
+    lb_map::region_order(region, lang)
 }
 
 /// The LaunchBox Games Database, from its local index ([`launchbox`]).

@@ -10,13 +10,16 @@ const MAX_PENDING: usize = 4;
 const MAX_ENTRIES: usize = 24;
 const MAX_BYTES: usize = 24 << 20;
 // A previously missing download or an externally edited original is retried
-// while visible. Library reloads and changes of source invalidate immediately.
+// while visible. Source stamps and explicit changes trigger revalidation.
 const RECHECK: Duration = Duration::from_secs(120);
 
 struct Entry {
     id: SharedString,
     game: SharedString,
     checked: Instant,
+    input: u64,
+    allow_downloads: bool,
+    dirty: bool,
     generation: u64,
     active: Arc<AtomicBool>,
 }
@@ -64,17 +67,19 @@ fn stamp(source: &ImageRef, opts: &Opts) -> Option<String> {
 }
 
 impl Watch {
-    fn changed(&self, opts: &Opts) -> bool {
+    fn changed(&self, opts: &Opts) -> Option<bool> {
         let mut changed = false;
+        let mut foreground = false;
         for (i, (source, old)) in self.sources.iter().enumerate() {
             if stamp(source, opts) != *old {
                 changed = true;
                 if i < self.logo_count {
+                    foreground = true;
                     discard_url_thumb(source, self.variant, self.size, opts);
                 }
             }
         }
-        changed
+        changed.then_some(foreground)
     }
 }
 
@@ -127,10 +132,9 @@ fn run(rx: Receiver<Job>, mut opts: Opts, tx: UnboundedSender<Loaded>) {
         watches.retain(|watch| watch.active.load(Ordering::Acquire));
         if Instant::now() >= next {
             watches.retain(|watch| {
-                if !watch.changed(&opts) {
-                    return true;
-                }
-                let _ = tx.unbounded_send(Loaded::PhysicalSourcesChanged { id: watch.id.clone(), generation: watch.generation });
+                let Some(foreground) = watch.changed(&opts) else { return true };
+                let _ =
+                    tx.unbounded_send(Loaded::PhysicalSourcesChanged { id: watch.id.clone(), generation: watch.generation, foreground });
                 false
             });
             next = Instant::now() + POLL;
@@ -153,7 +157,7 @@ fn run(rx: Receiver<Job>, mut opts: Opts, tx: UnboundedSender<Loaded>) {
         let logo_count = job.sources.len();
         let mut sources: Vec<_> = job.sources.iter().chain(&job.media).map(|source| (source.clone(), stamp(source, &opts))).collect();
         if foreground_changed(&job, &opts) {
-            let _ = tx.unbounded_send(Loaded::PhysicalSourcesChanged { id: job.id, generation: job.generation });
+            let _ = tx.unbounded_send(Loaded::PhysicalSourcesChanged { id: job.id, generation: job.generation, foreground: true });
             continue;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -216,28 +220,43 @@ impl ImageStore {
     pub(crate) fn physical_logo(
         &mut self,
         game: &SharedString,
-        logo: &Arc<RenderImage>,
+        lookup: &impl Hash,
+        logo: Option<&Arc<RenderImage>>,
         sources: &[ImageRef],
-        media: &[ImageRef],
+        media: Option<&[ImageRef]>,
         (source_size, size): ((u32, u32), (u32, u32)),
         variant: Variant,
         allow_downloads: bool,
     ) -> Option<Arc<RenderImage>> {
-        if media.is_empty() {
-            return None;
-        }
+        // The slot is compatible across revalidation, but not across games,
+        // match/region changes, foreground source chains, sizes or theme ink.
         let mut hash = DefaultHasher::new();
-        (logo.id, sources, media, size, variant, allow_downloads).hash(&mut hash);
+        (lookup, sources, source_size, size, variant).hash(&mut hash);
         let id: SharedString = format!("l:{game}:physical:{:016x}", hash.finish()).into();
         let now = Instant::now();
-        let ready = self.ready_image(&id);
-        if self.pending.contains_key(&id) {
-            return ready;
+        if media.is_some_and(<[ImageRef]>::is_empty) {
+            return None;
         }
+        let ready = self.ready_image(&id);
+        let (Some(logo), Some(media)) = (logo, media) else { return ready };
+        let mut hash = DefaultHasher::new();
+        (logo.id, media).hash(&mut hash);
+        let input = hash.finish();
         let position = self.physical.entries.iter().position(|entry| entry.id == id);
         if let Some(position) = position {
-            let entry = self.physical.entries.remove(position).unwrap();
-            let current = ready.is_some() || (now.duration_since(entry.checked) < RECHECK && self.failed.contains(&id));
+            let mut entry = self.physical.entries.remove(position).unwrap();
+            // Recovery can make a higher-ranked candidate downloadable.
+            // Losing the connection does not invalidate ready pixels.
+            let same = !entry.dirty && entry.input == input && (!allow_downloads || entry.allow_downloads);
+            let current = same
+                && (self.pending.contains_key(&id)
+                    || ready.is_some()
+                    || (now.duration_since(entry.checked) < RECHECK && self.failed.contains(&id)));
+            if !same {
+                entry.active.store(false, Ordering::Release);
+                entry.dirty = true;
+                self.pending.remove(&id);
+            }
             self.physical.entries.push_back(entry);
             if current {
                 return ready;
@@ -271,16 +290,38 @@ impl ImageStore {
             let evicted = self.physical.entries.remove(oldest).unwrap();
             self.remove_physical(&evicted.id);
         }
-        self.physical.entries.push_back(Entry { id: id.clone(), game: game.clone(), checked: now, generation, active });
+        self.physical.entries.push_back(Entry {
+            id: id.clone(),
+            game: game.clone(),
+            checked: now,
+            input,
+            allow_downloads,
+            dirty: false,
+            generation,
+            active,
+        });
         self.next_gen = generation;
         self.failed.remove(&id);
         self.pending.insert(id, generation);
         ready
     }
 
-    pub(super) fn physical_sources_changed(&mut self, id: &SharedString, generation: u64) {
-        if let Some(entry) = self.physical.entries.iter().find(|entry| entry.id == *id && entry.generation == generation) {
-            self.invalidate(&[format!("l:{}:", entry.game)]);
+    pub(super) fn physical_sources_changed(&mut self, id: &SharedString, generation: u64, foreground: bool) {
+        if let Some(entry) =
+            self.physical.entries.iter_mut().find(|entry| entry.id == *id && entry.generation == generation && !entry.dirty)
+        {
+            // Keep the last ready composite while fresh foreground pixels
+            // load. Cancel the old generation, including any late result.
+            entry.dirty = true;
+            entry.active.store(false, Ordering::Release);
+            self.pending.remove(id);
+            self.failed.remove(id);
+            if foreground {
+                let game = entry.game.clone();
+                let prefix = format!("l:{game}:");
+                let physical = format!("{prefix}physical:");
+                self.invalidate_matching(|key| key.starts_with(&prefix) && !key.starts_with(&physical));
+            }
         }
     }
 
@@ -291,21 +332,30 @@ impl ImageStore {
         self.pending.remove(id);
     }
 
+    /// A source database refresh invalidates in-flight candidate compositions,
+    /// but leaves ready art and its source watches until the new lookup settles.
+    pub(crate) fn revalidate_physical_logos(&mut self) {
+        for entry in &mut self.physical.entries {
+            if self.pending.remove(&entry.id).is_some() || self.failed.remove(&entry.id) {
+                entry.active.store(false, Ordering::Release);
+                entry.dirty = true;
+            }
+        }
+    }
+
     pub(crate) fn clear_physical_logos(&mut self) {
         while let Some(entry) = self.physical.entries.pop_front() {
             self.remove_physical(&entry.id);
         }
     }
 
-    /// Re-read originals for recently enhanced slots after library refresh.
-    /// A manual file or cached disc can have new bytes at the same path.
-    pub(super) fn refresh_physical_logos(&mut self) {
-        if self.physical.entries.is_empty() {
-            return;
+    /// Remove only derived art of a game whose lookup is no longer valid.
+    pub(crate) fn clear_physical_game(&mut self, game: &str) {
+        let ids: Vec<_> = self.physical.entries.iter().filter(|entry| entry.game.as_ref() == game).map(|entry| entry.id.clone()).collect();
+        self.physical.entries.retain(|entry| entry.game.as_ref() != game);
+        for id in ids {
+            self.remove_physical(&id);
         }
-        let prefixes: Vec<_> = self.physical.entries.iter().map(|entry| format!("l:{}:", entry.game)).collect();
-        self.clear_physical_logos();
-        self.invalidate(&prefixes);
     }
 
     pub(super) fn bound_physical_textures(&mut self) {
@@ -370,16 +420,25 @@ mod tests {
         let ordinary: SharedString = "l:sideload_test:180x64".into();
         let variant = Variant::Fit { ink: None };
         let mut before = Vec::new();
+        let mut previous: Option<Arc<RenderImage>> = None;
         for step in 0..5 {
-            assert!(store.get_or_request(&ordinary, || chain.clone(), 180, 64, variant, 1).is_none());
-            store.on_loaded(event(&mut rx));
+            if step != 1 {
+                assert!(store.get_or_request(&ordinary, || chain.clone(), 180, 64, variant, 1).is_none());
+                store.on_loaded(event(&mut rx));
+            }
             let logo = store.get_or_request(&ordinary, || panic!("already ready"), 180, 64, variant, 1).unwrap();
-            assert!(store.physical_logo(&key, &logo, &chain, &media, ((180, 64), (180, 64)), variant, false).is_none());
+            let retained = store.physical_logo(&key, &(), Some(&logo), &chain, Some(&media), ((180, 64), (180, 64)), variant, false);
+            match &previous {
+                Some(previous) => assert!(Arc::ptr_eq(&retained.unwrap(), previous)),
+                None => assert!(retained.is_none()),
+            }
             store.on_loaded(event(&mut rx));
-            let composite = store.physical_logo(&key, &logo, &chain, &media, ((180, 64), (180, 64)), variant, false).unwrap();
+            let composite =
+                store.physical_logo(&key, &(), Some(&logo), &chain, Some(&media), ((180, 64), (180, 64)), variant, false).unwrap();
             let pixels = composite.as_bytes(0).unwrap();
             assert_ne!(before, pixels);
             before = pixels.to_vec();
+            previous = Some(composite.clone());
             match step {
                 0 => save_disc(48),                                 // same URL and cached filename
                 1 => save_logo(&logo_path, 80, [20, 30, 180, 255]), // warm legacy URL thumb
@@ -396,8 +455,100 @@ mod tests {
             let changed = event(&mut rx);
             assert!(matches!(changed, Loaded::PhysicalSourcesChanged { .. }));
             store.on_loaded(changed);
-            assert!(store.ready.is_empty() && store.physical.entries.is_empty());
+            assert_eq!(store.ready_image(&ordinary).is_none(), step != 0);
+            let retained = store.physical_logo(&key, &(), None, &chain, Some(&media), ((180, 64), (180, 64)), variant, false).unwrap();
+            assert!(Arc::ptr_eq(&retained, &composite), "keep the ready composite while the foreground reloads");
         }
+    }
+
+    #[test]
+    fn replacement_candidates_swap_atomically_and_incompatible_slots_never_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut rx) = ImageStore::new(dir.path().join("downloads"), &AppPaths::for_data(&DataPaths::at(dir.path())));
+        let logo = Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(RgbaImage::from_pixel(128, 48, Rgba([20, 40, 200, 255])))]));
+        let media = |name, rgb: [u8; 3]| {
+            let file = dir.path().join(name);
+            RgbaImage::from_fn(64, 64, |x, y| Rgba([rgb[0], rgb[1], rgb[2], if x > 1 && y > 1 { 255 } else { 0 }])).save(&file).unwrap();
+            [ImageRef::File(file)]
+        };
+        let old = media("old.png", [0, 255, 0]);
+        let new = media("new.png", [255, 0, 0]);
+        let key = "sideload_a".into();
+        let size = ((300, 100), (300, 100));
+        let variant = Variant::Fit { ink: None };
+        assert!(store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, false).is_none());
+        store.on_loaded(event(&mut rx));
+        let ready = store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, false).unwrap();
+        // Online recovery can reveal a preferred candidate. It retains
+        // the existing picture while checking, and losing network is harmless.
+        assert!(Arc::ptr_eq(&ready, &store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, true).unwrap()));
+        store.on_loaded(event(&mut rx));
+        let ready = store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, false).unwrap();
+        assert!(store.pending.is_empty());
+        assert!(Arc::ptr_eq(&ready, &store.physical_logo(&key, &1, Some(&logo), &[], None, size, variant, false).unwrap()));
+        let pending = store.physical_logo(&key, &1, Some(&logo), &[], Some(&new), size, variant, false).unwrap();
+        assert!(Arc::ptr_eq(&ready, &pending));
+        assert!(store.physical_logo(&"sideload_b".into(), &1, None, &[], Some(&new), size, variant, false).is_none());
+        assert!(store.physical_logo(&key, &2, None, &[], Some(&new), size, variant, false).is_none());
+        let new_foreground = [ImageRef::File(dir.path().join("new-foreground.png"))];
+        assert!(store.physical_logo(&key, &1, None, &new_foreground, None, size, variant, false).is_none());
+        store.on_loaded(event(&mut rx));
+        let replacement = store.physical_logo(&key, &1, Some(&logo), &[], Some(&new), size, variant, false).unwrap();
+        assert_ne!(replacement.as_bytes(0), ready.as_bytes(0));
+
+        // An explicit invalidation (changed match, source database, or switch
+        // off) drops the texture and rejects results from cancelled jobs.
+        store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, false);
+        let stale = event(&mut rx);
+        store.revalidate_physical_logos();
+        store.on_loaded(stale);
+        let retained = store.physical_logo(&key, &1, None, &[], None, size, variant, false).unwrap();
+        assert!(Arc::ptr_eq(&retained, &replacement));
+        store.physical_logo(&key, &1, Some(&logo), &[], Some(&old), size, variant, false);
+        let stale = event(&mut rx);
+        store.clear_physical_game(&key);
+        store.on_loaded(stale);
+        assert!(store.physical_logo(&key, &1, None, &[], Some(&old), size, variant, false).is_none());
+        assert!(store.pending.is_empty() && store.ready.is_empty());
+    }
+
+    #[test]
+    fn offline_missing_media_retries_on_recovery_without_scraper_driven_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut rx) = ImageStore::new(dir.path().join("downloads"), &AppPaths::for_data(&DataPaths::at(dir.path())));
+        let logo = Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(RgbaImage::from_pixel(128, 48, Rgba([20, 40, 200, 255])))]));
+        let file = dir.path().join("missing.png");
+        let media = [ImageRef::File(file.clone())];
+        let key = "sideload_offline".into();
+        let size = ((180, 64), (180, 64));
+        let variant = Variant::Fit { ink: None };
+        assert!(store.physical_logo(&key, &(), Some(&logo), &[], Some(&media), size, variant, false).is_none());
+        store.on_loaded(event(&mut rx));
+        assert_eq!(store.failed.len(), 1);
+        for _ in 0..25 {
+            store.clear_failed();
+            assert!(store.physical_logo(&key, &(), Some(&logo), &[], Some(&media), size, variant, false).is_none());
+            assert!(store.pending.is_empty());
+        }
+
+        // Network recovery makes the miss eligible for immediate retry.
+        store.physical_logo(&key, &(), Some(&logo), &[], Some(&media), size, variant, true);
+        assert_eq!(store.pending.len(), 1);
+        store.on_loaded(event(&mut rx));
+        assert_eq!(store.failed.len(), 1);
+
+        // A local original can also become available while still offline.
+        RgbaImage::from_fn(40, 40, |x, y| Rgba([0, 255, 0, if x > 0 && y > 0 { 255 } else { 0 }])).save(&file).unwrap();
+        let changed = event(&mut rx);
+        assert!(matches!(changed, Loaded::PhysicalSourcesChanged { foreground: false, .. }));
+        store.on_loaded(changed);
+        assert!(store.physical_logo(&key, &(), Some(&logo), &[], Some(&media), size, variant, false).is_none());
+        store.on_loaded(event(&mut rx));
+        assert!(store.physical_logo(&key, &(), Some(&logo), &[], Some(&media), size, variant, false).is_some());
+
+        // Feature disablement cancels the active watch and removes the texture.
+        store.clear_physical_logos();
+        assert!(store.ready.is_empty() && store.pending.is_empty() && store.physical.entries.is_empty());
     }
 
     #[test]
@@ -423,7 +574,7 @@ mod tests {
         let media = [ImageRef::File(media_path)];
         let key = "sideload_test".into();
         let sizes = ((180, 64), (120, 64));
-        assert!(store.physical_logo(&key, &old, &chain, &media, sizes, variant, false).is_none());
+        assert!(store.physical_logo(&key, &(), Some(&old), &chain, Some(&media), sizes, variant, false).is_none());
         let changed = event(&mut rx);
         assert!(matches!(changed, Loaded::PhysicalSourcesChanged { .. }));
         store.on_loaded(changed);
@@ -452,7 +603,7 @@ mod tests {
         for i in 0..10_000 {
             let key = format!("sideload_{i}").into();
             let media = if i % 3 == 0 { &missing } else { &artwork };
-            store.physical_logo(&key, &logo, &[], media, ((300, 100), (300, 100)), Variant::Fit { ink: None }, false);
+            store.physical_logo(&key, &(), Some(&logo), &[], Some(media), ((300, 100), (300, 100)), Variant::Fit { ink: None }, false);
             peak_pending = peak_pending.max(store.pending.len());
             if i % 50 == 49 {
                 submitted += store.pending.len();

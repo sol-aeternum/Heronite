@@ -58,7 +58,7 @@ impl CollectionView {
                 this.dialog_sub = None;
                 this.open_sources(request.clone(), window, cx);
             }
-            HubEvent::SourceDownloaded => this.forget_physical_media(),
+            HubEvent::SourceDownloaded => this.refresh_physical_media(),
             HubEvent::ExtensionsChanged => {}
         })
         .detach();
