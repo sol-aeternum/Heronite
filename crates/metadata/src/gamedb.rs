@@ -306,7 +306,10 @@ fn match_path(ctx: &SourceContext<'_>, key: &MatchKey, own: Option<OwnId>) -> Pa
         let hash = key.identity.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
         format!("pc-{hash:016x}")
     });
-    root(ctx).join("matches-v1").join(format!("{name}.json"))
+    // Old native decisions may have been derived from an incomplete index.
+    // Revalidate once without deleting detail/title caches or non-native matches.
+    let dir = if own.is_some() { "matches-v2" } else { "matches-v1" };
+    root(ctx).join(dir).join(format!("{name}.json"))
 }
 
 fn detail_path(ctx: &SourceContext<'_>, id: u64) -> PathBuf {
