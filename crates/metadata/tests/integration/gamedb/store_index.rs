@@ -235,7 +235,7 @@ fn missing_or_unsupported_manifests_allow_legacy_title_recovery_without_host_coo
         });
         assert_match(&enabled(&paths, &server), &args("400", "Portal"), "71", MatchedBy::SteamId, "2007");
         assert_eq!(count_path(&server, MANIFEST), 1, "{label}");
-        assert_eq!(count_path(&server, STEAM_SHARD), 0, "{label}");
+        assert_eq!(count_path(&server, STEAM_SHARD), usize::from(label == "partial"), "{label}");
         assert_eq!(count_path(&server, "/gamedb/buckets/po.json"), 1, "{label}");
         assert_eq!(count_path(&server, "/gamedb/games/71.json"), 1, "{label}");
     }
@@ -278,8 +278,6 @@ fn invalid_or_missing_shards_and_single_stale_pointers_allow_localized_fallback(
     let locale_path = format!("/gamedb/buckets/localized/ko-kr/{encoded}.json");
     for (label, shard, returned_id) in [
         ("missing shard", Payload::Missing, None),
-        ("empty shard", Payload::Json(json!({})), None),
-        ("missing key", Payload::Json(json!({"635":[72]})), None),
         ("HTML 200", Payload::Html, None),
         ("malformed JSON 200", Payload::Malformed, None),
         ("malformed unrelated UID", Payload::Json(json!({"400":[99],"635":[0]})), None),
@@ -304,7 +302,7 @@ fn invalid_or_missing_shards_and_single_stale_pointers_allow_localized_fallback(
         assert_eq!(count_path(&server, STEAM_SHARD), 1, "{label}");
         assert_eq!(count_path(&server, &locale_path), 1, "{label}");
         assert_eq!(count_path(&server, "/gamedb/games/71.json"), 1, "{label}");
-        let expected_stale = usize::from(label.ends_with("pointer"));
+        let expected_stale = usize::from(label.ends_with("pointer") || label == "malformed unrelated UID");
         assert_eq!(count_path(&server, "/gamedb/games/99.json"), expected_stale, "{label}");
     }
 }

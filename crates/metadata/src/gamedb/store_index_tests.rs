@@ -3,7 +3,6 @@ use super::*;
 use crate::http::{Endpoints, Http};
 use heronite_data::paths::DataPaths;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
@@ -21,14 +20,8 @@ fn manifest() -> Value {
 }
 
 pub(super) fn empty_index(ctx: &SourceContext<'_>, own: OwnId) {
-    let path = root(ctx).join("store-index/v1");
-    save(&path.join("manifest.json"), &manifest());
-    let (store, uid) = match own {
-        OwnId::Steam(uid) => ("steam", uid.to_string()),
-        OwnId::Gog(uid) => ("gog", uid.to_string()),
-    };
-    let shard = Sha256::digest(uid.as_bytes())[0];
-    save(&path.join(store).join(format!("{shard:02x}.json")), &json!({}));
+    let _ = own;
+    save(&root(ctx).join("store-index/manifest.json"), &Option::<serde_json::Value>::None);
 }
 
 fn owned(title: &str, uid: u32) -> SourceGame {
@@ -96,7 +89,7 @@ fn index_retry_after_allows_cached_native_fallback_but_never_persists_a_partial_
     empty_buckets(&ctx, &game.title);
     seed_bucket(&ctx, "po", &[(10, game.title.clone())]);
     seed_game(&ctx, 10, &game.title, true, None);
-    save(&root(&ctx).join("store-index/v1/steam/26.json"), &json!({"400": [71]}));
+    save(&root(&ctx).join("store-index/steam/26.json"), &json!({"400": [71]}));
     seed_game(&ctx, 71, "Renamed Portal", true, Some(400));
 
     let mut gate = Gate::default();
@@ -146,13 +139,13 @@ fn a_known_verified_id_and_a_replayed_match_do_not_require_discovery() {
     assert_eq!((row.id, how), (71, MatchedBy::SteamId));
 
     game.igdb_id = None;
-    save(&root(&ctx).join("store-index/v1/manifest.json"), &manifest());
-    let shard = root(&ctx).join("store-index/v1/steam/26.json");
+    save(&root(&ctx).join("store-index/manifest.json"), &manifest());
+    let shard = root(&ctx).join("store-index/steam/26.json");
     save(&shard, &json!({"400": [71]}));
     let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
     assert_eq!((row.id, how), (71, MatchedBy::SteamId));
     std::fs::remove_file(&shard).unwrap();
-    std::fs::remove_file(root(&ctx).join("store-index/v1/manifest.json")).unwrap();
+    std::fs::remove_file(root(&ctx).join("store-index/manifest.json")).unwrap();
 
     // With discovery caches gone, a restarted gate replays the verified
     // match from its thirty-day detail and decision cache.
