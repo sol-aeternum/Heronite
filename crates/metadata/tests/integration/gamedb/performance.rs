@@ -104,7 +104,7 @@ fn fixtures() -> Routes {
 
     // Path vectors are frozen, not computed by the code under test.
     // 400 and 635 share a shard; 400 also exists in the other store.
-    // 123456 is deliberately omitted to exercise localized fallback.
+    // 123456's shard is deliberately malformed to exercise localized fallback.
     insert(
         "/store-index/v1/manifest.json",
         json!({
@@ -116,7 +116,7 @@ fn fixtures() -> Routes {
         ("steam", "26", json!({"400":[101], "635":[102]})),
         ("steam", "0b", json!({"39":[103]})),
         ("steam", "bd", json!({"900":[107,106,106]})),
-        ("steam", "8d", json!({})),
+        ("steam", "8d", json!({"1":[108]})), // UID 1 belongs to 6b, not 8d.
         ("steam", "c1", json!({})),
         ("steam", "41", json!({})),
         ("steam", "88", json!({"9999":[110,111]})),

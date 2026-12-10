@@ -29,6 +29,7 @@ use crate::types::{Lookup, MatchedBy, MetadataApplyArgs, MetadataCandidate, Sour
 use crate::util::{normalize_title, score_title, MIN_MATCH_SCORE};
 pub(crate) use model::{image_id_from_url, OwnId};
 use model::{Game, Platforms};
+use store_index::Indexed;
 
 pub(crate) const ID: &str = "gamedb";
 const MAX_CANDIDATES: usize = 8;
@@ -305,7 +306,10 @@ fn match_path(ctx: &SourceContext<'_>, key: &MatchKey, own: Option<OwnId>) -> Pa
         let hash = key.identity.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
         format!("pc-{hash:016x}")
     });
-    root(ctx).join("matches-v1").join(format!("{name}.json"))
+    // Old native decisions may have been derived from an incomplete index.
+    // Revalidate once without deleting detail/title caches or non-native matches.
+    let dir = if own.is_some() { "matches-v2" } else { "matches-v1" };
+    root(ctx).join(dir).join(format!("{name}.json"))
 }
 
 fn detail_path(ctx: &SourceContext<'_>, id: u64) -> PathBuf {
@@ -328,7 +332,6 @@ struct Gate {
     next: Option<Instant>,
     blocked: Option<Instant>,
     title_cache: bucket_cache::BucketCache,
-    store_index: store_index::StoreIndex,
 }
 
 enum Recovery {
@@ -396,7 +399,8 @@ impl Gate {
                     }
                 } else {
                     let error = response.error();
-                    if optional && !crate::http::is_busy(&error) {
+                    if optional && error.downcast_ref::<crate::http::Refused>().is_some_and(|r| r.status != 429 && r.retry_after.is_none())
+                    {
                         log::debug!("GameDB optional discovery route: {error:#}");
                         Ok(None)
                     } else {
@@ -773,12 +777,13 @@ impl Gate {
             }
         }
         let mut index_error = None;
+        let mut unindexed = false;
         if let Some(own) = own {
-            use store_index::Candidates;
-            match self.index_candidates(ctx, own) {
-                Ok(Candidates::Missing) => {}
-                Ok(Candidates::Invalid) => bail!("GameDB store index has an incomplete candidate set"),
-                Ok(Candidates::Ids(ids)) => {
+            match self.indexed(ctx, own) {
+                Ok(Indexed::Unknown) => {}
+                Ok(Indexed::Absent) => unindexed = true,
+                Ok(Indexed::Invalid) => bail!("GameDB store index has an incomplete candidate set"),
+                Ok(Indexed::Ids(ids)) => {
                     let singleton = ids.len() == 1;
                     match self.verify_index(ctx, own, ids) {
                         Ok(Recovery::Found(row)) => return Ok(Some((*row, own.matched_by()))),
@@ -794,7 +799,7 @@ impl Gate {
         // A throttled optional route may still have an independent answer
         // in the existing discovery/detail caches. Never persist a weak
         // result or a miss when the native discovery was interrupted.
-        let result = self.resolve_titles(ctx, game, own, steam_title, language, rows)?;
+        let result = self.resolve_titles(ctx, game, own, steam_title, language, (rows, unindexed))?;
         if let Some(error) = index_error {
             if !result.as_ref().is_some_and(|(_, how)| own.is_some_and(|own| *how == own.matched_by()) || *how == MatchedBy::SourceId) {
                 return Err(error);
@@ -810,8 +815,9 @@ impl Gate {
         own: Option<OwnId>,
         steam_title: Option<&str>,
         language: &str,
-        mut rows: Vec<Game>,
+        (mut rows, unindexed): (Vec<Game>, bool),
     ) -> Result<Option<(Game, MatchedBy)>> {
+        let own_recovery = own.filter(|_| !unindexed);
         let title = normalize_title(&game.title);
         if title.is_empty() {
             return Ok(
@@ -840,7 +846,7 @@ impl Gate {
                 seen.insert(id);
                 rows.push(row);
             }
-        } else if let Some(own) = own {
+        } else if let Some(own) = own_recovery {
             // A crowded catalogue title such as DOOM can exceed the usual
             // eight candidates even before aliases. Retry the full literal
             // normalized-title set up to a hard cap; unlike the ordinary
@@ -851,7 +857,7 @@ impl Gate {
                 Recovery::Ambiguous => return Ok(None),
             }
         }
-        if let Some(own) = own {
+        if let Some(own) = own_recovery {
             // Strict native-ID candidates, including duplicates, decide
             // before widening. Related rows must never become title guesses.
             if !rows.iter().any(|row| own.matches(row)) {

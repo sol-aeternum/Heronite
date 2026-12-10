@@ -294,11 +294,11 @@ fn utc_date(timestamp: i64) -> Option<NaiveDate> {
 
 impl Game {
     pub(super) fn artwork_urls(&self) -> (Option<String>, Option<String>) {
-        // IGDB's 1080p variant fits within 1920×1080 without cropping the
-        // source aspect ratio (unlike screenshot_huge). Search hits and
-        // gallery thumbnails use their own small variants.
-        let cover = self.cover.as_ref().and_then(|i| i.url("1080p"));
-        let hero = self.artworks.iter().find_map(|i| i.url("1080p")).or_else(|| self.screenshots.iter().find_map(|i| i.url("1080p")));
+        // Only the original has the source's actual detail: IGDB's 1080p
+        // variant can upscale even a 128px original. Downloads are bounded
+        // separately; search and gallery thumbnails retain their small variants.
+        let cover = self.cover.as_ref().and_then(|i| i.url("original"));
+        let hero = self.artworks.iter().find_map(|i| i.url("original")).or_else(|| self.screenshots.iter().find_map(|i| i.url("original")));
         (cover, hero)
     }
 

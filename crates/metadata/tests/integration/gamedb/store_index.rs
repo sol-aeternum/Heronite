@@ -174,7 +174,7 @@ fn partial_or_over_limit_candidate_sets_never_select_titles_or_poison_match_cach
         let p = svc.preview_game_metadata(&args("400", "Portal")).unwrap();
         assert!(p.candidates.is_empty() && p.proposed.release_date.is_none(), "{label}");
         assert_eq!(p.sources.iter().find(|s| s.source == "gamedb").unwrap().answer, SourceAnswer::Unreachable, "{label}");
-        assert!(!paths.source_cache_dir("gamedb").join("v1/matches-v1/steam-400.json").exists(), "{label}");
+        assert!(!paths.source_cache_dir("gamedb").join("v1/matches-v2/steam-400.json").exists(), "{label}");
         assert_eq!(server.count(|r| r.path().starts_with("/gamedb/games/")), expected_details, "{label}");
         assert_eq!(count_path(&server, MANIFEST), 1, "{label}");
         assert_eq!(count_path(&server, STEAM_SHARD), 1, "{label}");
@@ -186,6 +186,7 @@ enum Payload {
     Json(serde_json::Value),
     Html,
     Malformed,
+    Raw(&'static str),
 }
 
 impl Payload {
@@ -195,12 +196,12 @@ impl Payload {
             Self::Json(value) => Resp::json(value),
             Self::Html => Resp::html("<html>GameDB route unavailable</html>"),
             Self::Malformed => Resp::raw_json("{broken".into()),
+            Self::Raw(raw) => Resp::raw_json((*raw).into()),
         }
     }
 }
 
-#[test]
-fn missing_or_unsupported_manifests_allow_legacy_title_recovery_without_host_cooldown() {
+fn invalid_manifests() -> Vec<(&'static str, Payload)> {
     let mut partial = manifest();
     partial["partial"] = json!(true);
     let mut unknown = manifest();
@@ -214,9 +215,24 @@ fn missing_or_unsupported_manifests_allow_legacy_title_recovery_without_host_coo
     let mut wrong_source = manifest();
     wrong_source["stores"]["steam"]["external_game_source_id"] = json!(5);
 
-    for (label, payload) in [
+    let mut no_partial = manifest();
+    no_partial.as_object_mut().unwrap().remove("partial");
+    let mut no_stores = manifest();
+    no_stores.as_object_mut().unwrap().remove("stores");
+    let mut empty_stores = manifest();
+    empty_stores["stores"] = json!({});
+    let mut missing_store = manifest();
+    missing_store["stores"].as_object_mut().unwrap().remove("steam");
+    let mut malformed_store = manifest();
+    malformed_store["stores"]["steam"] = json!({"external_game_source_id":1,"uid_count":"100"});
+    vec![
         ("missing", Payload::Missing),
         ("partial", Payload::Json(partial)),
+        ("missing partial", Payload::Json(no_partial)),
+        ("missing stores", Payload::Json(no_stores)),
+        ("empty stores", Payload::Json(empty_stores)),
+        ("missing requested store", Payload::Json(missing_store)),
+        ("malformed requested store", Payload::Json(malformed_store)),
         ("unknown version", Payload::Json(unknown)),
         ("wrong shard count", Payload::Json(wrong_shards)),
         ("wrong hash algorithm", Payload::Json(wrong_algo)),
@@ -224,20 +240,65 @@ fn missing_or_unsupported_manifests_allow_legacy_title_recovery_without_host_coo
         ("wrong source", Payload::Json(wrong_source)),
         ("HTML 200", Payload::Html),
         ("malformed JSON 200", Payload::Malformed),
-    ] {
+    ]
+}
+
+#[test]
+fn missing_or_unsupported_manifests_allow_legacy_title_recovery_without_host_cooldown() {
+    let encoded: String = url::form_urlencoded::byte_serialize("포털".as_bytes()).collect();
+    let locale_path = format!("/gamedb/buckets/localized/ko-kr/{encoded}.json");
+    for (label, payload) in invalid_manifests() {
         let dir = tempfile::tempdir().unwrap();
         let paths = DataPaths::at(dir.path());
+        let expected = locale_path.clone();
         let server = Server::start(move |req| match req.path() {
             MANIFEST => payload.response(),
+            // A seemingly verified singleton must not be used under an
+            // incomplete manifest, even if the detail lists this native ID.
+            STEAM_SHARD => Resp::json(json!({"400":[99]})),
+            "/gamedb/games/99.json" => native_game(99, "Different catalogue entry", "400", 2023),
             "/gamedb/buckets/po.json" => Resp::json(json!({"71":{"name":"Portal"}})),
+            path if path == expected => Resp::json(json!({"71":{"name":"포털"}})),
             "/gamedb/games/71.json" => native_game(71, "Portal", "400", 2007),
             _ => respond(req),
         });
-        assert_match(&enabled(&paths, &server), &args("400", "Portal"), "71", MatchedBy::SteamId, "2007");
+        let svc = enabled(&paths, &server);
+        assert_match(&svc, &args("400", "Portal"), "71", MatchedBy::SteamId, "2007");
+        assert_match(&svc, &args("400", "포털"), "71", MatchedBy::SteamId, "2007");
+        assert_eq!(count_path(&server, &locale_path), 1, "{label}");
+        // With a divergent title, recovery must also consult the cached
+        // authoritative store title, not the unusable index.
+        json_store::write(&paths.steam_details("400", "english"), &json!({"steamAppId":"400","name":"Portal"})).unwrap();
+        assert_match(&svc, &args("400", "Renamed library label"), "71", MatchedBy::SteamId, "2007");
+        assert_eq!(count_path(&server, "/gamedb/games/99.json"), 0, "{label}");
         assert_eq!(count_path(&server, MANIFEST), 1, "{label}");
         assert_eq!(count_path(&server, STEAM_SHARD), 0, "{label}");
         assert_eq!(count_path(&server, "/gamedb/buckets/po.json"), 1, "{label}");
         assert_eq!(count_path(&server, "/gamedb/games/71.json"), 1, "{label}");
+    }
+}
+
+#[test]
+fn partial_manifest_singleton_cannot_hide_competing_native_title_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path());
+    let mut partial = manifest();
+    partial["partial"] = json!(true);
+    let server = Server::start(move |req| match req.path() {
+        MANIFEST => Resp::json(&partial),
+        STEAM_SHARD => Resp::json(json!({"400":[71]})),
+        "/gamedb/buckets/po.json" => Resp::json(json!({"71":{"name":"Portal"},"72":{"name":"Portal"}})),
+        "/gamedb/games/71.json" => native_game(71, "Portal", "400", 2007),
+        "/gamedb/games/72.json" => native_game(72, "Portal", "400", 2017),
+        _ => respond(req),
+    });
+    let svc = enabled(&paths, &server);
+    let p = svc.preview_game_metadata(&args("400", "Portal")).unwrap();
+    assert!(p.candidates.is_empty() && p.proposed.release_date.is_none(), "partial index must not establish uniqueness");
+    assert_eq!(count_path(&server, STEAM_SHARD), 0);
+    assert_eq!(count_path(&server, "/gamedb/buckets/po.json"), 1);
+    for id in [71, 72] {
+        assert_eq!(count_path(&server, &format!("/gamedb/games/{id}.json")), 1);
     }
 }
 
@@ -278,11 +339,15 @@ fn invalid_or_missing_shards_and_single_stale_pointers_allow_localized_fallback(
     let locale_path = format!("/gamedb/buckets/localized/ko-kr/{encoded}.json");
     for (label, shard, returned_id) in [
         ("missing shard", Payload::Missing, None),
-        ("empty shard", Payload::Json(json!({})), None),
-        ("missing key", Payload::Json(json!({"635":[72]})), None),
         ("HTML 200", Payload::Html, None),
         ("malformed JSON 200", Payload::Malformed, None),
         ("malformed unrelated UID", Payload::Json(json!({"400":[99],"635":[0]})), None),
+        ("malformed unrelated UID with absent target", Payload::Json(json!({"635":[0]})), None),
+        ("misplaced UID", Payload::Json(json!({"1":[99]})), None),
+        ("noncanonical UID", Payload::Json(json!({"0400":[99]})), None),
+        ("overflow Steam UID", Payload::Json(json!({"4294967296":[99]})), None),
+        ("duplicate unrelated UID", Payload::Raw(r#"{"635":[99],"635":[72]}"#), None),
+        ("empty target array", Payload::Json(json!({"400":[]})), None),
         ("missing singleton pointer", Payload::Json(json!({"400":[99]})), None),
         ("stale singleton pointer", Payload::Json(json!({"400":[99]})), Some(99)),
         ("wrong returned ID pointer", Payload::Json(json!({"400":[99]})), Some(98)),
@@ -307,6 +372,47 @@ fn invalid_or_missing_shards_and_single_stale_pointers_allow_localized_fallback(
         let expected_stale = usize::from(label.ends_with("pointer"));
         assert_eq!(count_path(&server, "/gamedb/games/99.json"), expected_stale, "{label}");
     }
+}
+
+#[test]
+fn malformed_index_cannot_suppress_alternate_store_title_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path());
+    json_store::write(&paths.steam_details("400", "english"), &json!({"steamAppId":"400","name":"Portal"})).unwrap();
+    let server = Server::start(|req| match req.path() {
+        MANIFEST => Resp::json(manifest()),
+        // A misplaced key cannot establish that 400 is absent.
+        STEAM_SHARD => Resp::json(json!({"1":[99],"635":[72]})),
+        "/gamedb/buckets/po.json" => Resp::json(json!({"71":{"name":"Portal"}})),
+        "/gamedb/games/71.json" => native_game(71, "Portal", "400", 2007),
+        _ => respond(req),
+    });
+    assert_match(&enabled(&paths, &server), &args("400", "Renamed library label"), "71", MatchedBy::SteamId, "2007");
+    assert_eq!(count_path(&server, STEAM_SHARD), 1);
+    assert_eq!(count_path(&server, "/gamedb/buckets/po.json"), 1);
+}
+
+#[test]
+fn duplicate_target_uid_is_invalid_even_after_cache_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path());
+    let server = Server::start(|req| match req.path() {
+        MANIFEST => Resp::json(manifest()),
+        STEAM_SHARD => Resp::raw_json(r#"{"400":[71],"400":[72],"635":[73]}"#.into()),
+        "/gamedb/buckets/po.json" => Resp::json(json!({"71":{"name":"Portal"}})),
+        "/gamedb/games/71.json" => native_game(71, "Portal", "400", 2007),
+        _ => respond(req),
+    });
+    let svc = enabled(&paths, &server);
+    for title in ["Portal", "Another label"] {
+        let p = svc.preview_game_metadata(&args("400", title)).unwrap();
+        assert!(p.candidates.is_empty() && p.proposed.release_date.is_none());
+        assert_eq!(p.sources.iter().find(|s| s.source == "gamedb").unwrap().answer, SourceAnswer::Unreachable);
+        assert!(!paths.source_cache_dir("gamedb").join("v1/matches-v2/steam-400.json").exists());
+    }
+    assert_eq!(count_path(&server, STEAM_SHARD), 1);
+    assert_no_buckets(&server);
+    assert_eq!(server.count(|r| r.path().starts_with("/gamedb/games/")), 0);
 }
 
 #[test]

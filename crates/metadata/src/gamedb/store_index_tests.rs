@@ -3,7 +3,6 @@ use super::*;
 use crate::http::{Endpoints, Http};
 use heronite_data::paths::DataPaths;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
@@ -21,14 +20,8 @@ fn manifest() -> Value {
 }
 
 pub(super) fn empty_index(ctx: &SourceContext<'_>, own: OwnId) {
-    let path = root(ctx).join("store-index/v1");
-    save(&path.join("manifest.json"), &manifest());
-    let (store, uid) = match own {
-        OwnId::Steam(uid) => ("steam", uid.to_string()),
-        OwnId::Gog(uid) => ("gog", uid.to_string()),
-    };
-    let shard = Sha256::digest(uid.as_bytes())[0];
-    save(&path.join(store).join(format!("{shard:02x}.json")), &json!({}));
+    let _ = own;
+    save(&root(ctx).join("store-index-v2/manifest.json"), &Option::<serde_json::Value>::None);
 }
 
 fn owned(title: &str, uid: u32) -> SourceGame {
@@ -89,14 +82,14 @@ fn index_retry_after_allows_cached_native_fallback_but_never_persists_a_partial_
     let ctx = SourceContext::new(&paths, &http);
     let game = owned("Portal", 400);
     let own = own_id(&game);
-    let match_file = root(&ctx).join("matches-v1/steam-400.json");
+    let match_file = root(&ctx).join("matches-v2/steam-400.json");
 
     // The title evidence is complete but weak; the stronger route is
     // temporarily throttled. Seed a successful future index shard/detail.
     empty_buckets(&ctx, &game.title);
     seed_bucket(&ctx, "po", &[(10, game.title.clone())]);
     seed_game(&ctx, 10, &game.title, true, None);
-    save(&root(&ctx).join("store-index/v1/steam/26.json"), &json!({"400": [71]}));
+    save(&root(&ctx).join("store-index-v2/steam/26.json"), &json!({"400": [71]}));
     seed_game(&ctx, 71, "Renamed Portal", true, Some(400));
 
     let mut gate = Gate::default();
@@ -121,7 +114,7 @@ fn index_retry_after_allows_cached_native_fallback_but_never_persists_a_partial_
     let absent = owned("No Catalogue Row", 124);
     empty_buckets(&ctx, &absent.title);
     assert!(gate.lookup(&ctx, &absent, own_id(&absent)).is_err());
-    assert!(!root(&ctx).join("matches-v1/steam-124.json").exists());
+    assert!(!root(&ctx).join("matches-v2/steam-124.json").exists());
 
     // Exercise the ordinary post-cooldown retry without sleeping 123s.
     gate.blocked = Some(Instant::now() - Duration::from_secs(1));
@@ -146,16 +139,79 @@ fn a_known_verified_id_and_a_replayed_match_do_not_require_discovery() {
     assert_eq!((row.id, how), (71, MatchedBy::SteamId));
 
     game.igdb_id = None;
-    save(&root(&ctx).join("store-index/v1/manifest.json"), &manifest());
-    let shard = root(&ctx).join("store-index/v1/steam/26.json");
+    save(&root(&ctx).join("store-index-v2/manifest.json"), &manifest());
+    let shard = root(&ctx).join("store-index-v2/steam/26.json");
     save(&shard, &json!({"400": [71]}));
     let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
     assert_eq!((row.id, how), (71, MatchedBy::SteamId));
     std::fs::remove_file(&shard).unwrap();
-    std::fs::remove_file(root(&ctx).join("store-index/v1/manifest.json")).unwrap();
+    std::fs::remove_file(root(&ctx).join("store-index-v2/manifest.json")).unwrap();
 
     // With discovery caches gone, a restarted gate replays the verified
     // match from its thirty-day detail and decision cache.
     let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
     assert_eq!((row.id, how), (71, MatchedBy::SteamId));
+}
+
+#[test]
+fn malformed_shard_cannot_skip_crowded_exact_or_alternate_title_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(temp.path());
+    let http = Http::new(Endpoints::default());
+    let ctx = SourceContext::new(&paths, &http);
+    let game = owned("DOOM", 400);
+    let own = own_id(&game);
+    save(&store_index::cache_dir(&ctx).join("manifest.json"), &manifest());
+    save(&store_index::cache_dir(&ctx).join("steam/26.json"), &json!({"1":[99]}));
+    let entries: Vec<_> = (1..=16).map(|id| (id, game.title.clone())).collect();
+    empty_buckets(&ctx, &game.title);
+    empty_buckets(&ctx, "Different Title");
+    seed_bucket(&ctx, "do", &entries);
+    for (id, name) in &entries {
+        seed_game(&ctx, *id, name, true, (*id == 16).then_some(400));
+    }
+
+    let (row, how) = offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().unwrap();
+    assert_eq!((row.id, how), (16, MatchedBy::SteamId));
+    let different = owned("Different Title", 400);
+    let (row, how) = offline_gate().resolve(&ctx, &different, own, Some("DOOM"), "en").unwrap().unwrap();
+    assert_eq!((row.id, how), (16, MatchedBy::SteamId));
+
+    seed_game(&ctx, 2, "DOOM", true, Some(400));
+    assert!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().is_none());
+    assert!(offline_gate().resolve(&ctx, &different, own, Some("DOOM"), "en").unwrap().is_none());
+}
+
+#[test]
+fn old_native_decisions_are_not_replayed_after_contract_change() {
+    for value in [Some(Decision { id: 99, how: MatchedBy::SteamId }), None] {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(temp.path());
+        let http = Http::new(Endpoints::default());
+        let ctx = SourceContext::new(&paths, &http);
+        let game = owned("Portal", 400);
+        let own = own_id(&game);
+        let key = MatchKey {
+            identity: own.unwrap().cache_key(),
+            title: game.title.clone(),
+            year: None,
+            igdb_id: None,
+            steam_title: None,
+            overlay_title: None,
+            localized_language: localized::game_language(&game),
+        };
+        // An old partial-index singleton may have been cached as sure, or
+        // an incomplete negative may have suppressed legacy candidates.
+        seed_game(&ctx, 99, "Portal", true, Some(400));
+        save(&root(&ctx).join("matches-v1/steam-400.json"), &MatchCache { key, value });
+        empty_index(&ctx, own.unwrap());
+        empty_buckets(&ctx, &game.title);
+        seed_bucket(&ctx, "po", &[(71, game.title.clone())]);
+        seed_game(&ctx, 71, "Portal", true, Some(400));
+
+        let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
+        assert_eq!((row.id, how), (71, MatchedBy::SteamId));
+        assert!(root(&ctx).join("matches-v2/steam-400.json").exists());
+        assert!(root(&ctx).join("matches-v1/steam-400.json").exists(), "no destructive cache cleanup");
+    }
 }

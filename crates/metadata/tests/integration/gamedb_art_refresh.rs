@@ -52,15 +52,20 @@ impl Setup {
         let server = Server::start(|req| match req.path() {
             "/gamedb/buckets/ga.json" => Resp::json(json!({"1":{"name":"Game"}})),
             "/gamedb/platforms/all.json" => Resp::json(json!({"6":{"id":6,"name":"PC (Microsoft Windows)"}})),
-            "/cdn/igdb/image/upload/t_1080p/cover.jpg" => Resp::image(png_high()),
-            "/cdn/igdb/image/upload/t_1080p/hero.jpg" => Resp::image(hero_high()),
-            "/cdn/igdb/image/upload/t_1080p/bad.jpg" => Resp::status(404),
-            "/cdn/igdb/image/upload/t_1080p/invalid.jpg" => {
+            "/cdn/igdb/image/upload/t_original/cover.jpg" => Resp::image(png_high()),
+            "/cdn/igdb/image/upload/t_original/hero.jpg" => Resp::image(hero_high()),
+            "/cdn/igdb/image/upload/t_original/bad.jpg" => Resp::status(404),
+            "/cdn/igdb/image/upload/t_original/small.jpg" => Resp::image(png_low()),
+            "/cdn/igdb/image/upload/t_original/oversize.jpg" => Resp::image(vec![0; 8 * 1024 * 1024 + 1]),
+            "/cdn/igdb/image/upload/t_cover_big_2x/fallback.jpg" | "/cdn/igdb/image/upload/t_cover_big_2x/oversize.jpg" => {
+                Resp::image(png_low())
+            }
+            "/cdn/igdb/image/upload/t_original/invalid.jpg" => {
                 Resp::html("<html>This is not an image, even though its HTTP status is 200</html>")
             }
             // A recognisable image header with dimensions, but no valid
             // image data. A size/header check alone would accept this.
-            "/cdn/igdb/image/upload/t_1080p/broken.jpg" => Resp::image(png_of(761, 1080, 1024)),
+            "/cdn/igdb/image/upload/t_original/broken.jpg" => Resp::image(png_of(761, 1080, 1024)),
             _ => Resp::status(404),
         });
         let mut endpoints = server.endpoints();
@@ -182,7 +187,7 @@ fn explicitly_sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_ar
             record::set_locked(&mut md, "cover", true);
         }
         if app == "already" {
-            md.extra.insert("gamedbCoverSource".into(), json!(url("1080p", "small-original")));
+            md.extra.insert("gamedbCoverSource".into(), json!(url("original", "small-original")));
         }
         unchanged.push((app, serde_json::to_value(&md).unwrap(), path));
         s.put(&md);
@@ -203,7 +208,7 @@ fn explicitly_sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_ar
     let apps = ["cover", "hero", "remote", "steam", "manual", "locked", "custom", "already", "different_picture", "no_art"];
     let done = s.upgrade(&apps);
     assert_eq!(done.tally().updated, 3);
-    assert_eq!(s.server.count(|_| true), 2, "only the two old local pictures need network requests");
+    assert_eq!(s.server.count(|_| true), 3, "only the three eligible pictures need network requests");
     assert_eq!(s.server.count(|r| r.path().starts_with("/gamedb/")), 0, "reuse the exact cached catalogue record");
     assert_eq!(fs::read(&old_cover).unwrap(), png_high());
     assert_ne!(
@@ -219,8 +224,8 @@ fn explicitly_sharpen_cached_gamedb_art_without_rescraping_or_replacing_other_ar
     assert_eq!(fs::read(steam_hero).unwrap(), b"Steam hero bytes");
     let saved = s.get("cover");
     assert_eq!(saved.cover_url, cover.cover_url);
-    assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("1080p", "cover").as_str()));
-    assert_eq!(s.get("remote").hero_url, Some(url("1080p", "hero")));
+    assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("original", "cover").as_str()));
+    assert_eq!(s.get("remote").hero_url, Some(url("original", "hero")));
     let mut saved_json = serde_json::to_value(&saved).unwrap();
     saved_json.as_object_mut().unwrap().remove("gamedbCoverSource");
     assert_eq!(saved_json, before, "other fields, sources, matches and fetchedAt remain byte-for-byte equal as JSON values");
@@ -280,7 +285,7 @@ fn a_missing_upgraded_file_is_retried() {
     s.detail(1, "cover", false);
     let mut md = s.md("missing", 1);
     let path = s.local(&mut md, ArtKind::Cover, "gamedb", &png_low());
-    md.extra.insert("gamedbCoverSource".into(), json!(url("1080p", "cover")));
+    md.extra.insert("gamedbCoverSource".into(), json!(url("original", "cover")));
     s.put(&md);
     fs::remove_file(&path).unwrap();
     s.upgrade(&["missing"]);
@@ -324,7 +329,7 @@ fn ordinary_gamedb_refresh_fetches_missing_art_and_replaces_provider_art() {
     let done = s.run(&args);
     assert_eq!(done.tally().updated, apps.len());
     assert_eq!(s.server.count(|r| r.path() == "/gamedb/buckets/ga.json"), 1, "ordinary lookup still discovers a new match");
-    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/igdb/image/upload/t_1080p/")), 6);
+    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/igdb/image/upload/t_original/")), 6);
     for app in apps {
         let saved = s.get(app);
         assert_eq!(saved.field_sources["cover"], "gamedb");
@@ -332,8 +337,8 @@ fn ordinary_gamedb_refresh_fetches_missing_art_and_replaces_provider_art() {
         assert_eq!(saved.description.as_deref(), Some("old description"));
         assert_eq!(saved.field_sources["description"], "manual");
         assert_eq!(record::source_match(&saved, "gamedb").unwrap().id, "1");
-        assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("1080p", "cover").as_str()));
-        assert_eq!(gamedb_art_source(&saved, ArtKind::Hero), Some(url("1080p", "hero").as_str()));
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("original", "cover").as_str()));
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Hero), Some(url("original", "hero").as_str()));
         assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/cover.png"))).unwrap(), png_high());
         assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/hero.png"))).unwrap(), hero_high());
     }
@@ -362,7 +367,7 @@ fn ordinary_art_modes_keep_their_fill_refresh_and_replace_rules() {
     let mut saved = s.get("normal_modes");
     assert_eq!(saved.cover_url, md.cover_url, "Fill never replaces an existing picture");
     assert_eq!(saved.field_sources["cover"], "steam");
-    assert_eq!(saved.hero_url, Some(url("1080p", "hero")));
+    assert_eq!(saved.hero_url, Some(url("original", "hero")));
     assert_eq!(saved.field_sources["hero"], "gamedb");
 
     saved.cover_url = Some("https://example.com/custom-cover.jpg".into());
@@ -381,7 +386,7 @@ fn ordinary_art_modes_keep_their_fill_refresh_and_replace_rules() {
     assert!(!replace.gamedb_artwork_upgrade);
     assert_eq!(s.run(&replace).tally().updated, 1);
     let replaced = s.get("normal_modes");
-    assert_eq!(replaced.cover_url, Some(url("1080p", "cover")), "Replace may overwrite unlocked manual art");
+    assert_eq!(replaced.cover_url, Some(url("original", "cover")), "Replace may overwrite unlocked manual art");
     assert_eq!(replaced.field_sources["cover"], "gamedb");
     assert_eq!(replaced.hero_url, saved.hero_url, "Replace still respects explicit locks");
     assert_eq!(replaced.field_sources["hero"], "manual");
@@ -441,7 +446,7 @@ fn incompatible_explicit_upgrades_are_rejected_without_requests_or_side_effects(
 }
 
 #[test]
-fn new_gamedb_art_is_kept_offline_in_1080p_and_failed_download_keeps_its_url() {
+fn new_gamedb_art_is_kept_offline_in_original_and_failed_download_keeps_its_url() {
     let s = Setup::new();
     s.detail(1, "cover", false);
     s.detail(2, "bad", false);
@@ -462,14 +467,51 @@ fn new_gamedb_art_is_kept_offline_in_1080p_and_failed_download_keeps_its_url() {
     let saved = fetch("new", "1");
     assert_eq!(saved.cover_url.as_deref(), Some("localart://metadata-art/sideload_new/cover.png"));
     assert_eq!(saved.hero_url.as_deref(), Some("localart://metadata-art/sideload_new/hero.png"));
-    assert_eq!(saved.extra["gamedbCoverSource"], json!(url("1080p", "cover")));
-    assert_eq!(saved.extra["gamedbHeroSource"], json!(url("1080p", "hero")));
+    assert_eq!(saved.extra["gamedbCoverSource"], json!(url("original", "cover")));
+    assert_eq!(saved.extra["gamedbHeroSource"], json!(url("original", "hero")));
     assert_eq!(fs::read(s.paths.metadata_art_dir().join("sideload_new/cover.png")).unwrap(), png_high());
     assert_eq!(fs::read(s.paths.metadata_art_dir().join("sideload_new/hero.png")).unwrap(), hero_high());
     let failed = fetch("new_failed", "2");
-    assert_eq!(failed.cover_url, Some(url("1080p", "bad")));
+    assert_eq!(failed.cover_url, Some(url("cover_big_2x", "bad")));
     assert!(!failed.extra.contains_key("gamedbCoverSource"));
     assert!(!s.paths.metadata_art_dir().join("sideload_new_failed/cover.png").exists());
-    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/igdb/image/upload/t_1080p/")), 4);
-    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/") && !r.path().contains("/t_1080p/")), 0);
+    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/igdb/image/upload/t_original/")), 4);
+    assert_eq!(s.server.count(|r| r.path().starts_with("/cdn/") && !r.path().contains("/t_original/")), 1);
+}
+
+#[test]
+fn original_resolution_and_missing_original_fallback_are_real() {
+    let s = Setup::new();
+    s.detail(1, "small", false);
+    s.detail(2, "fallback", false);
+    s.detail(3, "oversize", false);
+    let mut old = s.md("not_larger", 1);
+    let path = s.local(&mut old, ArtKind::Cover, "gamedb", &png_low());
+    s.put(&old);
+    s.upgrade(&["not_larger"]);
+    assert_eq!(fs::read(path).unwrap(), png_low(), "an equal-sized original is not an upgrade");
+    assert_eq!(serde_json::to_value(s.get("not_larger")).unwrap(), serde_json::to_value(old).unwrap());
+    let mut remote = s.md("remote_small", 1);
+    remote.cover_url = Some(url("cover_big_2x", "small"));
+    remote.field_sources.insert("cover".into(), "gamedb".into());
+    s.put(&remote);
+    s.upgrade(&["remote_small"]);
+    assert_eq!(s.get("remote_small").cover_url, remote.cover_url);
+    for (app, id) in [("fallback", "2"), ("oversize", "3")] {
+        let saved = s
+            .service
+            .apply_game_metadata(&MetadataApplyArgs {
+                app_name: app.into(),
+                runner: "sideload".into(),
+                title: "Game".into(),
+                only_sources: Some(vec!["gamedb".into()]),
+                only_fields: Some(vec!["cover".into()]),
+                pins: Some(IndexMap::from([("gamedb".into(), Some(id.into()))])),
+                download_images: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("cover_big_2x", app).as_str()));
+        assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/cover.png"))).unwrap(), png_low());
+    }
 }
