@@ -56,7 +56,10 @@ impl Setup {
             "/cdn/igdb/image/upload/t_original/hero.jpg" => Resp::image(hero_high()),
             "/cdn/igdb/image/upload/t_original/bad.jpg" => Resp::status(404),
             "/cdn/igdb/image/upload/t_original/small.jpg" => Resp::image(png_low()),
-            "/cdn/igdb/image/upload/t_cover_big_2x/fallback.jpg" => Resp::image(png_low()),
+            "/cdn/igdb/image/upload/t_original/oversize.jpg" => Resp::image(vec![0; 8 * 1024 * 1024 + 1]),
+            "/cdn/igdb/image/upload/t_cover_big_2x/fallback.jpg" | "/cdn/igdb/image/upload/t_cover_big_2x/oversize.jpg" => {
+                Resp::image(png_low())
+            }
             "/cdn/igdb/image/upload/t_original/invalid.jpg" => {
                 Resp::html("<html>This is not an image, even though its HTTP status is 200</html>")
             }
@@ -481,25 +484,34 @@ fn original_resolution_and_missing_original_fallback_are_real() {
     let s = Setup::new();
     s.detail(1, "small", false);
     s.detail(2, "fallback", false);
+    s.detail(3, "oversize", false);
     let mut old = s.md("not_larger", 1);
     let path = s.local(&mut old, ArtKind::Cover, "gamedb", &png_low());
     s.put(&old);
     s.upgrade(&["not_larger"]);
     assert_eq!(fs::read(path).unwrap(), png_low(), "an equal-sized original is not an upgrade");
     assert_eq!(serde_json::to_value(s.get("not_larger")).unwrap(), serde_json::to_value(old).unwrap());
-    let saved = s
-        .service
-        .apply_game_metadata(&MetadataApplyArgs {
-            app_name: "fallback".into(),
-            runner: "sideload".into(),
-            title: "Game".into(),
-            only_sources: Some(vec!["gamedb".into()]),
-            only_fields: Some(vec!["cover".into()]),
-            pins: Some(IndexMap::from([("gamedb".into(), Some("2".into()))])),
-            download_images: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("cover_big_2x", "fallback").as_str()));
-    assert_eq!(fs::read(s.paths.metadata_art_dir().join("sideload_fallback/cover.png")).unwrap(), png_low());
+    let mut remote = s.md("remote_small", 1);
+    remote.cover_url = Some(url("cover_big_2x", "small"));
+    remote.field_sources.insert("cover".into(), "gamedb".into());
+    s.put(&remote);
+    s.upgrade(&["remote_small"]);
+    assert_eq!(s.get("remote_small").cover_url, remote.cover_url);
+    for (app, id) in [("fallback", "2"), ("oversize", "3")] {
+        let saved = s
+            .service
+            .apply_game_metadata(&MetadataApplyArgs {
+                app_name: app.into(),
+                runner: "sideload".into(),
+                title: "Game".into(),
+                only_sources: Some(vec!["gamedb".into()]),
+                only_fields: Some(vec!["cover".into()]),
+                pins: Some(IndexMap::from([("gamedb".into(), Some(id.into()))])),
+                download_images: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("cover_big_2x", app).as_str()));
+        assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/cover.png"))).unwrap(), png_low());
+    }
 }
