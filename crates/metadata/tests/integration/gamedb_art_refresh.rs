@@ -41,6 +41,18 @@ fn hero_high() -> Vec<u8> {
     include_bytes!("../fixtures/gamedb-art/hero-1920x1080.png").to_vec()
 }
 
+fn over_pixel_limit() -> Vec<u8> {
+    // Keep a valid PNG header/CRC so rejection specifically exercises the
+    // decoded-pixel bound, before the decoder allocates its raster.
+    let mut bytes = png_low();
+    bytes[16..20].copy_from_slice(&12_001u32.to_be_bytes());
+    bytes[20..24].copy_from_slice(&10_000u32.to_be_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+    bytes
+}
+
 fn url(size: &str, image: &str) -> String {
     format!("https://images.igdb.com/igdb/image/upload/t_{size}/{image}.jpg")
 }
@@ -57,9 +69,10 @@ impl Setup {
             "/cdn/igdb/image/upload/t_original/bad.jpg" => Resp::status(404),
             "/cdn/igdb/image/upload/t_original/small.jpg" => Resp::image(png_low()),
             "/cdn/igdb/image/upload/t_original/oversize.jpg" => Resp::image(vec![0; 8 * 1024 * 1024 + 1]),
-            "/cdn/igdb/image/upload/t_cover_big_2x/fallback.jpg" | "/cdn/igdb/image/upload/t_cover_big_2x/oversize.jpg" => {
-                Resp::image(png_low())
-            }
+            "/cdn/igdb/image/upload/t_original/pixel_limit.jpg" => Resp::image(over_pixel_limit()),
+            "/cdn/igdb/image/upload/t_cover_big_2x/fallback.jpg"
+            | "/cdn/igdb/image/upload/t_cover_big_2x/oversize.jpg"
+            | "/cdn/igdb/image/upload/t_cover_big_2x/pixel_limit.jpg" => Resp::image(png_low()),
             "/cdn/igdb/image/upload/t_original/invalid.jpg" => {
                 Resp::html("<html>This is not an image, even though its HTTP status is 200</html>")
             }
@@ -485,6 +498,8 @@ fn original_resolution_and_missing_original_fallback_are_real() {
     s.detail(1, "small", false);
     s.detail(2, "fallback", false);
     s.detail(3, "oversize", false);
+    s.detail(4, "pixel_limit", false);
+    assert!(heronite_images::validate_image(&over_pixel_limit()).unwrap_err().to_string().contains("image too large"));
     let mut old = s.md("not_larger", 1);
     let path = s.local(&mut old, ArtKind::Cover, "gamedb", &png_low());
     s.put(&old);
@@ -497,7 +512,7 @@ fn original_resolution_and_missing_original_fallback_are_real() {
     s.put(&remote);
     s.upgrade(&["remote_small"]);
     assert_eq!(s.get("remote_small").cover_url, remote.cover_url);
-    for (app, id) in [("fallback", "2"), ("oversize", "3")] {
+    for (app, id) in [("fallback", "2"), ("oversize", "3"), ("pixel_limit", "4")] {
         let saved = s
             .service
             .apply_game_metadata(&MetadataApplyArgs {
@@ -514,4 +529,47 @@ fn original_resolution_and_missing_original_fallback_are_real() {
         assert_eq!(gamedb_art_source(&saved, ArtKind::Cover), Some(url("cover_big_2x", app).as_str()));
         assert_eq!(fs::read(s.paths.metadata_art_dir().join(format!("sideload_{app}/cover.png"))).unwrap(), png_low());
     }
+}
+
+#[test]
+fn remote_only_gamedb_chains_draw_the_legacy_picture_when_originals_cannot_load() {
+    use heronite_data::{art, ArtContext, Library};
+
+    let s = Setup::new();
+    let mut md = s.md("remote_fallback", 1);
+    md.cover_url = Some(url("original", "cover"));
+    md.hero_url = Some(url("original", "hero"));
+    md.field_sources.insert("cover".into(), "gamedb".into());
+    md.field_sources.insert("hero".into(), "gamedb".into());
+    s.put(&md);
+    json_store::write(
+        &s.paths.sideload_library(),
+        &json!({"games":[{"runner":"sideload","app_name":"remote_fallback","title":"Game","install":{}}]}),
+    )
+    .unwrap();
+    let lib = Library::load(&s.paths).unwrap();
+    let game = lib.get("sideload_remote_fallback").unwrap();
+    let ctx = ArtContext::new(&s.paths, None);
+    let opts = Opts { allow_network: false, ..Opts::new(s.paths.images_cache_dir(), None) };
+    fs::create_dir_all(&opts.images_cache_dir).unwrap();
+    for (chain, original, fallback, picture) in [
+        (art::card_cover(&ctx, game), url("original", "cover"), url("cover_big_2x", "cover"), png_low()),
+        (art::stage_art(&ctx, game), url("original", "hero"), url("720p", "hero"), hero_low()),
+    ] {
+        let chain: Vec<_> = chain
+            .into_iter()
+            .filter_map(|r| match r {
+                art::ImageRef::Url(u) => Some(ImageRef::Url(u)),
+                _ => None,
+            })
+            .collect();
+        fs::write(heronite_images::cache_path(&opts.images_cache_dir, &fallback), picture).unwrap();
+        let expected = heronite_images::load_cover(&[ImageRef::Url(fallback)], 64, 64, &opts).unwrap();
+        assert_eq!(heronite_images::load_cover(&chain, 64, 64, &opts).unwrap(), expected, "uncached original");
+        for bad in [b"<html>unavailable</html>".to_vec(), over_pixel_limit()] {
+            fs::write(heronite_images::cache_path(&opts.images_cache_dir, &original), bad).unwrap();
+            assert_eq!(heronite_images::load_cover(&chain, 64, 64, &opts).unwrap(), expected);
+        }
+    }
+    assert_eq!(s.server.count(|_| true), 0, "the actual Collection chains and decoder need no live requests");
 }
