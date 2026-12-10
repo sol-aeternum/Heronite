@@ -323,6 +323,9 @@ fn parse_epic_game(item: &Value, now: u64) -> Option<Game> {
         slug: Some(slug),
         art_url,
         giveaway: Some(giveaway),
+        dlc_parent: None,
+        dlc_candidates: Vec::new(),
+        dlc_catalog_checked: false,
     })
 }
 

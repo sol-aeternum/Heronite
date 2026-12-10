@@ -62,3 +62,15 @@ fn live_gog_australian_price_is_exact() {
     assert_eq!(price.currency, "AUD");
     assert!(price.initial >= price.final_price && price.final_price > 0);
 }
+
+#[test]
+#[ignore = "explicit live source contract check"]
+fn live_steam_dlc_independently_verifies_exact_parent() {
+    let now = current_time();
+    let base = Steam.product("1091500", now).unwrap();
+    assert!(base.dlc_candidates.iter().any(|p| p.id == "2138330"));
+    let dlc = Steam::dlc("2138330", &base.product, now).unwrap();
+    assert_eq!(dlc.product.id, "2138330");
+    assert_eq!(dlc.dlc_parent, Some(base.product));
+    assert!(dlc.current_price(now).is_none_or(|p| p.currency == "AUD" && p.initial >= p.final_price));
+}

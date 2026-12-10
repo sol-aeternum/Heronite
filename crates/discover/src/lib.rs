@@ -1,7 +1,11 @@
 //! Experimental storefront data. Never writes to the Collection or metadata cache.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+    time::Duration,
+};
 
 mod feeds;
 pub use feeds::*;
@@ -148,6 +152,14 @@ pub struct Game {
     pub art_url: Option<String>,
     #[serde(default)]
     pub giveaway: Option<Giveaway>,
+    /// Only independently verified Steam DLC has a parent. Base game
+    /// candidate IDs are not offers until their own appdetails confirms it.
+    #[serde(default)]
+    pub dlc_parent: Option<Product>,
+    #[serde(default)]
+    pub dlc_candidates: Vec<Product>,
+    #[serde(default)]
+    pub dlc_catalog_checked: bool,
 }
 
 impl Game {
@@ -187,18 +199,106 @@ impl Game {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub disabled: BTreeSet<Store>,
     pub connected_only: bool,
     pub wishlist: BTreeSet<Product>,
+    pub hide_owned: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self { disabled: BTreeSet::new(), connected_only: false, wishlist: BTreeSet::new(), hide_owned: true }
+    }
+}
+
+/// Explicitly supplied user-maintained Steam IDs only. No login, account ID,
+/// token, installation path, title, or production file is accepted.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipSnapshot {
+    pub steam_owned_app_ids: BTreeSet<u32>,
+    /// A key explicitly asserts the user checked the complete DLC inventory
+    /// for that base app. An absent key means unknown, not unowned.
+    #[serde(default)]
+    pub steam_owned_dlc: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+impl OwnershipSnapshot {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 128 * 1024 {
+            return Err("Ownership snapshot too large".into());
+        }
+        let snapshot: Self = serde_json::from_slice(bytes).map_err(|_| "Invalid ownership snapshot".to_string())?;
+        if snapshot.steam_owned_app_ids.len() > 4096
+            || snapshot.steam_owned_app_ids.contains(&0)
+            || snapshot.steam_owned_dlc.len() > 128
+            || snapshot.steam_owned_dlc.iter().any(|(parent, ids)| {
+                !snapshot.steam_owned_app_ids.contains(parent) || ids.len() > 512 || ids.contains(&0) || ids.contains(parent)
+            })
+        {
+            return Err("Invalid ownership snapshot IDs".into());
+        }
+        Ok(snapshot)
+    }
+
+    pub fn owns(&self, product: &Product) -> bool {
+        product.store == Store::Steam
+            && product.valid()
+            && product
+                .id
+                .parse::<u32>()
+                .is_ok_and(|id| self.steam_owned_app_ids.contains(&id) || self.steam_owned_dlc.values().any(|ids| ids.contains(&id)))
+    }
+
+    pub fn missing_dlc(&self, product: &Product, parent: &Product) -> bool {
+        if product.store != Store::Steam || parent.store != Store::Steam || !self.owns(parent) || self.owns(product) {
+            return false;
+        }
+        let (Ok(id), Ok(parent)) = (product.id.parse::<u32>(), parent.id.parse::<u32>()) else {
+            return false;
+        };
+        self.steam_owned_dlc.get(&parent).is_some_and(|owned| !owned.contains(&id))
+    }
 }
 
 impl Preferences {
     pub fn visible(&self, store: Store, connected: bool) -> bool {
         !self.disabled.contains(&store) && (!self.connected_only || connected)
     }
+}
+
+/// Commercial filtering can use verified game-equivalence, but never
+/// promotes that equivalence into a store entitlement.
+pub fn commercial_eligible(game: &Game, hide_owned: bool, owns: impl Fn(&Product) -> bool) -> bool {
+    game.dlc_parent.is_none() && (!hide_owned || (!owns(&game.product) && !alternative(&game.product).as_ref().is_some_and(owns)))
+}
+
+/// Obsolete queued jobs must never issue follow-up requests. A selected
+/// detail may request its exact known alternative even outside the filter.
+pub fn request_in_scope(
+    product: &Product,
+    shown: bool,
+    browsing: bool,
+    filter: Option<Store>,
+    selected: Option<&Product>,
+    visible: bool,
+) -> bool {
+    shown
+        && visible
+        && ((browsing && filter.is_none_or(|s| s == product.store))
+            || selected == Some(product)
+            || selected.and_then(alternative).as_ref() == Some(product))
+}
+
+pub fn carousel_index(index: usize, length: usize, step: isize) -> Option<usize> {
+    (length > 0).then(|| (index as isize + step).rem_euclid(length as isize) as usize)
+}
+
+pub fn carousel_autoplay(motion_full: bool, browsing: bool, pointer_hover: bool, controller_hero_focus: bool, idle_secs: u64) -> bool {
+    motion_full && browsing && !pointer_hover && !controller_hero_focus && idle_secs >= 9
 }
 
 pub trait Provider {
@@ -215,6 +315,13 @@ pub trait Provider {
 // Honour the operating system's configured trust store (including
 // administrator-installed corporate CAs); never disable TLS validation.
 fn http_agent(timeout: u64) -> ureq::Agent {
+    static METADATA: OnceLock<ureq::Agent> = OnceLock::new();
+    static MEDIA: OnceLock<ureq::Agent> = OnceLock::new();
+    let cache = if timeout <= 8 { &MEDIA } else { &METADATA };
+    cache.get_or_init(|| build_http_agent(timeout)).clone()
+}
+
+fn build_http_agent(timeout: u64) -> ureq::Agent {
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
     let native = rustls_native_certs::load_native_certs();
     let roots = if native.certs.is_empty() {
@@ -258,19 +365,33 @@ impl Provider for Steam {
         if id.parse::<u32>().is_err() {
             return Err("Invalid app ID".into());
         }
-        let agent = http_agent(12);
-        let mut response = agent
-            .get("https://store.steampowered.com/api/appdetails")
-            .query("appids", id)
-            .query("cc", "au")
-            .query("l", "english")
-            .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
-            .call()
-            .map_err(|e| e.to_string())?;
-        let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
-        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let body = steam_details(id)?;
         parse_steam(&body, id, now).ok_or_else(|| "No verified base-game listing".into())
     }
+}
+
+impl Steam {
+    pub fn dlc(id: &str, parent: &Product, now: u64) -> Result<Game, String> {
+        if parent.store != Store::Steam || !parent.valid() || !(Product { store: Store::Steam, id: id.into() }).valid() {
+            return Err("Invalid DLC identity".into());
+        }
+        parse_steam_dlc(&steam_details(id)?, id, parent, now).ok_or_else(|| "No verified DLC listing".into())
+    }
+}
+
+fn steam_details(id: &str) -> Result<serde_json::Value, String> {
+    let agent = http_agent(12);
+    let mut response = agent
+        .get("https://store.steampowered.com/api/appdetails")
+        .query("appids", id)
+        .query("cc", "au")
+        .query("l", "english")
+        .header("User-Agent", concat!("Heronite-Discover/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok(body)
 }
 
 /// Search is an index, not proof of base-game type or a live price. A
@@ -304,6 +425,9 @@ pub fn parse_search(body: &serde_json::Value) -> Option<Vec<Game>> {
                     slug: None,
                     art_url: None,
                     giveaway: None,
+                    dlc_parent: None,
+                    dlc_candidates: Vec::new(),
+                    dlc_catalog_checked: false,
                 })
             })
             .take(12)
@@ -312,12 +436,22 @@ pub fn parse_search(body: &serde_json::Value) -> Option<Vec<Game>> {
 }
 
 pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
+    parse_steam_kind(body, id, None, now)
+}
+
+pub fn parse_steam_dlc(body: &serde_json::Value, id: &str, parent: &Product, now: u64) -> Option<Game> {
+    parse_steam_kind(body, id, Some(parent), now)
+}
+
+fn parse_steam_kind(body: &serde_json::Value, id: &str, parent: Option<&Product>, now: u64) -> Option<Game> {
     let result = body.get(id)?;
     if result["success"].as_bool() != Some(true) {
         return None;
     }
     let d = &result["data"];
-    if d["type"].as_str()? != "game"
+    if d["type"].as_str()? != if parent.is_some() { "dlc" } else { "game" }
+        || parent.is_some_and(|p| p.store != Store::Steam || !p.valid() || p.id == id
+            || d["fullgame"]["appid"].as_str() != Some(p.id.as_str()))
         || d["steam_appid"].as_u64()?.to_string() != id
         || d["content_descriptors"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(3)))
         // Some chart entries (e.g. Wallpaper Engine) report type "game"
@@ -361,6 +495,22 @@ pub fn parse_steam(body: &serde_json::Value, id: &str, now: u64) -> Option<Game>
         slug: None,
         art_url: d["header_image"].as_str().filter(|url| valid_steam_header(url, id)).map(str::to_owned),
         giveaway: None,
+        dlc_parent: parent.cloned(),
+        dlc_candidates: if parent.is_none() {
+            d["dlc"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let n = u32::try_from(v.as_u64()?).ok()?;
+                    (n > 0 && n.to_string() != id).then(|| Product { store: Store::Steam, id: n.to_string() })
+                })
+                .take(12)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        dlc_catalog_checked: parent.is_none(),
     })
 }
 
@@ -402,6 +552,9 @@ fn fixture(store: Store, id: &str, title: &str, slug: Option<&str>) -> Game {
         slug: slug.map(str::to_owned),
         art_url: None,
         giveaway: None,
+        dlc_parent: None,
+        dlc_candidates: Vec::new(),
+        dlc_catalog_checked: false,
     }
 }
 
@@ -469,6 +622,9 @@ pub fn parse_gog(d: &serde_json::Value, id: &str, now: u64) -> Option<Game> {
         slug: Some(slug.into()),
         art_url,
         giveaway: None,
+        dlc_parent: None,
+        dlc_candidates: Vec::new(),
+        dlc_catalog_checked: false,
     })
 }
 
@@ -677,5 +833,85 @@ mod tests {
     fn fixtures_never_assert_prices_or_rankings() {
         assert!(fixtures().iter().all(|g| g.price.is_none() && g.checked_at.is_none()));
         assert!(Store::Epic.capabilities().giveaways && Store::Steam.capabilities().popularity);
+    }
+}
+
+#[cfg(test)]
+mod iteration_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn product(id: &str) -> Product {
+        Product { store: Store::Steam, id: id.into() }
+    }
+
+    #[test]
+    fn snapshot_and_exact_dlc_require_known_parent_and_inventory() {
+        let s = OwnershipSnapshot::parse(br#"{"steam_owned_app_ids":[1091500,620],"steam_owned_dlc":{"1091500":[1495710]}}"#).unwrap();
+        assert!(s.owns(&product("1091500")));
+        assert!(s.owns(&product("1495710")));
+        assert!(s.missing_dlc(&product("2138330"), &product("1091500")));
+        assert!(!s.missing_dlc(&product("1495710"), &product("1091500")));
+        assert!(!s.missing_dlc(&product("2138330"), &product("620")));
+        assert!(!s.missing_dlc(&product("2138330"), &product("1903340")));
+        assert!(OwnershipSnapshot::parse(br#"{"steam_owned_app_ids":[620],"token":"not allowed"}"#).is_err());
+        assert!(OwnershipSnapshot::parse(br#"{"steam_owned_app_ids":[620],"steam_owned_dlc":{"1091500":[]}}"#).is_err());
+        assert!(OwnershipSnapshot::parse(br#"{"steam_owned_app_ids":[0]}"#).is_err());
+    }
+
+    #[test]
+    fn dlc_requires_exact_child_type_and_parent_and_valid_price() {
+        let parent = product("1091500");
+        let mut raw = json!({"2138330":{"success":true,"data":{"type":"dlc","steam_appid":2138330,
+            "fullgame":{"appid":"1091500"},"name":"Phantom Liberty","price_overview":{"currency":"AUD","initial":4495,"final":2697,"discount_percent":40}}}});
+        assert!(parse_steam(&raw, "2138330", 100).is_none());
+        let dlc = parse_steam_dlc(&raw, "2138330", &parent, 100).unwrap();
+        assert_eq!(dlc.dlc_parent, Some(parent.clone()));
+        assert_eq!(dlc.current_price(100).unwrap().final_price, 2697);
+        assert!(dlc.current_price(3700).is_none());
+        assert!(parse_steam_dlc(&raw, "2138330", &product("620"), 100).is_none());
+        raw["2138330"]["data"]["type"] = json!("bundle");
+        assert!(parse_steam_dlc(&raw, "2138330", &parent, 100).is_none());
+    }
+
+    #[test]
+    fn hide_owned_alternatives_does_not_join_entitlement() {
+        let games = fixtures();
+        let steam = games.iter().find(|g| g.product == product("1903340")).unwrap();
+        let gog = games.iter().find(|g| g.product == alternative(&steam.product).unwrap()).unwrap();
+        let owns = |p: &Product| p == &steam.product;
+        assert!(!commercial_eligible(steam, true, owns));
+        assert!(!commercial_eligible(gog, true, owns));
+        assert!(!owns(&gog.product));
+        assert!(commercial_eligible(steam, false, owns));
+        assert!(commercial_eligible(gog, true, |_| false)); // disconnected/unknown
+        let mut other = gog.clone();
+        other.product.id = "999999".into();
+        assert!(commercial_eligible(&other, true, owns)); // identical title but different ID
+    }
+
+    #[test]
+    fn cancel_obsolete_followups_and_preserve_exact_detail() {
+        let p = product("1903340");
+        let alt = alternative(&p).unwrap();
+        assert!(request_in_scope(&p, true, true, None, None, true));
+        assert!(!request_in_scope(&p, false, true, None, None, true));
+        assert!(!request_in_scope(&p, true, true, None, None, false));
+        assert!(!request_in_scope(&p, true, true, Some(Store::Gog), None, true));
+        assert!(!request_in_scope(&p, true, false, None, Some(&product("620")), true));
+        assert!(request_in_scope(&alt, true, false, Some(Store::Steam), Some(&p), true));
+        assert!(!request_in_scope(&alt, true, false, Some(Store::Steam), Some(&p), false));
+    }
+
+    #[test]
+    fn carousel_wraps_and_pauses_for_interaction() {
+        assert_eq!(carousel_index(0, 5, -1), Some(4));
+        assert_eq!(carousel_index(4, 5, 1), Some(0));
+        assert_eq!(carousel_index(0, 0, 1), None);
+        assert!(carousel_autoplay(true, true, false, false, 9));
+        assert!(!carousel_autoplay(false, true, false, false, 99));
+        assert!(!carousel_autoplay(true, true, true, false, 99));
+        assert!(!carousel_autoplay(true, true, false, true, 99));
+        assert!(!carousel_autoplay(true, true, false, false, 8));
     }
 }
