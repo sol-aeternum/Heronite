@@ -343,6 +343,14 @@ struct TileArt {
     ext_badges: Vec<ExtCardBadge>,
 }
 
+/// GPUI centres a contained image on both axes. Keep its scale and horizontal
+/// position, but put any spare height above the cover, even as focus grows.
+fn adaptive_art_bounds(frame: Bounds<Pixels>, image: Size<DevicePixels>) -> Bounds<Pixels> {
+    let mut fitted = ObjectFit::Contain.get_bounds(frame, image);
+    fitted.origin.y = frame.bottom() - fitted.size.height;
+    fitted
+}
+
 impl TileArt {
     /// The art with its badges, its corners `inner` rounded.
     fn view(&self, inner: Pixels) -> Div {
@@ -398,6 +406,24 @@ impl TileArt {
                 .when(!circles.is_empty(), |d| d.child(div().flex().gap(u(4.)).children(circles)))
         });
         let picture = match self.src.clone() {
+            // Adaptive textures are decoded single frames. Use the actual art
+            // bounds after the focus border, store strip and name bar.
+            Some(ImageSource::Render(image)) if self.contain => {
+                let top = if top_r { inner } else { px(0.) };
+                let bottom = if bottom_r { inner } else { px(0.) };
+                let corners = Corners { top_left: top, top_right: top, bottom_left: bottom, bottom_right: bottom };
+                let grey = self.grey;
+                canvas(
+                    |_, _, _| (),
+                    move |frame, _, window, _| {
+                        let fitted = adaptive_art_bounds(frame, image.size(0));
+                        window.paint_image(frame, fitted, corners, image, 0, grey).ok();
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element()
+            }
             Some(s) => {
                 let fit = if self.contain { ObjectFit::Contain } else { ObjectFit::Cover };
                 let picture = img(s).size_full().object_fit(fit).grayscale(self.grey);
@@ -690,4 +716,32 @@ pub(super) fn focus_frame(id: impl Into<ElementId>, focused: bool, w: f32, h: f3
         });
         focus_chrome(d, style, t, wpx, hpx).child(content).children(bar)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adaptive_art_bounds;
+    use gpui_kit::{point, px, size, Bounds, DevicePixels, ObjectFit};
+
+    #[test]
+    fn adaptive_art_keeps_the_contained_size_on_the_row_baseline() {
+        // Two resolutions of the same PS1 scan, matching and mismatched
+        // frames, and a tall cover that needs horizontal centring.
+        for (w, h, iw, ih) in [
+            (200., 200., 142, 125),
+            (200., 200., 1136, 1000),
+            (188., 188., 500, 500),
+            (266., 189., 760, 508),
+            (196., 298., 400, 600),
+            (200., 200., 400, 600),
+        ] {
+            let frame = Bounds::new(point(px(23.), px(574. - h)), size(px(w), px(h)));
+            let image = size(DevicePixels(iw), DevicePixels(ih));
+            let centred = ObjectFit::Contain.get_bounds(frame, image);
+            let fitted = adaptive_art_bounds(frame, image);
+            assert_eq!(fitted.size, centred.size);
+            assert_eq!(fitted.left(), centred.left());
+            assert!((fitted.bottom() - frame.bottom()).abs() < px(0.001), "{iw}×{ih} in {w}×{h}");
+        }
+    }
 }
