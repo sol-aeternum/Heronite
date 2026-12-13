@@ -302,7 +302,7 @@ impl ImageStore {
         });
         self.next_gen = generation;
         self.failed.remove(&id);
-        self.pending.insert(id, generation);
+        self.pending.insert(id, (generation, None));
         ready
     }
 

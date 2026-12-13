@@ -6,12 +6,13 @@ use std::sync::Arc;
 use futures::channel::mpsc::UnboundedSender;
 use heronite_data::DataPaths;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, StandardItem, SubMenu};
 
 use heronite_i18n::tr;
 
-use super::common::{click_cmd, current_rows, icon_images, show_hide, Row};
+use super::common::{click_cmd, icon_images, menu_rows, show_hide, Row};
 use super::TrayCmd;
+use crate::system::settings::TrayGames;
 
 /// `_` starts a mnemonic in `ksni` labels; `__` is a literal underscore.
 fn escape_label(s: &str) -> String {
@@ -39,6 +40,8 @@ pub struct HeroniteTray {
     exit_to_tray: bool,
     max_recent: usize,
     window_open: Arc<AtomicBool>,
+    /// The StatusNotifierWatcher (the bar's tray) took the icon.
+    host_online: Arc<AtomicBool>,
     tx: UnboundedSender<TrayCmd>,
 }
 
@@ -49,6 +52,18 @@ impl HeroniteTray {
 }
 
 impl ksni::Tray for HeroniteTray {
+    fn watcher_online(&self) {
+        log::info!("tray icon: the StatusNotifierWatcher is up");
+        self.host_online.store(true, Ordering::Relaxed);
+    }
+
+    /// Keeps the service: the icon comes back when the watcher does.
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        log::info!("tray icon: no StatusNotifierWatcher ({reason:?})");
+        self.host_online.store(false, Ordering::Relaxed);
+        true
+    }
+
     fn id(&self) -> String {
         "app.heronite.Heronite".into()
     }
@@ -71,12 +86,21 @@ impl ksni::Tray for HeroniteTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let open = self.window_open.load(Ordering::Relaxed);
-        current_rows(&self.data_paths, self.max_recent, open)
+        let game = |app_name: String, title: &str| -> MenuItem<Self> {
+            StandardItem {
+                label: escape_label(title),
+                activate: Box::new(move |t: &mut Self| t.send(TrayCmd::Launch(app_name.clone()))),
+                ..Default::default()
+            }
+            .into()
+        };
+        menu_rows(&TrayGames::load(&self.data_paths, self.max_recent), open)
             .into_iter()
             .map(|row| match row {
-                Row::Recent { app_name, title } => StandardItem {
-                    label: escape_label(&title),
-                    activate: Box::new(move |t: &mut Self| t.send(TrayCmd::Launch(app_name.clone()))),
+                Row::Recent { app_name, title } => game(app_name, &title),
+                Row::Favourites { games } => SubMenu {
+                    label: tr!("Favourites").into(),
+                    submenu: games.into_iter().map(|(app_name, title)| game(app_name, &title)).collect(),
                     ..Default::default()
                 }
                 .into(),
@@ -87,8 +111,10 @@ impl ksni::Tray for HeroniteTray {
                         .into()
                 }
                 Row::Quit => StandardItem {
+                    // No icon: bars look `application-exit` up in their own
+                    // icon theme, and one without it (Adwaita has only the
+                    // symbolic one) draws a missing-file picture instead.
                     label: tr!("Quit").into(),
-                    icon_name: "application-exit".into(),
                     activate: Box::new(|t: &mut Self| t.send(TrayCmd::Quit)),
                     ..Default::default()
                 }
@@ -102,6 +128,7 @@ impl ksni::Tray for HeroniteTray {
 pub struct TrayHandle {
     handle: Handle<HeroniteTray>,
     window_open: Arc<AtomicBool>,
+    host_online: Arc<AtomicBool>,
 }
 
 impl TrayHandle {
@@ -120,6 +147,12 @@ impl TrayHandle {
         });
     }
 
+    /// The bar's tray shows the icon (false while [`spawn`]'s
+    /// `wait_for_host` waits for one).
+    pub fn host_online(&self) -> bool {
+        self.host_online.load(Ordering::Relaxed)
+    }
+
     pub fn shutdown(&self) {
         let handle = self.handle.clone();
         // Waiting would block the UI thread while the service winds down.
@@ -130,19 +163,28 @@ impl TrayHandle {
 /// Starts the tray. `None` when there is no StatusNotifier host (no bar with
 /// tray support) or D-Bus is unavailable: the caller then behaves as if the
 /// tray did not exist, so the app can never end up with no window and no icon.
+///
+/// `wait_for_host`: a start with the session may come before the bar's tray
+/// (the StatusNotifierWatcher). The tray then starts without one, and the
+/// icon appears once it does; [`TrayHandle::host_online`] says when. The
+/// caller gives up on it after a while.
 pub fn spawn(
     data_paths: DataPaths,
     dark: bool,
     exit_to_tray: bool,
     max_recent: usize,
     window_open: bool,
+    wait_for_host: bool,
     tx: UnboundedSender<TrayCmd>,
 ) -> Option<TrayHandle> {
     let window_open = Arc::new(AtomicBool::new(window_open));
-    let tray = HeroniteTray { data_paths, dark, exit_to_tray, max_recent, window_open: window_open.clone(), tx };
+    let host_online = Arc::new(AtomicBool::new(true));
+    let tray =
+        HeroniteTray { data_paths, dark, exit_to_tray, max_recent, window_open: window_open.clone(), host_online: host_online.clone(), tx };
     // A Flatpak may not own the `StatusNotifierItem-<pid>-<n>` name.
-    match tray.disable_dbus_name(heronite_platform::flatpak::active()).spawn() {
-        Ok(handle) => Some(TrayHandle { handle, window_open }),
+    let spawned = tray.disable_dbus_name(heronite_platform::flatpak::active()).assume_sni_available(wait_for_host).spawn();
+    match spawned {
+        Ok(handle) => Some(TrayHandle { handle, window_open, host_online }),
         Err(e) => {
             log::warn!("no tray icon: {e}");
             None

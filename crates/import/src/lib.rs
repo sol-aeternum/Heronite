@@ -11,15 +11,20 @@
 //!   arguments, Wine prefix, Wine and environment variables
 //!   ([`collection`]); the others keep asking the launcher.
 //! * [`heroic`] copies the games added by hand in Heroic (they start here)
-//!   and its records of installed Epic, GOG and Amazon games, so those show
-//!   as installed once logged in here; each comes with its game settings
-//!   (its Wine prefix) while it has none here.
+//!   and its records of installed Epic, GOG and Amazon games, with their
+//!   entries in this app's store libraries, so those show as installed
+//!   whether the store is logged in here or not; each comes with its game
+//!   settings (its Wine prefix) while it has none here.
 //! * [`playnite`] reads Playnite's library (a LiteDB file, [`litedb`]) on
 //!   Windows. Its installed games are brought over as this app's own
 //!   ([`transfer`]): they start here, with their settings, emulator, details,
-//!   status, favourite, categories and play time. A game only Playnite can
-//!   start (one of its add-ons', or a script) keeps starting through it, like
-//!   Lutris'.
+//!   status, favourite, categories, rating and play time, and the play
+//!   sessions its Game Activity add-on recorded. A game only
+//!   Playnite can start (one of its add-ons', or a script) keeps starting
+//!   through it, like Lutris'. Its games that are not installed and its
+//!   store games (Steam, Epic, GOG...) come in only when the user picks so
+//!   ([`Include`]). A game it cannot bring over opens its play action's link
+//!   or its store's own link where it has one, else asks Playnite.
 //!
 //! [`detect`] finds this system's launchers ([`Launcher::here`]; on Linux
 //! native or Flatpak, Heroic in `%APPDATA%` on Windows) and reads their libraries: small files, read only. [`sync`] writes the
@@ -42,6 +47,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use heronite_data::launchers::Launcher;
+use heronite_data::steam_roots::linux_candidates;
 use heronite_data::DataPaths;
 
 /// A launcher found on this machine and what its library holds.
@@ -62,14 +68,32 @@ pub struct Found {
 }
 
 impl Found {
-    /// The games it has (for Heroic, the ones added by hand and the
-    /// installed store games).
-    pub fn count(&self) -> usize {
-        self.games.len() + self.heroic.as_ref().map_or(0, |h| h.count())
+    /// The games it has that `include` brings in (for Heroic, the ones added
+    /// by hand and the installed store games).
+    pub fn count(&self, include: Include) -> usize {
+        self.games.iter().filter(|g| include.takes(g)).count() + self.heroic.as_ref().map_or(0, |h| h.count())
     }
 }
 
-/// An installed game of Lutris, Bottles, Faugus or Playnite.
+/// Which games of a launcher come in besides its installed ones of no store
+/// this app brings in itself: the user's picks for Playnite
+/// ([`Launcher::brings_more`]). The default brings in only those.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Include {
+    /// Its games that are not installed ([`Game::not_installed`]).
+    pub not_installed: bool,
+    /// Its games of Steam, Epic, GOG... ([`Game::store`]).
+    pub store_games: bool,
+}
+
+impl Include {
+    pub fn takes(self, game: &Game) -> bool {
+        (self.not_installed || !game.not_installed) && (self.store_games || !game.store)
+    }
+}
+
+/// A game of Lutris, Bottles, Faugus or Playnite (installed, but Playnite's
+/// that [`Include`] picks among).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Game {
     /// The launcher's id for it (Lutris' numeric id, the program's id in
@@ -99,6 +123,18 @@ pub struct Game {
     /// launcher, when it can. Used only when the user picks that its games
     /// start here.
     pub own: Option<Own>,
+    /// The launcher lists it as not installed: it comes in as not installed,
+    /// asking the launcher to start it.
+    pub not_installed: bool,
+    /// A game of a store this app brings in itself (Playnite's Steam, Epic,
+    /// GOG... games): its store's app starts it, or the launcher.
+    pub store: bool,
+    /// The user's rating in the launcher, `1..=5`: copied once, when the
+    /// game has none here.
+    pub stars: Option<u8>,
+    /// The play sessions the launcher recorded (Playnite's Game Activity
+    /// add-on), copied as they come: one deleted here stays deleted.
+    pub sessions: Vec<heronite_data::models::LocalGameSession>,
 }
 
 /// How a game of Lutris, Bottles or Faugus starts here, as its launcher
@@ -132,7 +168,7 @@ pub struct Wine {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Report {
     pub added: usize,
-    /// Entries whose details, install state or play time changed.
+    /// Entries whose details, install state, play time or rating changed.
     pub updated: usize,
 }
 
@@ -157,17 +193,27 @@ pub fn detect(home: &Path, data: &DataPaths) -> Vec<Found> {
     out
 }
 
-/// Brings `found`'s games into the Collection, but the ones the user took
-/// out (`removed`: their app names). `home` is the user's home folder.
-/// `start_here`: the games that can start here without their launcher come
-/// over as this app's own ([`Launcher::can_start_here`]). Blocking (small
-/// files). A library in use is an error: none of its games would be marked
-/// as not installed.
-pub fn sync(paths: &DataPaths, home: &Path, found: &Found, removed: &BTreeSet<String>, start_here: bool) -> Result<Report> {
+/// Brings `found`'s games that `include` takes into the Collection, but the
+/// ones the user took out (`removed`: their app names). `home` is the user's
+/// home folder. `start_here`: the games that can start here without their
+/// launcher come over as this app's own ([`Launcher::can_start_here`]).
+/// Blocking (small files). A library in use is an error: none of its games
+/// would be marked as not installed.
+pub fn sync(
+    paths: &DataPaths,
+    home: &Path,
+    found: &Found,
+    removed: &BTreeSet<String>,
+    start_here: bool,
+    include: Include,
+) -> Result<Report> {
     anyhow::ensure!(!found.in_use, "{} holds its library open", found.launcher.name());
     match &found.heroic {
         Some(library) => heroic::sync(paths, library, removed),
-        None => collection::sync(paths, home, found.launcher, &found.games, removed, start_here),
+        None => {
+            let games: Vec<Game> = found.games.iter().filter(|g| include.takes(g)).cloned().collect();
+            collection::sync(paths, home, found.launcher, &games, removed, start_here)
+        }
     }
 }
 
@@ -190,23 +236,25 @@ pub(crate) fn scalar(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// A Proton build named `name` in Steam's folders of builds added by hand
-/// (`compatibilitytools.d`, native or Flatpak Steam).
+/// A Proton build named `name` in Steam's folders of builds added by hand:
+/// the `compatibilitytools.d` of every folder a Linux Steam can be in
+/// ([`linux_candidates`]: native, Flatpak, Snap), the one in the user's data
+/// folder first.
 pub(crate) fn proton_named(home: &Path, name: &str) -> Option<Wine> {
     let name = name.trim();
     if name.is_empty() || name.contains('/') {
         return None;
     }
     let data = xdg(home, "XDG_DATA_HOME", ".local/share");
-    [
-        data.join("Steam/compatibilitytools.d"),
-        home.join(".steam/root/compatibilitytools.d"),
-        home.join(".var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d"),
-    ]
-    .into_iter()
-    .map(|d| d.join(name).join("proton"))
-    .find(|p| p.is_file())
-    .map(|p| Wine { bin: p.to_string_lossy().into_owned(), name: name.to_string(), proton: true })
+    let mut roots = linux_candidates(home, Some(&data));
+    let steam = data.join("Steam");
+    // Stable: the other folders keep their order.
+    roots.sort_by_key(|root| *root != steam);
+    roots.into_iter().map(|root| root.join("compatibilitytools.d").join(name).join("proton")).find(|p| p.is_file()).map(|p| Wine {
+        bin: p.to_string_lossy().into_owned(),
+        name: name.to_string(),
+        proton: true,
+    })
 }
 
 /// The `KEY=value` words a command line starts with (shell words): its
@@ -234,4 +282,64 @@ pub(crate) fn xdg(home: &Path, var: &str, default: &str) -> PathBuf {
     let own = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home);
     let var = if heronite_platform::flatpak::active() { format!("HOST_{var}") } else { var.to_string() };
     std::env::var_os(var).filter(|_| own).map(PathBuf::from).unwrap_or_else(|| home.join(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heronite_data::steam_roots::{flatpak_steam_data_root, flatpak_steam_root, snap_steam_root};
+
+    /// A Proton build named `name` in the Steam folder `root`; its `proton`.
+    fn build(root: &Path, name: &str) -> PathBuf {
+        let proton = root.join("compatibilitytools.d").join(name).join("proton");
+        std::fs::create_dir_all(proton.parent().unwrap()).unwrap();
+        std::fs::write(&proton, "").unwrap();
+        proton
+    }
+
+    /// The `proton` of the build named `name`, as a path (`\` and `/` alike).
+    fn found(home: &Path, name: &str) -> Option<PathBuf> {
+        proton_named(home, name).map(|wine| PathBuf::from(wine.bin))
+    }
+
+    #[test]
+    fn a_proton_build_is_found_in_every_steam_folder() {
+        let folders: [fn(&Path) -> PathBuf; 6] = [
+            |home| home.join(".local/share/Steam"),
+            |home| home.join(".steam/root"),
+            |home| home.join(".steam/debian-installation"),
+            flatpak_steam_root,
+            flatpak_steam_data_root,
+            snap_steam_root,
+        ];
+        for folder in folders {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let proton = build(&folder(home), "GE-Proton9-1");
+            let wine = proton_named(home, " GE-Proton9-1 ").unwrap_or_else(|| panic!("no build in {}", proton.display()));
+            assert_eq!((Path::new(&wine.bin), wine.name.as_str(), wine.proton), (proton.as_path(), "GE-Proton9-1", true));
+            assert_eq!(found(home, "GE-Proton8-1"), None);
+        }
+    }
+
+    #[test]
+    fn the_build_of_the_users_data_folder_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let snap = build(&snap_steam_root(home), "Proton-Custom");
+        assert_eq!(found(home, "Proton-Custom"), Some(snap));
+        let flatpak = build(&flatpak_steam_root(home), "Proton-Custom");
+        assert_eq!(found(home, "Proton-Custom"), Some(flatpak));
+        build(&home.join(".steam/steam"), "Proton-Custom");
+        let data = build(&home.join(".local/share/Steam"), "Proton-Custom");
+        assert_eq!(found(home, "Proton-Custom"), Some(data));
+    }
+
+    #[test]
+    fn a_name_that_is_no_folder_name_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        build(&dir.path().join(".local/share/Steam"), "GE-Proton9-1");
+        assert_eq!(found(dir.path(), ""), None);
+        assert_eq!(found(dir.path(), "../compatibilitytools.d/GE-Proton9-1"), None);
+    }
 }

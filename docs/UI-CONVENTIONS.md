@@ -464,7 +464,10 @@ with the icon read from the client's `.exe`; `services/clients/shortcuts.rs`, `H
 the games it installed (Show selects one in the Collection) and an About card with the anti-cheats that keep some of
 its games off Linux. The EA page adds "Your EA library" under the sign-in: the optional EA account, connected in the
 login window, with the games it owns, "Read library now" and "Disconnect" (`pages/clients/ea.rs`;
-`HERONITE_DEBUG_EA_ACCOUNT=signed|out|error`).
+`HERONITE_DEBUG_EA_ACCOUNT=signed|out|error`). Ubisoft Connect's page says how many games the account owns under
+"Signed in", once its cache was read (with each sync, no sign-in; `HERONITE_DEBUG_CLIENT=ubisoft:owned`). A store app that knows the account's library (EA account, Ubisoft Connect's
+cache) shows "N games · M installed" in the Stores list like the stores; Battle.net and Rockstar Games, which only
+tell what they installed, show "N games" or "Ready".
 The ☰ Emulators page (`pages/emulators/`) has the same layout (`side_nav`): the list holds "All emulators" (counts, what
 needs attention with its fix, every ROM folder, "Scan all folders now"), then each emulator with its icon
 (`emulators::icon`: Dolphin's and RetroArch's logos, an icon drawn for each other emulator of the catalog, a gamepad
@@ -1076,7 +1079,12 @@ end of a field's label line, after the caption of a card that is one setting or 
 console: a dot after the label, Y resets, a "Reset this tab" row). A new setting is one entry of its
 `GROUPS`, keyed by the row, input or setting id. The Launch tab ends with "How the game starts"
 (`launch_preview.rs`): the command and variables of a launch built from the settings on screen, grouped
-by the setting each comes from (`HERONITE_DEBUG_PREVIEW=1` opens it).
+by the setting each comes from (`HERONITE_DEBUG_PREVIEW=1` opens it). Performance's "Image" card ends with
+gamescope (Linux only): one row with its switch and, while it is on, a chevron (⌄ / ⌃) that shows or hides its
+settings indented under it (upscale method and FSR / NIS sharpness, sizes, window, HDR, mouse, extra options); turning
+it on opens them, and closed the row's line sums them up ("1280×720 → 2560×1440 · AMD FSR 1 · Fullscreen · HDR").
+HDR is only `--hdr-enabled`: gamescope itself sets `DXVK_HDR` for the game, `1` when the desktop shows HDR.
+`HERONITE_DEBUG_GAMESCOPE=1` acts as if it were installed, `=open` with its settings shown.
 
 **Mods manager** (`dialogs/mods/`, `docs/MODS.md`): a 720px `drawer` for one game, opened by the game action "Mods" (context
 menu in the group of ReShade, palette; installed PC games, not emulated, not console mode), by the "Mods" row of the facts card
@@ -1754,7 +1762,9 @@ Replay controls, live Linux FPS controls and Bluetooth disconnect are hidden.
   `HERONITE_DEBUG_METADATA_OPEN` also takes an extension's id (its row opens once the extensions are loaded).
   Extensions (`dialogs/extensions/`): `HERONITE_DEBUG_DIALOG=sources[:<id>]` opens "Get more sources" (that entry
   picked) and `HERONITE_DEBUG_DIALOG=extension-file:<path>` the installer of a package (a zip, a folder, or a file in
-  it; nothing is installed until Install is pressed: use a data copy). `HERONITE_DEBUG_EXTENSIONS=<state>[+<state>…]`
+  it; nothing is installed until Install is pressed: use a data copy), and `extension-package:<path>` the installer
+  of a general extension's package or folder (☰ → Add-ons → Extensions, as "Install from file…" opens it).
+  `HERONITE_DEBUG_EXTENSIONS=<state>[+<state>…]`
   makes the lists up, without the network: `list` (the two examples and made-up sources, one adult, one for a newer
   Heronite), `update` (the installed extensions count as from the app's list, which offers Wikipedia 1.1.0), `old`
   (a copy 3 days old, not readable now), `offline`, `404`, `invalid`, `empty`, `other` (a list the user added), `lists`

@@ -14,7 +14,7 @@ use heronite_launch::wine_tools::WineTool;
 use serde_json::{json, Value};
 
 use super::advanced::{PairTable, ENV, WRAPPERS};
-use super::gamescope::{UPSCALE_METHODS, WINDOW_TYPES};
+use super::gamescope::{has_sharpness, sharpness_index, sharpness_options, sharpness_value, UPSCALE_METHODS, WINDOW_TYPES};
 use super::logic::{self, launcher_args_error, pairs};
 use super::saves::{GOG_MODES, MODES};
 use super::{GlobalView, Section, SettingsPanel};
@@ -28,9 +28,11 @@ use crate::icons::Icon;
 use crate::system::settings::KEY_RESTORE_AFTER_GAME;
 use heronite_i18n::tr;
 use heronite_launch::steam::{KEY_CLOSE_AFTER_GAME, KEY_START_SILENT};
+use heronite_launch::KEY_FOCUS_ONLY;
 
 mod antimicrox;
 mod fps;
+mod frame_gen;
 mod gpu;
 mod lsfg;
 mod sandbox;
@@ -438,7 +440,7 @@ impl SettingsPanel {
         v.push(self.c_mangohud(false));
         v.extend(self.c_replay(cx));
         v.extend(self.c_fps(false));
-        v.extend(self.c_lsfg(false));
+        v.extend(self.c_frame_gen(false, cx));
         v.push(Self::c_header(tr!("Image")));
         if !native {
             v.extend(self.c_fsr());
@@ -665,14 +667,23 @@ impl SettingsPanel {
         let gs_toggle = |field: &'static str, label: &str| {
             item(Row::toggle(SharedString::from(format!("g:{field}")), label.to_string(), self.gs_flag(field)), Act::GsToggle(field))
         };
-        let mut v = vec![gs_toggle("enableUpscaling", tr!("gamescope upscaling"))];
+        let mut v = vec![gs_toggle("enableUpscaling", tr!("gamescope"))];
         if self.gs_flag("enableUpscaling") {
             v.push(gs_choice("c:gs-method", "upscaleMethod", tr!("Upscale method"), &UPSCALE_METHODS));
+            if has_sharpness(g.get("upscaleMethod").and_then(Value::as_str).unwrap_or("")) {
+                let current = g.get("sharpness").and_then(Value::as_str).unwrap_or("");
+                let opts = sharpness_options().into_iter().map(SharedString::from).collect();
+                v.push(item(
+                    Row::choice("c:gs-sharpness", tr!("Sharpness"), opts, sharpness_index(current)),
+                    Act::Choice(Rc::new(|this, i, cx| this.set_gamescope("sharpness", Value::String(sharpness_value(i)), cx))),
+                ));
+            }
             v.push(self.c_text("gs.gameWidth", tr!("Game width"), cx));
             v.push(self.c_text("gs.gameHeight", tr!("Game height"), cx));
             v.push(self.c_text("gs.upscaleWidth", tr!("Screen width"), cx));
             v.push(self.c_text("gs.upscaleHeight", tr!("Screen height"), cx));
             v.push(gs_choice("c:gs-window", "windowType", tr!("Window"), &WINDOW_TYPES));
+            v.push(gs_toggle("enableHdr", "HDR"));
             v.push(gs_toggle("enableForceGrabCursor", tr!("Keep the mouse in the game")));
             v.push(self.c_text("gs.additionalOptions", tr!("Extra gamescope options"), cx));
         }
@@ -868,6 +879,18 @@ impl SettingsPanel {
                 false,
             ),
         ]);
+        // Only where the desktop can say which window has the focus.
+        if heronite_overlay::game_window::tells_focus() {
+            v.push(self.c_toggle(
+                KEY_FOCUS_ONLY,
+                false,
+                tr!("Count play time only while the game is in focus"),
+                Some(tr!(
+                    "Time with another window in focus for more than 10 seconds is not counted. A game whose window the desktop cannot identify counts the whole time"
+                )),
+                false,
+            ));
+        }
         if supported(Feature::DesktopShortcuts) {
             v.extend([
                 Self::c_header(tr!("Game shortcuts")),
@@ -1121,6 +1144,8 @@ impl PadTarget for SettingsPanel {
                     self.set_gamescope(field, Value::Bool(!now), cx);
                 }
                 (Act::Choice(pick), RowValue::Choice { index, .. }) => pick(self, index, cx),
+                // A switch that is not one setting (frame generation's).
+                (Act::Do(run), RowValue::Toggle(_)) => run(self, window, cx),
                 _ => {}
             },
             Outcome::Activate(id) => match act(&id) {
