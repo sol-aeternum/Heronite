@@ -1888,9 +1888,13 @@ fn gog_port() -> std::sync::MutexGuard<'static, ()> {
 
 fn galaxy_rig(signed_in: bool) -> (Rig, String) {
     let r = rig();
-    let bin = heronite_launch::store_tools::COMET.data_bin(&r.paths);
+    // A mock in the managed location fails the release hash check and
+    // prompts a real download. Pick the fixture explicitly and run offline.
+    let bin = r.paths.root.join("mock-comet");
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
     fs::write(&bin, "comet").unwrap();
+    json_store::write(&r.paths.global_config(), &serde_json::json!({"defaultSettings": {"altCometBin": bin}})).unwrap();
+    r.launcher.set_prep_services(services(false, None));
     let login = heronite_launch::galaxy::GalaxyLogin {
         access_token: "SECRET-ACCESS".into(),
         refresh_token: "SECRET-REFRESH".into(),
