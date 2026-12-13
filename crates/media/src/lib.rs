@@ -9,10 +9,12 @@
 //! * [`trash_screenshot`] - move an original to the freedesktop trash.
 //! * [`capture`]  - global-shortcut screen capture (port of `capture.ts`).
 //! * [`compress`] - lossless PNG -> WebP conversion of the captures (this app only).
-//! * [`stream`]   - a video played into frames (ffmpeg), for the store trailers.
+//! * [`gameplay`] - local gameplay review checks for console Attract.
+//! * [`stream`]   - a video played into frames (ffmpeg).
 
 pub mod capture;
 pub mod compress;
+pub mod gameplay;
 pub mod list;
 pub mod matching;
 pub mod posters;

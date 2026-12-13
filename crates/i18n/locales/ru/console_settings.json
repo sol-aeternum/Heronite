@@ -28,6 +28,8 @@
   "Controller in the background": "Контроллер на фоне",
   "Hints as": "Отображение подсказок",
   "Only the current one, large at the left": "Только текущая, крупно слева",
+  "Play reviewed local gameplay once per slide with motion set to Full.": "При полной анимации каждый слайд один раз показывает проверенную локальную запись игрового процесса.",
+  "Play silent clips": "Показывать видео без звука",
   "Side by side": "Рядом друг с другом",
   "The panel lists the buttons one per row and leaves the screen its room.": "Панель выводит кнопки по одной в ряд, оставляя больше места на экране.",
   "by {author}": "от {author}",

@@ -905,6 +905,9 @@ pub struct ConsolePrefs {
     /// Add matching cartridge or disc art to prominent console game logos.
     pub show_physical_media_logos: bool,
     pub idle: Idle,
+    /// Play a reviewed local gameplay clip once during its slide.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_clips: bool,
     /// The tab shown last (`nav.startOn: last`).
     pub last_tab: usize,
     /// The filter choices console mode starts with next time.
@@ -927,6 +930,7 @@ impl Default for ConsolePrefs {
             fullscreen: true,
             show_physical_media_logos: false,
             idle: Idle::Off,
+            idle_clips: false,
             last_tab: 0,
             kept_filters: KeptFilters::default(),
             controller: ControllerPrefs::default(),

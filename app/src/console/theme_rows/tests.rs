@@ -74,6 +74,20 @@ fn startup_options_live_in_the_prefs_not_the_theme() {
 }
 
 #[test]
+fn clips_only_apply_to_the_slideshow_and_do_not_change_the_theme() {
+    let enabled = |p: &ConsolePrefs| rows_of(p, Card::Startup).into_iter().find(|r| r.id == "startup.idle_clips").unwrap().enabled;
+    let mut p = ConsolePrefs::default();
+    assert!(!p.idle_clips && !enabled(&p));
+    assert!(change(&mut p, "startup.idle", choice(1)));
+    assert!(enabled(&p));
+    assert!(change(&mut p, "startup.idle_clips", Value::Toggle(true)));
+    assert!(p.idle_clips);
+    assert!(change(&mut p, "startup.idle", choice(2)));
+    assert!(!enabled(&p));
+    assert_eq!(p.theme, ConsolePrefs::default().theme);
+}
+
+#[test]
 fn tabs_stay_between_one_and_four() {
     let mut p = ConsolePrefs::default();
     let add = Command::new("tab.add", Arg::Press);

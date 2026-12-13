@@ -111,6 +111,20 @@ fn old_console_prefs_keep_plain_logos_until_opted_in() {
 }
 
 #[test]
+fn silent_clips_are_opt_in_and_absent_from_existing_preferences() {
+    let mut p: ConsolePrefs = serde_json::from_value(json!({"idle":"attract"})).unwrap();
+    assert!(!p.idle_clips);
+    let original = serde_json::to_vec(&p).unwrap();
+    assert!(serde_json::to_value(&p).unwrap().get("idleClips").is_none());
+    p.idle_clips = true;
+    let value = serde_json::to_value(&p).unwrap();
+    assert_eq!(value["idleClips"], true);
+    assert_eq!(serde_json::from_value::<ConsolePrefs>(value).unwrap(), p);
+    p.idle_clips = false;
+    assert_eq!(serde_json::to_vec(&p).unwrap(), original);
+}
+
+#[test]
 fn prefs_and_store_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths { config: dir.path().join("config"), cache: dir.path().join("cache") };

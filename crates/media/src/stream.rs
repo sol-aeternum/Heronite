@@ -71,13 +71,22 @@ impl Stream {
     /// Starts playing `spec`, calling `on` from a thread of its own for each
     /// frame, then once with [`StreamEvent::Ended`] or
     /// [`StreamEvent::Failed`] (never after [`stop`](Self::stop)).
-    pub fn start(spec: StreamSpec, mut on: impl FnMut(StreamEvent) + Send + 'static) -> Stream {
+    pub fn start(spec: StreamSpec, on: impl FnMut(StreamEvent) + Send + 'static) -> Stream {
+        Self::open(spec, false, on)
+    }
+
+    /// One local movie, with neither network protocols nor a sound output.
+    pub fn silent_file(spec: StreamSpec, on: impl FnMut(StreamEvent) + Send + 'static) -> Stream {
+        Self::open(spec, true, on)
+    }
+
+    fn open(spec: StreamSpec, local: bool, mut on: impl FnMut(StreamEvent) + Send + 'static) -> Stream {
         let child: Arc<Mutex<Option<Child>>> = Arc::default();
         let stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::default();
         let stopped = Arc::new(AtomicBool::new(false));
         let (slot, keys, stop) = (child.clone(), stdin.clone(), stopped.clone());
         let spawned = std::thread::Builder::new().name("video-stream".into()).spawn(move || {
-            let end = run(&spec, &slot, &keys, &stop, &mut on);
+            let end = run(&spec, local, &slot, &keys, &stop, &mut on);
             if !stop.load(Ordering::SeqCst) {
                 on(end);
             }
@@ -146,8 +155,8 @@ fn volume_command(volume: f32) -> String {
 
 /// ffmpeg's arguments for `spec`. With sound it reads its command keys
 /// (the volume), else it never reads its stdin.
-fn args(spec: &StreamSpec) -> Vec<String> {
-    let sound = spec.sound && sound_supported();
+fn args(spec: &StreamSpec, local: bool) -> Vec<String> {
+    let sound = !local && spec.sound && sound_supported();
     // Two decoder threads and one for the filters are plenty for 480p; by
     // default ffmpeg starts dozens and holds about 40 MB more.
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-filter_threads", "1"].map(String::from).to_vec();
@@ -156,8 +165,13 @@ fn args(spec: &StreamSpec) -> Vec<String> {
     }
     // A local playlist names files and web addresses side by side.
     let input = |a: &mut Vec<String>, src: &str| {
-        a.extend(["-threads", "2", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-re"].map(String::from));
-        if spec.looped {
+        let protocols = if local { "file" } else { "file,http,https,tcp,tls,crypto" };
+        a.extend(["-threads", "2", "-protocol_whitelist", protocols, "-re"].map(String::from));
+        if local {
+            // Do not follow playlists. Disable sound on input as well as output.
+            a.extend(["-xerror", "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-an", "-sn", "-dn"].map(String::from));
+        }
+        if !local && spec.looped {
             a.extend(["-stream_loop".into(), "-1".into()]);
         }
         if spec.start > 0. {
@@ -175,7 +189,9 @@ fn args(spec: &StreamSpec) -> Vec<String> {
         _ => None,
     };
     let (w, h) = (spec.width, spec.height);
-    a.extend(["-map".into(), "0:v:0".into(), "-an".into(), "-sn".into()]);
+    // Uppercase V excludes attached covers and thumbnails from local clips.
+    let video = if local { "0:V:0" } else { "0:v:0" };
+    a.extend(["-map".into(), video.into(), "-an".into(), "-sn".into()]);
     a.extend([
         "-vf".into(),
         {
@@ -214,6 +230,7 @@ fn args(spec: &StreamSpec) -> Vec<String> {
 
 fn run(
     spec: &StreamSpec,
+    local: bool,
     slot: &Mutex<Option<Child>>,
     keys: &Mutex<Option<ChildStdin>>,
     stop: &AtomicBool,
@@ -223,8 +240,8 @@ fn run(
         return StreamEvent::Failed("ffmpeg is not installed".into());
     }
     let mut cmd = command(Tool::Ffmpeg);
-    let sound = spec.sound && sound_supported();
-    cmd.args(args(spec)).stdin(if sound { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let sound = !local && spec.sound && sound_supported();
+    cmd.args(args(spec, local)).stdin(if sound { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     guard(&mut cmd);
     let mut child = match spawn(&mut cmd) {
         Ok(c) => c,
@@ -260,11 +277,16 @@ fn run(
         on(StreamEvent::Frame(Decoded { width: spec.width, height: spec.height, bgra }));
     }
     keys.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // A clip may close stdout before exiting. Keep the process available to
+    // stop() on wake or timeout instead of holding its lock across wait().
+    while local && slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let status = slot.lock().unwrap_or_else(|e| e.into_inner()).take().and_then(|mut c| c.wait().ok());
     let errors = errors.join().unwrap_or_default();
     match status {
         _ if stop.load(Ordering::SeqCst) => StreamEvent::Ended,
-        _ if frames > 0 => StreamEvent::Ended,
+        _ if frames > 0 && (!local || status.is_some_and(|s| s.success())) => StreamEvent::Ended,
         Some(s) if s.success() => StreamEvent::Failed("no picture".into()),
         _ => {
             let why = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg stopped").trim().to_owned();
@@ -296,7 +318,7 @@ mod tests {
 
     #[test]
     fn without_sound_only_the_picture_is_read() {
-        let a = args(&spec());
+        let a = args(&spec(), false);
         assert_eq!(a.iter().filter(|x| *x == "-i").count(), 1);
         assert!(!a.contains(&"pulse".to_string()));
         assert!(!a.contains(&"-ss".to_string()));
@@ -306,24 +328,38 @@ mod tests {
 
     #[test]
     fn a_background_fills_its_frame_and_loops() {
-        let a = args(&StreamSpec { fill: true, looped: true, filter: Some("gblur=sigma=2".into()), ..spec() });
+        let a = args(&StreamSpec { fill: true, looped: true, filter: Some("gblur=sigma=2".into()), ..spec() }, false);
         assert!(a.iter().any(|x| x == "fps=30,scale=854:480:force_original_aspect_ratio=increase,crop=854:480,gblur=sigma=2"));
         let looped = a.iter().position(|x| x == "-stream_loop").unwrap();
         assert_eq!(a[looped + 1], "-1");
         assert!(looped < a.iter().position(|x| x == "-i").unwrap(), "an input option");
-        assert!(!args(&spec()).contains(&"-stream_loop".to_string()));
+        assert!(!args(&spec(), false).contains(&"-stream_loop".to_string()));
+    }
+
+    #[test]
+    fn local_clips_open_only_the_picture_and_cannot_follow_a_web_playlist() {
+        let clip = StreamSpec { sound: true, audio: Some("https://example.invalid/audio".into()), looped: true, ..spec() };
+        let a = args(&clip, true);
+        assert!(a.windows(2).any(|s| s == ["-protocol_whitelist", "file"]));
+        assert!(a.windows(2).any(|s| s == ["-map", "0:V:0"]));
+        let input = a.iter().position(|arg| arg == "-i").unwrap();
+        assert!(a[..input].iter().any(|arg| arg == "-an"));
+        assert!(a[input..].iter().any(|arg| arg == "-an"));
+        assert!(a[..input].iter().any(|arg| arg == "-format_whitelist"));
+        assert_eq!(a.iter().filter(|s| *s == "-i").count(), 1);
+        assert!(!a.iter().any(|s| s == "pulse" || s == "-filter:a" || s == "-stream_loop" || s.contains("http")));
     }
 
     #[test]
     fn the_volume_command_is_one_clamped_line() {
         assert_eq!(volume_command(0.5), "volume -1 volume 0.500\n");
         assert_eq!(volume_command(3.), "volume -1 volume 1.000\n");
-        assert!(args(&spec()).contains(&"-nostdin".to_string()), "without sound ffmpeg never reads its stdin");
+        assert!(args(&spec(), false).contains(&"-nostdin".to_string()), "without sound ffmpeg never reads its stdin");
     }
 
     #[test]
     fn a_later_start_seeks_each_input() {
-        let a = args(&StreamSpec { start: 12.5, ..spec() });
+        let a = args(&StreamSpec { start: 12.5, ..spec() }, false);
         let at = a.iter().position(|x| x == "-ss").unwrap();
         assert_eq!(a[at + 1], "12.500");
         assert!(at < a.iter().position(|x| x == "-i").unwrap(), "seeking the input, not decoding up to it");
