@@ -15,12 +15,14 @@ mod companions;
 mod console;
 mod fixes;
 mod fps_limit;
+mod frame_gen;
 mod gamescope;
 mod general;
 mod gpu;
 mod launch_preview;
 pub mod logic;
 mod lsfg;
+mod mako;
 mod other;
 mod parts;
 mod prefix_menu;
@@ -194,12 +196,20 @@ pub struct SettingsPanel {
     /// What the game's Proton offers the GPU tab: `(its bin, features)`.
     pub(super) proton_features: Option<(String, heronite_launch::gpu::detect::ProtonFeatures)>,
     pub(super) gamescope_installed: bool,
+    /// gamescope's settings are shown under its row (it opens them when
+    /// turned on; its chevron shows or hides them).
+    pub(super) gamescope_open: bool,
     pub(super) mangohud_installed: bool,
     pub(super) runtimes: (bool, bool),
     /// Frame generation on this machine (`None` while looked for).
     pub(super) lsfg: Option<heronite_launch::lsfg::Install>,
     /// `lsfg-vk-ui`, when installed.
     pub(super) lsfg_ui: Option<String>,
+    /// MAKO on this computer: installed, updates, downloads.
+    mako: mako::MakoUi,
+    /// The frame generation method last on in this panel: turning the
+    /// switch on again picks it.
+    fg_last: Option<heronite_launch::frame_gen::Method>,
     /// The ReShade section (read when the Performance tab opens).
     reshade: reshade::ReshadeUi,
     /// The umu database, for the Game fixes section (`None` while read).
@@ -327,14 +337,18 @@ impl SettingsPanel {
             tool_toggle: None,
             machine: None,
             proton_features: None,
+            // `HERONITE_DEBUG_GAMESCOPE=1`: as if gamescope were installed (`=open`: and its settings shown).
             gamescope_installed: crate::env::flag("HERONITE_DEBUG_GAMESCOPE")
                 || heronite_launch::Probe::which(&heronite_launch::SystemProbe, "gamescope").is_some(),
+            gamescope_open: crate::env::value("HERONITE_DEBUG_GAMESCOPE").as_deref() == Some("open"),
             // `HERONITE_DEBUG_NO_MANGOHUD=1`: as if MangoHud were not installed.
             mangohud_installed: !crate::env::flag("HERONITE_DEBUG_NO_MANGOHUD")
                 && heronite_launch::Probe::which(&heronite_launch::SystemProbe, "mangohud").is_some(),
             runtimes,
             lsfg: None,
             lsfg_ui: None,
+            mako: Default::default(),
+            fg_last: None,
             reshade: Default::default(),
             umu: None,
             sandbox_host: None,
@@ -363,6 +377,7 @@ impl SettingsPanel {
             this.global_wine = Some(logic::wine_of(&game_config::load_global(&this.paths, &this.home)).name);
         }
         this.load_lsfg(cx);
+        this.load_mako(cx);
         if this.section == Section::Performance {
             this.load_reshade(false, cx);
         }
@@ -491,6 +506,8 @@ impl SettingsPanel {
             "upscaleHeight": "",
             "upscaleWidth": "",
             "upscaleMethod": "fsr",
+            "enableHdr": false,
+            "sharpness": "",
             "fpsLimiter": "",
             "fpsLimiterNoFocus": "",
             "additionalOptions": ""

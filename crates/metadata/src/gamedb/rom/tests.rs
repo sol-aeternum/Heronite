@@ -112,14 +112,14 @@ fn offline_accepts_an_expired_complete_snapshot_and_rejects_missing_or_conflicti
     let path = root(&ctx).join("buckets/ex.json");
     save(&path, &json!({"8":{"name":TITLE}}));
     let expired = std::time::SystemTime::now() - FRESH - MISS_FRESH;
-    std::fs::File::open(&path).unwrap().set_modified(expired).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(expired).unwrap();
     assert!(matches!(read(), Lookup::Unreachable));
     let path = detail_path(&ctx, 8);
     let released = json!([{"platform":24,"y":2001}]);
     save(&path, &game(9, &[24], released.clone()));
     assert!(matches!(read(), Lookup::Unreachable));
     save(&path, &game(8, &[24], released));
-    std::fs::File::open(&path).unwrap().set_modified(expired).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(expired).unwrap();
     assert!(matches!(read(), Lookup::Found(RomSeries::Matched { id: 8, .. })));
     assert!(matches!(state.rom_series(&ctx, "nintendo_gameboy", &lb(), true), Lookup::Skipped));
     assert!(matches!(state.rom_series(&ctx, SYSTEM, &ReleaseIdentity { released: None, ..lb() }, true), Lookup::Skipped));
@@ -157,7 +157,7 @@ fn incomplete_legacy_evidence_can_be_retried_offline_but_a_catalogue_conflict_co
     let mut old = game(8, &[24, 41], json!([{"date":992217600,"y":2001}]));
     save(&path, &old);
     let expired = std::time::SystemTime::now() - FRESH - MISS_FRESH;
-    std::fs::File::open(&path).unwrap().set_modified(expired).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(expired).unwrap();
     assert!(matches!(state.rom_series(&ctx, SYSTEM, &lb(), true), Lookup::Unreachable));
 
     old["name"] = json!("Different release");

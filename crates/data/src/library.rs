@@ -264,6 +264,8 @@ impl CollectionGame {
         // What Xbox network counted (every device, Heronite's sessions
         // included): the larger total and the later play win.
         let (store_minutes, store_last) = crate::xbox::played(meta.as_deref());
+        // Without the time the sessions here left out in the background.
+        let store_minutes = crate::models::store_minutes_played(store_minutes, timestamp.map_or(0.0, |t| t.away_minutes()));
         let minutes = minutes.max(store_minutes as f64);
         let last_played = crate::xbox::later(timestamp.and_then(|t| non_empty(&t.last_played)), store_last);
         Self {
@@ -892,6 +894,26 @@ impl Library {
     pub fn changed_on_disk(&self) -> bool {
         take_stamp(&self.files) != self.stamp
     }
+
+    /// The state of the files the library was built from, to tell later
+    /// whether they changed without keeping the library.
+    pub fn stamp(&self) -> LibraryStamp {
+        LibraryStamp { files: self.files.clone(), stamp: self.stamp.clone() }
+    }
+}
+
+/// [`Library::stamp`]: the library's files as they were when it was loaded.
+#[derive(Debug, Clone)]
+pub struct LibraryStamp {
+    files: Vec<PathBuf>,
+    stamp: FileStamp,
+}
+
+impl LibraryStamp {
+    /// Like [`Library::changed_on_disk`].
+    pub fn changed_on_disk(&self) -> bool {
+        take_stamp(&self.files) != self.stamp
+    }
 }
 
 /// Builders for the unit tests of the other modules.
@@ -1174,8 +1196,14 @@ mod tests {
         let keys: Vec<_> = with_hidden.games.iter().map(|g| (g.key.as_str(), g.hidden)).collect();
         assert_eq!(keys, [("sideload_a", false), ("sideload_h", true), ("legendary_a", false), ("gog_g", false)]);
         assert!(!lib.changed_on_disk());
+        let stamp = lib.stamp();
+        drop(with_hidden);
+        assert!(!stamp.changed_on_disk());
         w(paths.store_config(), r#"{"games":{"hidden":[]}}"#);
         assert!(lib.changed_on_disk());
+        // The stamp tells the same without the library.
+        drop(lib);
+        assert!(stamp.changed_on_disk());
     }
 
     #[test]

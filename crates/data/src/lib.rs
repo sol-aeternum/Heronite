@@ -67,6 +67,7 @@ pub mod stats;
 pub mod status;
 pub mod status_history;
 pub mod steam_owned;
+pub mod steam_roots;
 pub mod steam_tags;
 pub mod store_folders;
 pub mod timeline;
@@ -75,7 +76,7 @@ pub mod xbox;
 
 pub use art::{ArtContext, ImageRef};
 pub use collection::{FacetFilters, FacetKind, InstallFilter, SortMode, StatusGroup, ViewQuery};
-pub use library::{CollectionGame, Library};
+pub use library::{CollectionGame, Library, LibraryStamp};
 pub use num::JsNum;
 pub use organize::GroupBy;
 pub use paths::{AppPaths, DataPaths};
