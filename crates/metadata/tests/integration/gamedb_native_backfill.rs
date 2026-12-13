@@ -157,7 +157,9 @@ fn stale_and_misfiled_details_are_revalidated_by_id_and_store_without_an_overlay
     let games = json!({"games":{"gog:300":gog, "sideload:steam_1":record("steam_1", 1)}});
     json_store::write(&path, &games).unwrap();
     cache(&paths, 1, &detail(1, "1"));
-    fs::File::open(paths.source_cache_dir("gamedb").join("v1/games/1.json"))
+    fs::File::options()
+        .write(true)
+        .open(paths.source_cache_dir("gamedb").join("v1/games/1.json"))
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();

@@ -316,6 +316,9 @@ fn legacy_index_never_treats_unknown_release_type_as_retail() {
     assert_eq!(fs::read(sample.paths.metadata()).unwrap(), before);
     // Ordinary lookups keep serving the previous index.
     assert_eq!(LaunchBox::new().by_id(&sample.paths, ID).into_option().unwrap().name, TITLE);
+    // Release the first service's SQLite handle before a second service
+    // replaces the index. Windows cannot replace an open database.
+    drop(sample.svc);
     // A refresh must rebuild the index even when the remote archive's ETag
     // still matches the one that produced the legacy index.
     write(&sample.paths.source_cache_dir("launchbox").join("state.json"), json!({"etag":"test-tag","refreshedAt":1,"games":10}));
