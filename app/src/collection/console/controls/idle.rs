@@ -4,18 +4,20 @@
 //! and is swallowed. Timers run only while the screen is shown.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::console_theme::Idle as IdleMode;
-use heronite_images::Variant;
+use heronite_images::{ImageRef, Variant};
+use heronite_media::gameplay;
 
 use super::super::super::CollectionView;
 use super::super::backdrop::{backdrop_id, backdrop_size};
 use crate::console::kit::{self, u};
-use crate::console::{look, motion};
+use crate::console::{look, motion, themes};
 use crate::theme;
+use crate::ui::video::VideoPlayer;
 
 /// Quiet time before the idle screen shows.
 pub(super) const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -31,6 +33,16 @@ pub(super) struct Idle {
     mode: IdleMode,
     slides: Slides,
     _timer: Option<Task<()>>,
+    clips: Option<Clips>,
+}
+
+impl Idle {
+    fn stop_clip(&mut self) {
+        if let Some(clips) = &mut self.clips {
+            clips.probe = None;
+            clips.player = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +72,12 @@ impl Slides {
         if !self.order.is_empty() {
             self.at = (self.at + 1) % self.order.len();
         }
+    }
+
+    /// Only a committed, still current request can acquire a player.
+    fn clip_key(&self) -> Option<&SharedString> {
+        let key = &self.cur.as_ref()?.key;
+        (self.order.get(self.at) == Some(key)).then_some(key)
     }
 
     /// Pull only the requested key from the cache. A late result for another
@@ -92,6 +110,13 @@ impl Slides {
     }
 }
 
+/// Owned by the idle screen. Changing slides drops both the lookup and player.
+struct Clips {
+    _focus: Subscription,
+    probe: Option<Task<()>>,
+    player: Option<Entity<VideoPlayer>>,
+}
+
 /// The title follows the dominant picture through the existing cross-fade.
 fn caption(previous: Option<SharedString>, current: SharedString, opacity: f32) -> SharedString {
     if opacity < 0.5 {
@@ -118,8 +143,23 @@ fn shuffled(mut keys: Vec<SharedString>, seed: u64) -> Vec<SharedString> {
 }
 
 impl CollectionView {
+    fn clips_allowed(&self, window: &Window) -> bool {
+        window.is_window_active()
+            && motion::on()
+            && !motion::reduced()
+            && self.lib.is_some()
+            && self.tabs_in_focus()
+            && !self.console.results
+            && !self.boot_cover_active()
+            && self.ext_overlay.is_none()
+            && self.console.launch.cover_is_none()
+            && self.playing.is_empty()
+            && !self.media_playing()
+            && themes::read(&self.app_paths, |p| p.idle == IdleMode::Attract && p.idle_clips)
+    }
+
     /// Shows the idle screen of `mode` (Attract falls back to Dim without art).
-    pub(super) fn start_idle(&mut self, mode: IdleMode, cx: &mut Context<Self>) {
+    pub(super) fn start_idle(&mut self, mode: IdleMode, clips: bool, window: &mut Window, cx: &mut Context<Self>) {
         if mode == IdleMode::Off || self.console.controls.idle.is_some() {
             return;
         }
@@ -128,6 +168,21 @@ impl CollectionView {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
         let order = if mode == IdleMode::Attract { shuffled(keys, seed) } else { Vec::new() };
         let mode = if order.is_empty() { IdleMode::Dim } else { mode };
+        let clips = if clips && mode == IdleMode::Attract && motion::on() && !motion::reduced() {
+            if !self.clips_allowed(window) {
+                return;
+            }
+            let focus = cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.console.controls.idle = None;
+                    this.console.controls.last_press = Instant::now();
+                    cx.notify();
+                }
+            });
+            Some(Clips { _focus: focus, probe: None, player: None })
+        } else {
+            None
+        };
         let timer = cx.spawn(async move |this, cx| {
             // Dim has nothing to advance.
             if mode == IdleMode::Dim {
@@ -141,12 +196,13 @@ impl CollectionView {
             }
         });
         let slides = Slides { order, ..Default::default() };
-        self.console.controls.idle = Some(Idle { mode, slides, _timer: Some(timer) });
+        self.console.controls.idle = Some(Idle { mode, slides, _timer: Some(timer), clips });
         cx.notify();
     }
 
     fn next_slide(&mut self, cx: &mut Context<Self>) {
         let Some(idle) = self.console.controls.idle.as_mut() else { return };
+        idle.stop_clip();
         idle.slides.advance();
         cx.notify();
     }
@@ -156,6 +212,7 @@ impl CollectionView {
         let (pw, ph) = backdrop_size(window);
         let chains = &self.stage_chains;
         let lib = self.lib.as_ref();
+        let candidates = idle.slides.order.len();
         idle.slides.resolve(
             |key| {
                 let id = backdrop_id(Some(key), "art", (pw, ph), 0.);
@@ -174,17 +231,31 @@ impl CollectionView {
             },
             |key| lib.and_then(|l| l.get(key)).map_or(SharedString::default(), |g| g.title.clone().into()),
         );
+        // A failed reload (e.g. after a resize) can skip the playing game
+        // without a timer tick. Its decoder must not follow the new picture.
+        if idle.slides.order.len() != candidates {
+            idle.stop_clip();
+        }
         if idle.slides.order.is_empty() {
             idle.mode = IdleMode::Dim;
             idle._timer = None;
+            idle.clips = None;
         }
     }
 
     /// The idle layer, drawn over everything while it shows.
     pub(in super::super) fn render_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let idle = self.console.controls.idle.as_ref()?;
+        if idle.clips.is_some() && !self.clips_allowed(window) {
+            self.console.controls.idle = None;
+            self.console.controls.last_press = Instant::now();
+            return None;
+        }
         self.prepare_idle_art(window);
         let idle = self.console.controls.idle.as_ref()?;
         let mode = idle.mode;
+        let key = idle.clips.as_ref().and_then(|_| idle.slides.clip_key()).cloned();
+        let clip = key.and_then(|key| self.slide_clip(&key, window, cx));
         let layer = div()
             .id("console-idle")
             .absolute()
@@ -194,19 +265,50 @@ impl CollectionView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    if this.console.controls.idle.as_ref().is_some_and(|i| i.clips.is_some()) {
+                        this.console.controls.last_press = Instant::now();
+                    }
                     this.console.controls.idle = None;
                     cx.notify();
                 }),
             );
         let layer = match mode {
-            IdleMode::Attract => layer.child(Self::slide(&idle.slides, window)),
+            IdleMode::Attract => layer.child(Self::slide(&self.console.controls.idle.as_ref()?.slides, window, clip)),
             _ => layer,
         };
         Some(motion::fade_in("console-idle", layer, 1400))
     }
 
+    /// Probe once per slide, off the UI thread and only after the still is ready.
+    fn slide_clip(&mut self, key: &SharedString, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<VideoPlayer>> {
+        let clips = self.console.controls.idle.as_mut()?.clips.as_mut()?;
+        if clips.probe.is_none() {
+            let ImageRef::File(path) = self.stage_chains.get(key)?.first()? else { return None };
+            let paths = &self.data_paths;
+            let root = [paths.art_dir(), paths.metadata_art_dir()].into_iter().find(|r| path.starts_with(r))?;
+            let path = path.clone();
+            let key = key.clone();
+            let game = key.to_string();
+            clips.probe = Some(cx.spawn_in(window, async move |this, cx| {
+                let Some(movie) = cx.background_spawn(async move { gameplay::reviewed(&path, &root, &game) }).await else { return };
+                this.update_in(cx, |this, window, cx| {
+                    if !this.clips_allowed(window) {
+                        return;
+                    }
+                    let idle = this.console.controls.idle.as_mut().filter(|i| i.slides.clip_key() == Some(&key));
+                    if let Some(clips) = idle.and_then(|i| i.clips.as_mut()) {
+                        clips.player = Some(cx.new(|cx| VideoPlayer::idle_clip(movie, window, cx)));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }));
+        }
+        clips.player.clone()
+    }
+
     /// One animation drives both the image and its caption. The clock stays put.
-    fn slide(slides: &Slides, window: &Window) -> AnyElement {
+    fn slide(slides: &Slides, window: &Window, clip: Option<Entity<VideoPlayer>>) -> AnyElement {
         let Some(Slide { key, title, image }) = slides.cur.clone() else {
             return Self::idle_clock(SharedString::default()).into_any_element();
         };
@@ -230,7 +332,12 @@ impl CollectionView {
         let base = div().absolute().inset_0().overflow_hidden().children(slides.prev.as_ref().map(|s| still(s.image.clone())));
         let tag = SharedString::from(format!("idle-slide-{key}"));
         let draw = move |layer: Div, opacity: f32| {
-            let foreground = div().absolute().inset_0().child(drift(image.clone(), tag.clone()));
+            let foreground = div().absolute().inset_0();
+            let foreground = if let Some(clip) = clip.clone() {
+                foreground.child(still(image.clone())).child(clip)
+            } else {
+                foreground.child(drift(image.clone(), tag.clone()))
+            };
             layer
                 .child(foreground.opacity(opacity))
                 .child(div().absolute().inset_0().bg(linear_gradient(
@@ -350,6 +457,19 @@ mod tests {
         let cur = s.cur.as_ref().unwrap();
         assert_eq!(cur.title.as_ref(), "Game g1");
         assert!(Arc::ptr_eq(&cur.image, &a) && s.prev.is_none());
+    }
+
+    #[test]
+    fn a_failed_reload_retires_the_playing_key_even_between_ticks() {
+        let mut s = Slides { order: keys(3), ..Default::default() };
+        s.resolve(|_| Art::Ready(pic()), title);
+        let old = s.clip_key().unwrap().clone();
+        s.resolve(|k| if *k == old { Art::Missing } else { Art::Loading }, title);
+        assert!(s.clip_key().is_none());
+        assert_eq!(s.cur.as_ref().unwrap().key, old);
+        s.resolve(|_| Art::Ready(pic()), title);
+        assert_eq!(s.clip_key().unwrap().as_ref(), "g1");
+        assert_eq!(s.cur.as_ref().unwrap().title.as_ref(), "Game g1");
     }
 
     #[test]

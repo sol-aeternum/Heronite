@@ -530,6 +530,14 @@ pub(super) static OPTS: &[Opt] = &[
         },
     },
     sel!("startup.idle", Startup, n_!("After 5 minutes without input"), "", &[], Idle, idle_name, idle),
+    tgl!(
+        "startup.idle_clips",
+        Startup,
+        n_!("Play silent clips"),
+        n_!("Play reviewed local gameplay once per slide with motion set to Full."),
+        &[],
+        idle_clips
+    ),
 ];
 
 pub(super) fn opt(id: &str) -> Option<&'static Opt> {

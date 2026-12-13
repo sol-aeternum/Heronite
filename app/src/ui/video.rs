@@ -7,9 +7,11 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::unbounded;
 use futures::StreamExt;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use heronite_images::Decoded;
 use heronite_media::stream::{Stream, StreamEvent, StreamSpec};
@@ -66,15 +68,58 @@ pub struct VideoPlayer {
     state: State,
     /// Fill the box, cropping (else contain).
     fill: bool,
+    /// The idle slideshow leaves its still beneath us until a frame is drawn.
+    idle_draw: Option<Instant>,
 }
 
 impl EventEmitter<VideoEvent> for VideoPlayer {}
 
 impl VideoPlayer {
+    fn empty(fill: bool) -> Self {
+        Self { stream: None, slot: Arc::default(), frame: None, old: Vec::new(), state: State::Starting, fill, idle_draw: None }
+    }
+
+    /// A single slide owns this player. Keep the last good frame at EOF.
+    pub(crate) fn idle_clip(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut player = Self::empty(true);
+        player.idle_draw = Some(Instant::now());
+        let opts = VideoOptions { path, width: 1280, height: 720, sound: false, volume: 0., looped: false, fill: true };
+        player.start(opts, false, cx);
+        cx.on_release_in(window, |p, window, _| {
+            p.stop();
+            for image in p.old.drain(..).chain(p.frame.take()) {
+                let _ = window.drop_image(image);
+            }
+        })
+        .detach();
+        // A stalled reader or an unseen window must not hold a decoder open.
+        cx.spawn(async move |this, cx| {
+            const LIMIT: Duration = Duration::from_secs(2);
+            loop {
+                cx.background_executor().timer(LIMIT).await;
+                let playing = this.update(cx, |p, cx| {
+                    if p.state == State::Done {
+                        return false;
+                    }
+                    if p.idle_draw.is_some_and(|last| last.elapsed() >= LIMIT) {
+                        p.finish(VideoEvent::Failed("no recent frame".into()), cx);
+                        return false;
+                    }
+                    true
+                });
+                if !playing.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        player
+    }
+
     /// Starts playing `opts` (whether sound can play is asked off the UI
     /// thread first: it runs ffmpeg once per app run).
     pub fn new(opts: VideoOptions, cx: &mut Context<Self>) -> Self {
-        let this = Self { stream: None, slot: Arc::default(), frame: None, old: Vec::new(), state: State::Starting, fill: opts.fill };
+        let this = Self::empty(opts.fill);
         cx.spawn(async move |this, cx| {
             let want_sound = opts.sound;
             let (available, sound) = cx
@@ -101,7 +146,7 @@ impl VideoPlayer {
             start: 0.,
             width,
             height,
-            fps: FPS,
+            fps: if self.idle_draw.is_some() { 24 } else { FPS },
             sound,
             volume: opts.volume.clamp(0., 1.),
             fill: opts.fill,
@@ -110,7 +155,7 @@ impl VideoPlayer {
         };
         let (tx, mut rx) = unbounded::<Option<StreamEvent>>();
         let slot = self.slot.clone();
-        self.stream = Some(Stream::start(spec, move |ev| match ev {
+        let on = move |ev| match ev {
             StreamEvent::Frame(f) => {
                 // Only a frame that found the slot empty asks for a draw.
                 if slot.lock().unwrap_or_else(|e| e.into_inner()).replace(f).is_none() {
@@ -120,7 +165,8 @@ impl VideoPlayer {
             end => {
                 let _ = tx.unbounded_send(Some(end));
             }
-        }));
+        };
+        self.stream = Some(if self.idle_draw.is_some() { Stream::silent_file(spec, on) } else { Stream::start(spec, on) });
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
                 let alive = this
@@ -148,6 +194,10 @@ impl VideoPlayer {
         self.state = State::Done;
         self.stream = None;
         if let VideoEvent::Failed(why) = &ev {
+            if self.idle_draw.is_some() {
+                self.old.extend(self.frame.take());
+                self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
             log::info!("video: {why}");
         }
         cx.emit(ev);
@@ -173,6 +223,9 @@ impl Render for VideoPlayer {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let newest = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(f) = newest {
+            if let Some(last) = &mut self.idle_draw {
+                *last = Instant::now();
+            }
             let image = Arc::new(RenderImage::new(smallvec![image::Frame::new(f.into_image_buffer())]));
             self.old.extend(self.frame.replace(image));
             if self.state == State::Starting {
@@ -182,7 +235,7 @@ impl Render for VideoPlayer {
         for old in self.old.drain(..) {
             let _ = window.drop_image(old);
         }
-        let base = div().size_full().bg(gpui_kit::black());
+        let base = div().size_full().when(self.idle_draw.is_none(), |d| d.bg(gpui_kit::black()));
         match self.frame.clone() {
             Some(f) => base.child(img(ImageSource::Render(f)).size_full().object_fit(if self.fill {
                 ObjectFit::Cover
