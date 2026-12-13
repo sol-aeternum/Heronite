@@ -167,12 +167,14 @@ fn tell_compression(cx: &mut App, ev: &LaunchEvent) {
 /// notifications.
 fn notify_without_window(cx: &App, ev: &LaunchEvent) {
     match ev {
-        LaunchEvent::Exited { app_name, elapsed, exit, stopped, .. } => {
+        LaunchEvent::Exited { app_name, elapsed, away, exit, stopped, .. } => {
+            // How long the game ran, its time in the background included.
+            let ran = *elapsed + *away;
             // A game that ended well within seconds says nothing.
-            let Some(failed) = heronite_launch::failed_launch(*exit, *stopped, *elapsed) else { return };
+            let Some(failed) = heronite_launch::failed_launch(*exit, *stopped, ran) else { return };
             let title = hub(cx).0.borrow().runtime.session_info(app_name).map_or_else(|| app_name.clone(), |s| s.title);
             let paths = hub(cx).0.borrow().data_paths.clone();
-            let (app_name, ended) = (app_name.clone(), crate::diagnosis::Ended { elapsed: *elapsed, exit: *exit });
+            let (app_name, ended) = (app_name.clone(), crate::diagnosis::Ended { elapsed: ran, exit: *exit });
             let spawned = std::thread::Builder::new().name("launch-diagnosis".into()).spawn(move || {
                 let lib = heronite_data::Library::load_with(&paths, true).ok();
                 let game = lib.as_ref().and_then(|l| l.games.iter().find(|g| g.app_name == app_name));
@@ -193,7 +195,7 @@ fn notify_without_window(cx: &App, ev: &LaunchEvent) {
     }
 }
 
-pub(super) fn on_tray_cmd(cx: &mut App, cmd: TrayCmd) {
+pub fn on_tray_cmd(cx: &mut App, cmd: TrayCmd) {
     log::info!("tray: {cmd:?}");
     match cmd {
         TrayCmd::Show => show_from_tray(cx),
@@ -207,6 +209,19 @@ pub(super) fn on_tray_cmd(cx: &mut App, cmd: TrayCmd) {
         }
         TrayCmd::Quit => request_quit(cx),
         TrayCmd::Launch(app_name) => launch(cx, LaunchRequest { app_name, ..Default::default() }, true, false),
+        #[cfg(windows)]
+        TrayCmd::Menu(menu) => {
+            let (x, y) = (menu.x, menu.y);
+            let native: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx| {
+                if let Some(tray) = hub(cx).0.borrow().tray.as_ref() {
+                    tray.show_native_menu(x, y);
+                }
+            });
+            if let Err(e) = crate::system::tray::open_menu(cx, &menu, native.clone()) {
+                log::warn!("tray: Heronite's menu did not open ({e:#}); the Windows one instead");
+                native(cx);
+            }
+        }
     }
 }
 

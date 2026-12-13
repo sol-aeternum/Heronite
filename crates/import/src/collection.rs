@@ -9,20 +9,33 @@
 //! settings with its arguments, Wine prefix, Wine and environment
 //! variables. Brought over, a game is the user's: later imports only raise
 //! its play time. Once the user picks that the launcher starts them again,
-//! the next import turns them back into entries that ask it.
+//! the next import turns them back into entries that ask it. The launcher's
+//! rating of a game (Playnite's) is copied once, when it has none here, and
+//! the play sessions it recorded (Playnite's Game Activity add-on) as they
+//! come.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
 use heronite_data::launchers::{brought_over, Launcher, LAUNCH_KIND, PREFIX_KEY, RUNS_FROM_KEY};
-use heronite_data::models::{GameInfo, InstallInfo, LocalGameMeta, LocalMetaFile, TimestampFile};
+use heronite_data::models::{
+    GameInfo, InstallInfo, LocalGameMeta, LocalGameSession, LocalMetaFile, SessionsFile, TimestampFile, MAX_SESSIONS_PER_GAME,
+};
 use heronite_data::sideload::WORKING_DIR_KEY;
 use heronite_data::{json_store, DataPaths};
 use serde_json::{json, Map, Value};
 
 use crate::transfer::{self, Transfer};
 use crate::{Game, Own, Report};
+
+/// `meta` key: the launcher's rating of the game was copied ([`Game::stars`]).
+/// Copied once: a rating the user changes or takes away here stays so.
+const RATED_KEY: &str = "heroniteLauncherRated";
+/// `meta` key: when the latest of the launcher's sessions copied started
+/// ([`Game::sessions`]); only later ones are copied, so a session the user
+/// deletes here stays deleted.
+const SESSIONS_KEY: &str = "heroniteLauncherSessionsUntil";
 
 /// The Collection's name for `game` of `launcher`: `lutris_12`.
 pub fn app_name(launcher: Launcher, id: &str) -> String {
@@ -37,7 +50,7 @@ fn entry(launcher: Launcher, game: &Game, here: Option<&Own>) -> GameInfo {
         title: game.title.clone(),
         art_cover: game.banner.clone().or_else(|| game.cover.clone()),
         art_square: game.cover.clone(),
-        is_installed: true,
+        is_installed: !game.not_installed,
         is_linux_native: Some(!game.windows),
         install: InstallInfo {
             executable: Some(String::new()),
@@ -157,7 +170,7 @@ fn set_paths(meta: &mut LocalGameMeta, game: &Game) {
 fn refresh(entry: &mut Map<String, Value>, fresh: &GameInfo) -> bool {
     let before = entry.clone();
     entry.insert("title".into(), json!(fresh.title));
-    entry.insert("is_installed".into(), json!(true));
+    entry.insert("is_installed".into(), json!(fresh.is_installed));
     entry.insert("is_linux_native".into(), json!(fresh.is_linux_native));
     if fresh.art_square.is_some() {
         entry.insert("art_square".into(), json!(fresh.art_square));
@@ -167,7 +180,11 @@ fn refresh(entry: &mut Map<String, Value>, fresh: &GameInfo) -> bool {
     if !install.is_object() {
         *install = json!({});
     }
-    install["install_path"] = json!(fresh.install.install_path);
+    // Left out when there is none, as a new entry has it (a game not installed).
+    match &fresh.install.install_path {
+        Some(path) => install["install_path"] = json!(path),
+        None => _ = install.as_object_mut().expect("object").remove("install_path"),
+    }
     install["platform"] = json!(fresh.install.platform);
     install["executable"] = json!("");
     // Back from starting here: the launcher starts it in its own folder.
@@ -223,6 +240,8 @@ pub fn sync(
     // written, and never again (writing it twice changes nothing).
     transfer::settle(paths, home, &copying);
     settle_own(paths, home, &bringing);
+    let rated = copy_ratings(paths, &metas, &fresh);
+    let sessions_until = copy_sessions(paths, launcher, &metas, &games);
 
     let statuses = heronite_data::status::load_statuses(paths).unwrap_or_else(|_| heronite_data::status::default_statuses());
     json_store::update_if_changed::<LocalMetaFile, _>(&paths.local_meta(), |file| {
@@ -247,6 +266,15 @@ pub fn sync(
                     }
                     file.games.insert(info.app_name.clone(), m);
                 }
+            }
+            if let Some(m) = file.games.get_mut(&info.app_name).filter(|_| rated.contains(&info.app_name)) {
+                m.extra.insert(RATED_KEY.into(), Value::Bool(true));
+            }
+        }
+        // Also the games brought over before: their sessions keep coming.
+        for (app, until) in &sessions_until {
+            if let Some(m) = file.games.get_mut(app) {
+                m.extra.insert(SESSIONS_KEY.into(), Value::String(until.clone()));
             }
         }
         Ok(())
@@ -288,6 +316,9 @@ pub fn sync(
         Ok(())
     })?;
 
+    // A new entry's rating and sessions are part of adding it.
+    report.updated += rated.iter().filter(|app| ours.contains(*app)).count();
+    report.updated += sessions_until.keys().filter(|app| ours.contains(*app)).count();
     let played: Vec<_> = games.iter().map(|g| (app_name(launcher, &g.id), g.minutes, g.last_played.clone())).collect();
     // A new entry's play time is part of adding it.
     report.updated += raise_playtime(paths, &played)?.iter().filter(|app| ours.contains(*app)).count();
@@ -298,6 +329,74 @@ pub fn sync(
         log::info!("Brought {} game(s) over from {}: they start here", copying.len() + bringing.len(), launcher.name());
     }
     Ok(report)
+}
+
+/// Rates the games of `fresh` the launcher rated whose rating was not copied
+/// yet ([`RATED_KEY`] of their entry in `metas`), unless the user rated them
+/// here. The app names done (none when the write fails: they are tried at
+/// the next import).
+fn copy_ratings(paths: &DataPaths, metas: &LocalMetaFile, fresh: &[(GameInfo, &Game)]) -> HashSet<String> {
+    let todo: Vec<(String, u8)> = fresh
+        .iter()
+        .filter(|(i, _)| metas.games.get(&i.app_name).is_none_or(|m| !m.extra.contains_key(RATED_KEY)))
+        .filter_map(|(i, g)| Some((i.app_name.clone(), g.stars?)))
+        .collect();
+    let keys: Vec<(String, u8)> =
+        todo.iter().map(|(app, stars)| (heronite_data::journal::collection_key("sideload", app), *stars)).collect();
+    match heronite_data::ratings::set_unrated(paths, &keys) {
+        Ok(()) => todo.into_iter().map(|(app, _)| app).collect(),
+        Err(e) => {
+            log::warn!("Copying the launcher's ratings: {e:#}");
+            HashSet::new()
+        }
+    }
+}
+
+/// Adds to `local_library/sessions.json` the sessions of `games` that started
+/// after the last ones copied ([`SESSIONS_KEY`] of their entry in `metas`),
+/// in one write; each game keeps its newest [`MAX_SESSIONS_PER_GAME`]. The
+/// games that got some, with when the latest of theirs started (none when
+/// the write fails: they are tried at the next import).
+fn copy_sessions(paths: &DataPaths, launcher: Launcher, metas: &LocalMetaFile, games: &[&Game]) -> BTreeMap<String, String> {
+    let mut new: BTreeMap<String, Vec<LocalGameSession>> = BTreeMap::new();
+    for g in games {
+        let app = app_name(launcher, &g.id);
+        let until = metas.games.get(&app).and_then(|m| m.extra.get(SESSIONS_KEY)).and_then(Value::as_str).unwrap_or_default();
+        // RFC 3339 in UTC with milliseconds: compared as text.
+        let later: Vec<_> = g.sessions.iter().filter(|s| s.started_at.as_str() > until).cloned().collect();
+        if !later.is_empty() {
+            new.insert(app, later);
+        }
+    }
+    if new.is_empty() {
+        return BTreeMap::new();
+    }
+    let written = json_store::update_if_changed::<SessionsFile, _>(&paths.sessions(), |file| {
+        for (app, sessions) in &new {
+            let list = file.sessions.entry(app.clone()).or_default();
+            for s in sessions {
+                // Also the same play recorded here: a game this app asked the
+                // launcher to start.
+                let known = |o: &LocalGameSession| {
+                    (o.started_at == s.started_at && o.source == s.source)
+                        || (o.source != s.source && o.started_at < s.ended_at && s.started_at < o.ended_at)
+                };
+                if !list.iter().any(known) {
+                    list.push(s.clone());
+                }
+            }
+            list.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+            list.truncate(MAX_SESSIONS_PER_GAME);
+        }
+        Ok(())
+    });
+    match written {
+        Ok(()) => new.into_iter().filter_map(|(app, s)| Some((app, s.into_iter().map(|s| s.started_at).max()?))).collect(),
+        Err(e) => {
+            log::warn!("Copying the launcher's play sessions: {e:#}");
+            BTreeMap::new()
+        }
+    }
 }
 
 /// Raises `totalPlayed` / `lastPlayed` of each `(app, minutes, last played)`
@@ -480,6 +579,7 @@ mod tests {
         let mut g = game(id, title, 129);
         g.prefix = None;
         g.command = format!("explorer.exe playnite://playnite/start/{id}");
+        g.stars = Some(5);
         g.transfer = Some(Box::new(Transfer {
             start,
             details: heronite_metadata::providers::PlayniteGame {
@@ -496,7 +596,6 @@ mod tests {
             library: "/playnite/library".into(),
             favourite: true,
             hidden: false,
-            stars: Some(5),
             status: Some(("3c0b5e1f-0000-0000-0000-000000000001".into(), "Beaten".into())),
             notes: Some("Inverted castle next".into()),
             added: Some("2021-06-01".into()),
@@ -610,6 +709,136 @@ mod tests {
         assert_eq!(g.game.install.executable.as_deref(), Some("/emu/pcsx2/pcsx2-qt.exe"));
         // The day it was added to Playnite.
         assert_eq!(heronite_data::added::load(&paths).get(&format!("sideload_{app}")).map(String::as_str), Some("2021-06-01"));
+    }
+
+    /// Playnite's games not installed come in as not installed, and its
+    /// rating of a game is copied once: what the user does with it here
+    /// stays.
+    #[test]
+    fn a_launchers_rating_is_copied_once_and_games_not_installed_stay_so() {
+        use heronite_data::ratings;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let home = Path::new("/home/u");
+        let mut gone = Game { not_installed: true, folder: None, stars: Some(4), ..game("1", "Gone", 0) };
+        let rated = Game { stars: Some(2), ..game("2", "Rated", 30) };
+        let mine = Game { stars: Some(5), ..game("3", "Mine", 0) };
+        // Comes in unrated, and is rated in Playnite later.
+        let mut later = game("4", "Later", 0);
+        ratings::set_rating(&paths, "sideload_playnite_3", Some(1)).unwrap();
+        let games = [gone.clone(), rated.clone(), mine.clone(), later.clone()];
+        assert_eq!(sync(&paths, home, Launcher::Playnite, &games, &BTreeSet::new(), false).unwrap().added, 4);
+
+        let lib = Library::load(&paths).unwrap();
+        let installed = |app: &str| lib.get(&format!("sideload_playnite_{app}")).unwrap().installed;
+        assert_eq!((installed("1"), installed("2")), (false, true));
+        assert_eq!(lib.get("sideload_playnite_1").unwrap().game.install.install_path, None);
+        let stars = |paths: &DataPaths| {
+            let all = ratings::load(paths);
+            ["1", "2", "3", "4"].map(|app| all.get(&format!("sideload_playnite_{app}")).copied())
+        };
+        assert_eq!(stars(&paths), [Some(4), Some(2), Some(1), None], "the user's own rating stays");
+
+        // The user takes a rating away here; Playnite installs a game and
+        // rates another.
+        ratings::set_rating(&paths, "sideload_playnite_2", None).unwrap();
+        gone.not_installed = false;
+        gone.folder = Some("/games/1".into());
+        later.stars = Some(3);
+        let games = [gone, rated, mine, later];
+        // The game installed, and the one rated: the Collection hears of both.
+        let report = sync(&paths, home, Launcher::Playnite, &games, &BTreeSet::new(), false).unwrap();
+        assert_eq!(report, Report { added: 0, updated: 2 });
+        assert_eq!(stars(&paths), [Some(4), None, Some(1), Some(3)]);
+        let lib = Library::load(&paths).unwrap();
+        let g = lib.get("sideload_playnite_1").unwrap();
+        assert!(g.installed);
+        assert_eq!(g.game.install.install_path.as_deref(), Some("/games/1"));
+    }
+
+    /// The sessions Playnite recorded come in as they come: once each, a
+    /// session the user deletes here stays deleted, and a game brought over
+    /// keeps getting them.
+    #[test]
+    fn a_launchers_sessions_are_copied_as_they_come() {
+        use heronite_data::models::SessionsFile;
+        use heronite_data::sessions::session_from;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let home = Path::new("/home/u");
+        let at = |day: u32| chrono::NaiveDate::from_ymd_opt(2024, 3, day).unwrap().and_hms_opt(20, 0, 0).unwrap().and_utc();
+        let played = |days: &[u32]| days.iter().map(|d| session_from(at(*d), 3600, "playnite")).collect::<Vec<_>>();
+        let sessions = |paths: &DataPaths, app: &str| {
+            let file: SessionsFile = json_store::read(&paths.sessions()).unwrap();
+            file.sessions.get(app).map(|l| l.iter().map(|s| s.started_at[8..10].to_string()).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        let celeste = Game { sessions: played(&[1, 2]), ..game("1", "Celeste", 120) };
+        let mut sotn = copied("71581114-f5b5-44e2-b5c9-d2ff835b199e", "Castlevania", program("/g/sotn.exe", "", None));
+        sotn.sessions = played(&[5]);
+        let sotn_app = "playnite_71581114-f5b5-44e2-b5c9-d2ff835b199e";
+        sync(&paths, home, Launcher::Playnite, &[celeste.clone(), sotn.clone()], &BTreeSet::new(), false).unwrap();
+        assert_eq!(sessions(&paths, "playnite_1"), ["02", "01"], "newest first");
+        assert_eq!(sessions(&paths, sotn_app), ["05"]);
+        // Nothing new: nothing changes.
+        let before = std::fs::read_to_string(paths.sessions()).unwrap();
+        assert_eq!(sync(&paths, home, Launcher::Playnite, &[celeste, sotn.clone()], &BTreeSet::new(), false).unwrap(), Report::default());
+        assert_eq!(std::fs::read_to_string(paths.sessions()).unwrap(), before);
+
+        // The user deletes one; Playnite records more, for both games (the
+        // second one now this app's own).
+        let gone = heronite_data::sessions::sorted_newest_first(&played(&[1]))[0].clone();
+        heronite_data::sessions::edit_session(&paths, "playnite_1", Some(&gone), None).unwrap();
+        // One more was started here, which asked Playnite: both recorded it.
+        let here = session_from(at(4) + chrono::Duration::minutes(1), 3500, "heroic");
+        heronite_data::sessions::edit_session(&paths, "playnite_1", None, Some(here)).unwrap();
+        let celeste = Game { sessions: played(&[1, 2, 3, 4]), ..game("1", "Celeste", 180) };
+        sotn.sessions = played(&[5, 6]);
+        let report = sync(&paths, home, Launcher::Playnite, &[celeste, sotn], &BTreeSet::new(), false).unwrap();
+        // Both games' new sessions, and Celeste's play time.
+        assert_eq!(report, Report { added: 0, updated: 3 });
+        // The deleted one stays deleted, and the one recorded here is not doubled.
+        assert_eq!(sessions(&paths, "playnite_1"), ["04", "03", "02"]);
+        let file: SessionsFile = json_store::read(&paths.sessions()).unwrap();
+        assert_eq!(file.sessions["playnite_1"][0].source, "heroic");
+        assert_eq!(sessions(&paths, sotn_app), ["06", "05"]);
+    }
+
+    /// Playnite's store games and games not installed come in only once the
+    /// user picks so; picked off again, the ones that came in stay, as not
+    /// installed.
+    #[test]
+    fn the_users_picks_decide_which_games_come_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let home = Path::new("/home/u");
+        let found = crate::Found {
+            launcher: Launcher::Playnite,
+            location: "/playnite/library".into(),
+            flatpak: false,
+            games: vec![
+                game("1", "Own", 10),
+                Game { store: true, ..game("2", "Portal", 20) },
+                Game { not_installed: true, folder: None, ..game("3", "Gone", 0) },
+                Game { store: true, not_installed: true, folder: None, ..game("4", "Owned", 0) },
+            ],
+            heroic: None,
+            in_use: false,
+        };
+        let sync = |not_installed, store_games| {
+            crate::sync(&paths, home, &found, &BTreeSet::new(), false, crate::Include { not_installed, store_games }).unwrap()
+        };
+        let listed = || {
+            let lib = Library::load(&paths).unwrap();
+            ["1", "2", "3", "4"].map(|app| lib.get(&format!("sideload_playnite_{app}")).map(|g| g.installed))
+        };
+        assert_eq!(sync(false, false).added, 1);
+        assert_eq!(listed(), [Some(true), None, None, None]);
+        assert_eq!(sync(false, true).added, 1);
+        assert_eq!(listed(), [Some(true), Some(true), None, None]);
+        assert_eq!(sync(true, true).added, 2);
+        assert_eq!(listed(), [Some(true), Some(true), Some(false), Some(false)]);
+        assert_eq!(sync(true, false), Report { added: 0, updated: 1 });
+        assert_eq!(listed(), [Some(true), Some(false), Some(false), Some(false)]);
     }
 
     fn startable(id: &str, title: &str) -> Game {

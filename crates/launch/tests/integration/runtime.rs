@@ -49,6 +49,7 @@ fn fast_cfg() -> LauncherConfig {
             gone: Duration::from_millis(60),
             ..Default::default()
         },
+        focus: Default::default(),
     }
 }
 
@@ -164,7 +165,7 @@ fn full_lifecycle_records_everything_like_heronite() {
 
     std::thread::sleep(Duration::from_millis(120));
     r.spawner.finish(0, 0);
-    let LaunchEvent::Exited { app_name, elapsed, exit, stopped, record } = next(&r.rx) else { panic!() };
+    let LaunchEvent::Exited { app_name, elapsed, exit, stopped, record, .. } = next(&r.rx) else { panic!() };
     assert_eq!(app_name, "g1");
     assert!(elapsed >= Duration::from_millis(100));
     assert_eq!(exit.unwrap().code, Some(0));
@@ -1887,9 +1888,13 @@ fn gog_port() -> std::sync::MutexGuard<'static, ()> {
 
 fn galaxy_rig(signed_in: bool) -> (Rig, String) {
     let r = rig();
-    let bin = heronite_launch::store_tools::COMET.data_bin(&r.paths);
+    // A mock in the managed location fails the release hash check and
+    // prompts a real download. Pick the fixture explicitly and run offline.
+    let bin = r.paths.root.join("mock-comet");
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
     fs::write(&bin, "comet").unwrap();
+    json_store::write(&r.paths.global_config(), &serde_json::json!({"defaultSettings": {"altCometBin": bin}})).unwrap();
+    r.launcher.set_prep_services(services(false, None));
     let login = heronite_launch::galaxy::GalaxyLogin {
         access_token: "SECRET-ACCESS".into(),
         refresh_token: "SECRET-REFRESH".into(),
@@ -2110,7 +2115,7 @@ fn browser_games_open_in_the_default_browser_without_recording_playtime() {
     let plan = LaunchPlan::Browser { url: "https://example.com/play".into() };
     r.launcher.launch(request("web_game", plan)).unwrap();
     assert_eq!(next(&r.rx), LaunchEvent::Launching { app_name: "web_game".into() });
-    let LaunchEvent::Exited { app_name, elapsed, exit, stopped, record } = next(&r.rx) else {
+    let LaunchEvent::Exited { app_name, elapsed, exit, stopped, record, .. } = next(&r.rx) else {
         panic!("expected Exited");
     };
     assert_eq!(app_name, "web_game");

@@ -302,7 +302,7 @@ impl ImageStore {
         });
         self.next_gen = generation;
         self.failed.remove(&id);
-        self.pending.insert(id, generation);
+        self.pending.insert(id, (generation, None));
         ready
     }
 
@@ -568,7 +568,9 @@ mod tests {
         // Original replaced while the switch was off. Make its mtime older
         // than the existing URL thumb, as when restoring an imported file.
         save([240, 18, 4, 255]);
-        std::fs::File::open(&original).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+        let backdated = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&original).unwrap().set_modified(backdated).unwrap();
+        assert_eq!(original.metadata().unwrap().modified().unwrap(), backdated);
         let media_path = dir.path().join("media.png");
         RgbaImage::from_fn(30, 30, |x, y| Rgba([1, 2, 3, if x > 0 && y > 0 { 255 } else { 0 }])).save(&media_path).unwrap();
         let media = [ImageRef::File(media_path)];

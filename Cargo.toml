@@ -4,7 +4,7 @@ members = ["app", "crates/*", "vendor/gpui-zoom"]
 
 [workspace.package]
 edition = "2021"
-version = "2.1.0"
+version = "2.2.0"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
@@ -60,8 +60,6 @@ opt-level = "s"
 [profile.release.package.exr]
 opt-level = "s"
 [profile.release.package.tiff]
-opt-level = "s"
-[profile.release.package.image-webp]
 opt-level = "s"
 [profile.release.package.gif]
 opt-level = "s"
