@@ -36,6 +36,11 @@ pub struct Gamescope {
     pub upscale_width: String,
     pub upscale_height: String,
     pub upscale_method: String,
+    /// `enableHdr`: HDR output (`--hdr-enabled`). gamescope itself tells
+    /// DXVK (`DXVK_HDR`) whether the desktop shows HDR.
+    pub enable_hdr: bool,
+    /// `sharpness`: FSR's or NIS's, `0` (sharpest) to `20`; empty: gamescope's.
+    pub sharpness: String,
     pub additional_options: String,
 }
 
@@ -94,6 +99,9 @@ pub struct GameSettings {
     pub gamescope: Gamescope,
     /// `heroniteLsfg*`: Lossless Scaling frame generation.
     pub lsfg: crate::lsfg::Lsfg,
+    /// `heroniteMako*`: MAKO frame generation (one method at a time, see
+    /// [`crate::frame_gen`]).
+    pub mako: crate::mako::Mako,
     /// `heroniteReshade*` (see [`crate::reshade`]).
     pub reshade: crate::reshade::ReShade,
     /// `heroniteGpu*` and `nvidiaPrime`: the graphics card settings.
@@ -181,6 +189,8 @@ impl GameSettings {
                 upscale_width: text(g.get("upscaleWidth")),
                 upscale_height: text(g.get("upscaleHeight")),
                 upscale_method: text(g.get("upscaleMethod")),
+                enable_hdr: truthy(g.get("enableHdr")),
+                sharpness: text(g.get("sharpness")),
                 additional_options: text(g.get("additionalOptions")),
             },
             _ => Gamescope::default(),
@@ -244,6 +254,7 @@ impl GameSettings {
             },
             gamescope: gs,
             lsfg: crate::lsfg::Lsfg::from_map(m),
+            mako: crate::mako::Mako::from_map(m),
             reshade: crate::reshade::ReShade::from_map(m),
             gpu: crate::gpu::Gpu::from_map(m),
             prefer_sdl: b(crate::env::KEY_PREFER_SDL),

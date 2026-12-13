@@ -13,7 +13,8 @@ use regex::Regex;
 
 use crate::fps_limit::{self, Applied, Method, Tools};
 use crate::probe::Probe;
-use crate::settings::{GameSettings, Gamescope};
+use crate::settings::{GameSettings, Gamescope, GlobalSettings};
+use crate::steam::SteamLocator;
 
 pub type Env = BTreeMap<String, String>;
 
@@ -158,7 +159,12 @@ pub fn setup_wine_env_vars(s: &GameSettings, game_id: &str, runtime_dir: &str, p
             }
         }
         "proton" => {
-            ret.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH".into(), join(&home, ".steam/steam"));
+            // The Steam folder in use, not a fixed one: Proton reads the
+            // client's own files there, and the Flatpak's, the Snap's and
+            // Debian's Steam are not in `~/.steam/steam`. The setting is not
+            // known here; with no Steam it is `~/.steam/steam`.
+            let steam = SteamLocator::detect(&GlobalSettings::default(), probe).steam_path;
+            ret.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH".into(), join(&steam.to_string_lossy(), "."));
             ret.insert("WINEPREFIX".into(), s.wine_prefix.clone());
             ret.insert("STEAM_COMPAT_DATA_PATH".into(), s.wine_prefix.clone());
             ret.insert("PROTONPATH".into(), dirname(&w.bin));
@@ -304,21 +310,33 @@ pub struct WrapperPlan {
     pub wrappers: Vec<String>,
     /// Why a requested tool is missing (Heroic aborts the launch for these).
     pub error: Option<String>,
+    /// Worth telling in the plan's notes (the launch goes on).
+    pub notes: Vec<String>,
 }
 
 /// Port of the Linux half of `prepareLaunch` + `setupWrappers`.
 /// `steam_runtime` is the umu binary when the wrapper list should include it
 /// (native games with the Steam runtime, or legendary through Proton+umu).
 pub fn build_wrappers(s: &GameSettings, probe: &dyn Probe, steam_runtime: Option<&str>) -> WrapperPlan {
-    build_wrappers_in(s, probe, steam_runtime, None)
+    build_wrappers_in(s, probe, steam_runtime, None, None)
 }
 
 /// [`build_wrappers`] with the game in the sandbox (`sandbox`: the program
 /// of [`crate::sandbox::prelude`]). It goes last, before the Steam runtime:
 /// gamescope, GameMode and MangoHud stay outside (they only set the
 /// environment, or draw the game) and what runs Windows programs inside.
-pub fn build_wrappers_in(s: &GameSettings, probe: &dyn Probe, steam_runtime: Option<&str>, sandbox: Option<&[String]>) -> WrapperPlan {
+/// `frame_gen`: MAKO's `mako-launch` ([`crate::frame_gen::apply`]), right
+/// after the sandbox: it runs inside it, and outside umu's container, which
+/// it hands MAKO's Vulkan layer to.
+pub fn build_wrappers_in(
+    s: &GameSettings,
+    probe: &dyn Probe,
+    steam_runtime: Option<&str>,
+    sandbox: Option<&[String]>,
+    frame_gen: Option<&str>,
+) -> WrapperPlan {
     let mut error = None;
+    let mut notes = Vec::new();
     let mut mangohud: Vec<String> = Vec::new();
     let mut gamemode: Option<String> = None;
     let mut gamescope: Vec<String> = Vec::new();
@@ -363,7 +381,8 @@ pub fn build_wrappers_in(s: &GameSettings, probe: &dyn Probe, steam_runtime: Opt
         wrappers.push(w.exe.clone());
         wrappers.extend(crate::args::split_args(&w.args));
     }
-    if !mangohud.is_empty() && gamescope.is_empty() {
+    let mangohud_wraps = !mangohud.is_empty() && gamescope.is_empty();
+    if mangohud_wraps {
         wrappers.extend(mangohud);
     }
     if let Some(gm) = gamemode {
@@ -373,10 +392,17 @@ pub fn build_wrappers_in(s: &GameSettings, probe: &dyn Probe, steam_runtime: Opt
     if let Some(prelude) = sandbox {
         wrappers.extend(prelude.iter().cloned());
     }
+    if let Some(launcher) = frame_gen.filter(|l| !l.is_empty()) {
+        // `mako-launch` puts MangoHud's layer next to MAKO's with Python.
+        if mangohud_wraps && probe.which("python3").is_none() {
+            notes.push(tr!("MangoHud does not show with MAKO frame generation: python3 was not found").to_string());
+        }
+        wrappers.push(launcher.to_string());
+    }
     if let Some(rt) = steam_runtime.filter(|rt| !rt.is_empty()) {
         wrappers.push(rt.to_string());
     }
-    WrapperPlan { wrappers, error }
+    WrapperPlan { wrappers, error, notes }
 }
 
 /// Gamescope's options for the game's settings, ending with `--` (the game
@@ -408,10 +434,19 @@ pub fn gamescope_args(g: &Gamescope, old: bool, mangoapp: bool, limit: Option<&A
             ("stretch", false) => out.extend(["-S".into(), "stretch".into()]),
             _ => {}
         }
+        // Only FSR and NIS have a sharpness.
+        let sharpness = g.sharpness.trim().parse::<u8>().ok().filter(|_| matches!(g.upscale_method.as_str(), "fsr" | "nis"));
+        if let Some(n) = sharpness {
+            out.extend([if old { "--fsr-sharpness" } else { "--sharpness" }.into(), n.min(20).to_string()]);
+        }
         match g.window_type.as_str() {
             "fullscreen" => out.push("-f".into()),
             "borderless" => out.push("-b".into()),
             _ => {}
+        }
+        // Before 3.12 gamescope has no HDR, and an unknown option stops it.
+        if g.enable_hdr && !old {
+            out.push("--hdr-enabled".into());
         }
     }
     if let Some(a) = limit {
@@ -484,6 +519,31 @@ mod tests {
     }
 
     #[test]
+    fn proton_is_told_the_steam_folder_in_use() {
+        use heronite_data::steam_roots::{flatpak_steam_root, linux_candidates};
+        let home = Path::new("/home/u");
+        let s = settings(json!({"wineVersion": {"bin": "/t/GE-Proton9/proton", "name": "GE-Proton9", "type": "proton"}}));
+        let client = |probe: &FakeProbe| setup_wine_env_vars(&s, "0", "/r", probe)["STEAM_COMPAT_CLIENT_INSTALL_PATH"].clone();
+        // The probe's own spelling of a path under `root` (`\` on Windows).
+        let under = |root: &Path, name: &str| root.join(name).to_string_lossy().into_owned();
+        let probe = || FakeProbe::new("/home/u").with_steam_roots(linux_candidates(home, None));
+
+        // No Steam at all: the usual folder.
+        assert_eq!(client(&probe()), "/home/u/.steam/steam");
+        // The Flatpak's Steam beside an empty `~/.steam/steam`.
+        let flatpak = flatpak_steam_root(home);
+        let empty_native = probe().with_path(&home.join(".steam/steam").to_string_lossy());
+        assert_eq!(client(&empty_native), "/home/u/.steam/steam");
+        let with_flatpak = empty_native.with_path(&under(&flatpak, "config"));
+        assert_eq!(client(&with_flatpak), "/home/u/.var/app/com.valvesoftware.Steam/.local/share/Steam");
+        // A Steam in a folder of its own (another drive): the client that runs.
+        let custom = Path::new("/mnt/games/Steam");
+        let running = with_flatpak.with_path(&under(custom, "steam.sh")).with_running_steam_root(custom.to_path_buf());
+        assert_eq!(client(&running), "/mnt/games/Steam");
+        assert_eq!(client(&running.with_env("HERONITE_STEAM_DIR", "/opt/steam")), "/opt/steam");
+    }
+
+    #[test]
     fn proton_keeps_the_dll_loader_errors_in_the_log() {
         let proton = |extra: serde_json::Value| {
             let mut v = json!({"wineVersion": {"bin": "/t/GE-Proton9/proton", "name": "GE-Proton9", "type": "proton"}});
@@ -527,6 +587,32 @@ mod tests {
         assert_eq!(w.wrappers, ["taskset", "-c", "0-3", "/usr/bin/mangohud", "--dlsym", "/usr/bin/gamemoderun", "/umu"]);
         let missing = build_wrappers(&s, &FakeProbe::new("/h"), None);
         assert!(missing.error.unwrap().contains("mangohud"));
+    }
+
+    #[test]
+    fn mako_launch_runs_inside_the_sandbox_and_outside_umu() {
+        let s = settings(json!({"useGameMode": true, "showMangohud": true}));
+        let probe = FakeProbe::new("/h").with_bin("mangohud", "/usr/bin/mangohud").with_bin("gamemoderun", "/usr/bin/gamemoderun");
+        let sandbox = ["/bin/sh".to_string(), "-c".into(), "exec bwrap".into(), "sh".into()];
+        let w = build_wrappers_in(&s, &probe, Some("/umu"), Some(&sandbox), Some("/t/mako/current/bin/mako-launch"));
+        let expected = [
+            "/usr/bin/mangohud",
+            "--dlsym",
+            "/usr/bin/gamemoderun",
+            "/bin/sh",
+            "-c",
+            "exec bwrap",
+            "sh",
+            "/t/mako/current/bin/mako-launch",
+            "/umu",
+        ];
+        assert_eq!(w.wrappers, expected);
+        assert!(w.notes[0].contains("python3"), "{:?}", w.notes);
+        let with_python = probe.with_bin("python3", "/usr/bin/python3");
+        assert!(build_wrappers_in(&s, &with_python, None, None, Some("/m")).notes.is_empty());
+        // Without MangoHud there is nothing to say.
+        let plain = build_wrappers_in(&settings(json!({})), &FakeProbe::new("/h"), None, None, Some("/m"));
+        assert_eq!((plain.wrappers, plain.notes), (vec!["/m".to_string()], vec![]));
     }
 
     #[test]
@@ -610,6 +696,25 @@ mod tests {
         assert_eq!(build_wrappers(&picked, &both, None).wrappers, ["/usr/bin/gamescope", "-r", "30", "--"]);
         // Without gamescope the pick falls back to the automatic limiter.
         assert_eq!(build_wrappers(&picked, &mangohud, None).wrappers, ["/usr/bin/mangohud", "--dlsym"]);
+    }
+
+    #[test]
+    fn gamescope_hdr_and_sharpness() {
+        let proton = json!({"bin": "/t/GE-Proton9/proton", "name": "GE-Proton9", "type": "proton"});
+        let s = settings(json!({"wineVersion": proton, "gamescope": {"enableUpscaling": true, "windowType": "fullscreen",
+            "upscaleMethod": "fsr", "sharpness": "5", "enableHdr": true}}));
+        let probe = FakeProbe::new("/h").with_bin("gamescope", "/usr/bin/gamescope");
+        let w = build_wrappers(&s, &probe, None).wrappers;
+        assert_eq!(w, ["/usr/bin/gamescope", "-F", "fsr", "--sharpness", "5", "-f", "--hdr-enabled", "--"]);
+        // Before 3.12: the old flag, and no HDR (it would stop gamescope).
+        let old = FakeProbe { old_gamescope: true, ..probe.clone() };
+        assert_eq!(build_wrappers(&s, &old, None).wrappers, ["/usr/bin/gamescope", "-U", "--fsr-sharpness", "5", "-f", "--"]);
+        // Integer scaling has no sharpness; gamescope off, none of it.
+        let mut g = s.gamescope.clone();
+        g.upscale_method = "integer".into();
+        assert!(!gamescope_args(&g, false, false, None).iter().any(|a| a == "--sharpness"));
+        g.enable_upscaling = false;
+        assert_eq!(gamescope_args(&g, false, false, None), ["--"]);
     }
 
     #[test]

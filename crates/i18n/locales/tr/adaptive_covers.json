@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "Uyarlanabilir kapaklar",
+  "Adaptive cover shape": "Uyarlanabilir kapak şekli",
+  "Default cover shape": "Varsayılan kapak şekli",
+  "Enable Adaptive Covers": "Uyarlanabilir kapakları etkinleştir",
+  "Game settings can override the shape for individual games.": "Her oyunun kapak şeklini oyun ayarlarından ayrı ayrı değiştirebilirsiniz.",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "Konsol modunun Izgara, Raflar ve Sinema düzenlerinde dikey, kare ve yatay görselleri bir arada kullanın. Bu seçenek kapalıyken sabit şekiller korunur.",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "Yalnızca uyarlanabilir kapaklar etkinken geçerlidir. Sistem tercihini veya genel tercihi kullanın ya da bu oyun için bir şekil seçin.",
+  "Original Aspect": "Özgün en boy oranı",
+  "System cover shapes": "Sisteme göre kapak şekilleri",
+  "Use global default": "Genel varsayılanı kullan",
+  "Use system or global default": "Sistem varsayılanını veya genel varsayılanı kullan",
+  "Used unless a system or an individual game has its own preference.": "Sistem veya oyun için ayrı bir tercih belirtilmediyse kullanılır."
+}
