@@ -253,7 +253,6 @@ impl CollectionView {
             bottom_r: !has_bar,
             width: wpx,
             art_h,
-            design_w: w,
             categories,
             category_style,
             scale: window.scale_factor(),
@@ -273,13 +272,42 @@ impl CollectionView {
             let scale = 1. + 2. * focus_grow(style) * t;
             let header = store.clone().map(|name| store_strip(name, scale, inner));
             let bar = has_bar.then(|| name_bar(&art.title, missing, scale, inner));
-            focus_chrome(div().absolute(), style, t, wpx, hpx)
-                .bg(kit::ink(0.07))
-                .flex()
-                .flex_col()
-                .children(header)
-                .child(art.view(inner))
-                .children(bar)
+            let slot = focus_slot(div().absolute(), style, t, wpx, hpx);
+            let adaptive = match &art.src {
+                Some(ImageSource::Render(image)) if art.contain => Some(image.size(0)),
+                _ => None,
+            };
+            let paint = move |frame, visible_w| {
+                focus_chrome(frame, style, t)
+                    .bg(kit::ink(0.07))
+                    .flex()
+                    .flex_col()
+                    .children(header)
+                    .child(art.view(inner, visible_w))
+                    .children(bar)
+            };
+            let Some(image) = adaptive else { return paint(slot, w) };
+
+            // Reserve the same space as the original tile. GPUI snaps each
+            // edge during layout, so we need the actual art bounds before
+            // fitting the image, especially while the tile springs into focus.
+            let border = focus_border(style);
+            let header_h = if has_header { u(HEADER_H) * scale } else { px(0.) };
+            let bar_h = if has_bar { u(BAR_H) * scale } else { px(0.) };
+            slot.border(border).pt(header_h).pb(bar_h).child(
+                canvas(
+                    move |area, window, cx| {
+                        let bounds = adaptive_frame_bounds(area, image, border, header_h, bar_h, |v| window.pixel_snap(v));
+                        let trim = (area.size.width + window.pixel_snap(border) * 2. - bounds.size.width).max(px(0.));
+                        let visible_w = (w - f32::from(trim) / kit::scale()).max(1.);
+                        let mut frame = paint(div().size_full(), visible_w).into_any_element();
+                        frame.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                        frame
+                    },
+                    |_, mut frame, window, cx| frame.paint(window, cx),
+                )
+                .size_full(),
+            )
         };
         let underline = (style == FocusStyle::Underline && focused)
             .then(|| div().absolute().left(wpx * 0.18).right(wpx * 0.18).bottom(-u(9.)).h(u(4.)).rounded_full().bg(theme::console_focus()));
@@ -333,7 +361,6 @@ struct TileArt {
     width: Pixels,
     /// Design px.
     art_h: f32,
-    design_w: f32,
     /// The game's categories and how they show (`None`: off, or none).
     categories: Vec<CategoryBadge>,
     category_style: Option<CategoryStyle>,
@@ -351,9 +378,25 @@ fn adaptive_art_bounds(frame: Bounds<Pixels>, image: Size<DevicePixels>) -> Boun
     fitted
 }
 
+/// Fit just once, in the original art area. Match the two edges GPUI
+/// would paint, then put the store strip, name bar and border around them.
+fn adaptive_frame_bounds(
+    area: Bounds<Pixels>,
+    image: Size<DevicePixels>,
+    border: Pixels,
+    header: Pixels,
+    bar: Pixels,
+    snap: impl Fn(Pixels) -> Pixels,
+) -> Bounds<Pixels> {
+    let fitted = if area.is_empty() { area } else { adaptive_art_bounds(area, image) };
+    Bounds::from_corners(fitted.origin.map(&snap), fitted.bottom_right().map(&snap))
+        .extend(Edges { top: snap(header), bottom: snap(bar), ..Edges::default() })
+        .dilate(snap(border))
+}
+
 impl TileArt {
     /// The art with its badges, its corners `inner` rounded.
-    fn view(&self, inner: Pixels) -> Div {
+    fn view(&self, inner: Pixels, design_w: f32) -> Div {
         let (top_r, bottom_r) = (self.top_r, self.bottom_r);
         let style = self.category_style;
         // The corner styles take the top-right: "New" and the heart move to
@@ -363,7 +406,7 @@ impl TileArt {
         let bottom_lift = category_lift(style);
         let inner_design = f32::from(inner) / kit::scale();
         let area = |round_it: bool| cats::Area {
-            w: self.design_w,
+            w: design_w,
             radius: if round_it { inner_design } else { 0. },
             scale: self.scale,
             unit: kit::scale(),
@@ -406,8 +449,8 @@ impl TileArt {
                 .when(!circles.is_empty(), |d| d.child(div().flex().gap(u(4.)).children(circles)))
         });
         let picture = match self.src.clone() {
-            // Adaptive textures are decoded single frames. Use the actual art
-            // bounds after the focus border, store strip and name bar.
+            // Adaptive textures are decoded single frames. The frame already
+            // has the contained image's bounds, including device pixel snapping.
             Some(ImageSource::Render(image)) if self.contain => {
                 let top = if top_r { inner } else { px(0.) };
                 let bottom = if bottom_r { inner } else { px(0.) };
@@ -416,8 +459,7 @@ impl TileArt {
                 canvas(
                     |_, _, _| (),
                     move |frame, _, window, _| {
-                        let fitted = adaptive_art_bounds(frame, image.size(0));
-                        window.paint_image(frame, fitted, corners, image, 0, grey).ok();
+                        window.paint_image(frame, frame, corners, image, 0, grey).ok();
                     },
                 )
                 .absolute()
@@ -432,8 +474,7 @@ impl TileArt {
                 // image beyond its equal-height tile (even with Contain).
                 // Pin adaptive art to the frame; ObjectFit still preserves
                 // the image's own proportions inside those bounds.
-                let picture =
-                    if self.contain { picture.absolute().inset_0().aspect_ratio(self.design_w / self.art_h.max(1.)) } else { picture };
+                let picture = if self.contain { picture.absolute().inset_0().aspect_ratio(design_w / self.art_h.max(1.)) } else { picture };
                 round(picture, top_r, bottom_r, inner).into_any_element()
             }
             // Without a picture the tile shows the name itself.
@@ -668,22 +709,34 @@ fn focus_grow(style: FocusStyle) -> f32 {
     }
 }
 
-/// The theme's focus mark on `d` at `t` (0 = idle, 1 = focused; more while
-/// it springs past): `d` grows out of its `w`×`h` box and gets the ring,
-/// the glow or the lift's shadow. `d` must be `absolute`.
-fn focus_chrome(d: Div, style: FocusStyle, t: f32, w: Pixels, h: Pixels) -> Div {
-    let ring: Hsla = theme::console_focus().into();
+/// Thickness on each side of the chrome, in logical pixels.
+fn focus_border(style: FocusStyle) -> Pixels {
+    match style {
+        FocusStyle::Ring => px(3.),
+        FocusStyle::Glow => px(2.),
+        FocusStyle::Lift | FocusStyle::Underline => px(0.),
+    }
+}
+
+/// Grow an absolute tile out of its `w`×`h` slot at focus phase `t`.
+fn focus_slot(d: Div, style: FocusStyle, t: f32, w: Pixels, h: Pixels) -> Div {
     let grow = focus_grow(style);
     let (gx, gy) = (w * (grow * t), h * (grow * t));
     let rise = if style == FocusStyle::Lift { u(10.) * t } else { px(0.) };
+    d.top(-gy - rise).bottom(-gy + rise).left(-gx).right(-gx)
+}
+
+/// The theme's focus mark at `t` (0 = idle, 1 = focused; more while it springs past).
+fn focus_chrome(d: Div, style: FocusStyle, t: f32) -> Div {
+    let ring: Hsla = theme::console_focus().into();
     let t1 = t.clamp(0., 1.);
-    let d = d.top(-gy - rise).bottom(-gy + rise).left(-gx).right(-gx).rounded(u(look::tile_radius()));
+    let d = d.rounded(u(look::tile_radius()));
     match style {
         FocusStyle::Ring => d
-            .border_3()
+            .border(focus_border(style))
             .border_color(Hsla { a: t1, ..ring })
             .when(t > 0.02, |d| d.shadow(kit::shadow(0.6 * t1, 4. + 8. * t, 10. + 20. * t))),
-        FocusStyle::Glow => d.border_2().border_color(Hsla { a: t1, ..ring }).when(t > 0.02, |d| {
+        FocusStyle::Glow => d.border(focus_border(style)).border_color(Hsla { a: t1, ..ring }).when(t > 0.02, |d| {
             d.shadow(vec![BoxShadow {
                 color: Hsla { a: 0.55 * t1, ..ring },
                 offset: point(px(0.), px(0.)),
@@ -714,14 +767,70 @@ pub(super) fn focus_frame(id: impl Into<ElementId>, focused: bool, w: f32, h: f3
                 .bg(theme::console_focus())
                 .opacity(t.clamp(0., 1.))
         });
-        focus_chrome(d, style, t, wpx, hpx).child(content).children(bar)
+        focus_chrome(focus_slot(d, style, t, wpx, hpx), style, t).child(content).children(bar)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::adaptive_art_bounds;
+    use super::{adaptive_art_bounds, adaptive_frame_bounds, focus_border, FocusStyle, BAR_H, HEADER_H};
     use gpui_kit::{point, px, size, Bounds, DevicePixels, ObjectFit};
+
+    #[test]
+    fn adaptive_frame_hugs_art_without_moving_the_baseline() {
+        let cases = [
+            (200., 300., 600, 900, 0., 0.),        // 2:3 fits exactly
+            (200., 300., 600, 800, 0., 100. / 3.), // a 3:4 cover in the default portrait slot
+            (200., 300., 600, 1000, 10., 0.),      // a narrower portrait leaves equal space on each side
+            (200., 200., 600, 600, 0., 0.),
+            (280., 200., 700, 500, 0., 0.),
+        ];
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.001, "{a} vs {b}");
+        for (w, h, iw, ih, side, top) in cases {
+            let available = size(px(w), px(h));
+            let image = size(DevicePixels(iw), DevicePixels(ih));
+            let area = Bounds::new(point(px(0.), px(0.)), available);
+            let old = adaptive_art_bounds(area, image);
+            let new = adaptive_frame_bounds(area, image, px(0.), px(0.), px(0.), std::convert::identity);
+            near(f32::from(new.left()), side);
+            near(f32::from(new.top()), top);
+            for (a, b) in [(old.left(), new.left()), (old.right(), new.right()), (old.top(), new.top()), (old.bottom(), new.bottom())] {
+                near(f32::from(a), f32::from(b));
+            }
+        }
+    }
+
+    #[test]
+    fn focused_frame_reserves_store_strip_name_bar_and_ring() {
+        let border = focus_border(FocusStyle::Ring);
+        let (header, bar) = (px(HEADER_H) * 1.09, px(BAR_H) * 1.09);
+        let area = Bounds::new(point(border, border + header), size(px(212.), px(293.75)));
+        let image = size(DevicePixels(600), DevicePixels(800));
+        let frame = adaptive_frame_bounds(area, image, border, header, bar, std::convert::identity);
+        assert_eq!((frame.left(), frame.right()), (px(0.), px(218.)));
+        assert!((frame.top() - px(11.083_334)).abs() < px(0.001));
+        assert!((frame.bottom() - px(325.) * 1.09).abs() < px(0.001));
+    }
+
+    #[test]
+    fn rounded_frames_preserve_the_original_paint_edges() {
+        // GPUI rounds positive half-pixels toward zero. Include the actual
+        // focused art areas of the 4K and 1080p portrait fixtures.
+        let snap = |v: gpui_kit::Pixels| px((f32::from(v) - 0.5).ceil());
+        let border = focus_border(FocusStyle::Ring);
+        for (x, y, w, h, iw, ih, left, top, right, bottom) in [
+            (81., 387., 322., 484., 600, 800, 81., 442., 403., 871.),
+            (294., 262., 214., 326., 600, 1000, 303., 262., 499., 588.),
+            (63., 425., 101., 100., 100, 100, 63., 425., 163., 525.), // half-pixel margins
+        ] {
+            let area = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+            let image = size(DevicePixels(iw), DevicePixels(ih));
+            let frame = adaptive_frame_bounds(area, image, border, px(0.), px(0.), snap);
+            let painted = frame.inset(border);
+            assert_eq!(painted.origin, point(px(left), px(top)));
+            assert_eq!(painted.bottom_right(), point(px(right), px(bottom)));
+        }
+    }
 
     #[test]
     fn adaptive_art_keeps_the_contained_size_on_the_row_baseline() {
