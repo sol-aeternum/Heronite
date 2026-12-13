@@ -215,9 +215,15 @@ impl CollectionView {
         let (has_header, has_bar) = (theme.tiles.header, theme.tiles.titles == TileTitles::Bar);
         // The strip and the bar are part of the tile: the art takes what is left.
         let art_h = tile_art_height(h);
-        let (src, own) = match shape {
-            Some(shape) => self.console_shaped_art(key, shape, w, art_h, priority, window),
-            None => (self.adaptive_art(key, w, art_h, kit::scale() * window.scale_factor(), priority), true),
+        let (src, own, adaptive, unmeasured) = match shape {
+            Some(shape) => {
+                let (src, own) = self.console_shaped_art(key, shape, w, art_h, priority, window);
+                (src, own, None, false)
+            }
+            None => {
+                let (pick, raster) = self.adaptive_art(key, w, art_h, kit::scale() * window.scale_factor(), priority);
+                (pick.src, true, raster, raster.is_none() && !pick.failed)
+            }
         };
         // A wide cover of its own already shows the game's name.
         let landscape_art = shape == Some(TileShape::Landscape) && theme.tiles.titles == TileTitles::Never && !own;
@@ -267,16 +273,38 @@ impl CollectionView {
         };
         let radius = look::tile_radius();
         let face = move |t: f32| {
+            let slot = focus_slot(div().absolute(), style, t, wpx, hpx);
+            // An unmeasured cover has no reliable top or sides yet. Mark
+            // focus at the known baseline instead of shrinking a slot-sized
+            // ring and shadow on arrival. Missing art keeps the normal tile.
+            if unmeasured {
+                return slot
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(u(12.))
+                    .child(
+                        div().max_w(relative(1.)).truncate().text_size(u(15.)).text_color(theme::text_primary()).child(art.title.clone()),
+                    )
+                    .when(style != FocusStyle::Underline && t > 0., |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(relative(0.25))
+                                .right(relative(0.25))
+                                .bottom_0()
+                                .h(u(3.))
+                                .rounded_full()
+                                .bg(theme::console_focus())
+                                .opacity(t.clamp(0., 1.)),
+                        )
+                    });
+            }
             let inner = u((radius - 3.).max(1.));
             // The strip and the bar grow with the tile.
             let scale = 1. + 2. * focus_grow(style) * t;
             let header = store.clone().map(|name| store_strip(name, scale, inner));
             let bar = has_bar.then(|| name_bar(&art.title, missing, scale, inner));
-            let slot = focus_slot(div().absolute(), style, t, wpx, hpx);
-            let adaptive = match &art.src {
-                Some(ImageSource::Render(image)) if art.contain => Some(image.size(0)),
-                _ => None,
-            };
             let paint = move |frame, visible_w| {
                 focus_chrome(frame, style, t)
                     .bg(kit::ink(0.07))
@@ -299,7 +327,7 @@ impl CollectionView {
                     move |area, window, cx| {
                         let bounds = adaptive_frame_bounds(area, image, border, header_h, bar_h, |v| window.pixel_snap(v));
                         let trim = (area.size.width + window.pixel_snap(border) * 2. - bounds.size.width).max(px(0.));
-                        let visible_w = (w - f32::from(trim) / kit::scale()).max(1.);
+                        let visible_w = (w - f32::from(trim) / (kit::scale() * scale)).max(1.);
                         let mut frame = paint(div().size_full(), visible_w).into_any_element();
                         frame.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
                         frame

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
-use gpui_kit::{RenderImage, SharedString, Window};
+use gpui_kit::{DevicePixels, RenderImage, SharedString, Size, Window};
 use heronite_data::AppPaths;
 use heronite_images::{Decoded, ImageError, ImageRef, Loader, LoaderConfig, Opts, Request, RequestKey, Variant};
 
@@ -61,6 +61,8 @@ pub fn to_chain(chain: &[heronite_data::ImageRef]) -> Vec<heronite_images::Image
 /// of [`KEEP_LATEST`]. Each one also has a copy in the GPU atlas, so the real
 /// cost is about twice this.
 const BUDGET_BYTES: usize = 48 << 20;
+/// Keep dimensions, never pixels, for a few screens of evicted adaptive covers.
+const MAX_ADAPTIVE_SIZES: usize = 256;
 /// Missing ordinary logos are cheap to remember across source-chain evictions.
 /// A long browse through unsupported games must not grow this list indefinitely.
 const MAX_FAILED_LOGOS: usize = 4096;
@@ -99,6 +101,7 @@ pub struct ImageStore {
     failed: HashSet<SharedString>,
     failed_logos: VecDeque<SharedString>,
     evicted: Vec<Arc<RenderImage>>,
+    adaptive_sizes: VecDeque<(SharedString, Size<DevicePixels>)>,
     /// When each ready texture was last asked for.
     used: HashMap<SharedString, Instant>,
 }
@@ -124,6 +127,7 @@ impl ImageStore {
             failed: HashSet::new(),
             failed_logos: VecDeque::new(),
             evicted: Vec::new(),
+            adaptive_sizes: VecDeque::new(),
             used: HashMap::new(),
         };
         (store, rx)
@@ -322,10 +326,22 @@ impl ImageStore {
             let Some(at) = self.order.iter().position(|k| !kept_by_count(k) && !in_use(self, k)).filter(|_| others > 1) else { break };
             if let Some(old) = self.order.remove(at) {
                 budgeted -= size(self, &old);
+                if let Some((image, _)) = self.ready.get(&old).filter(|_| old.starts_with("ac:")) {
+                    if self.adaptive_sizes.len() == MAX_ADAPTIVE_SIZES {
+                        self.adaptive_sizes.pop_front();
+                    }
+                    self.adaptive_sizes.push_back((old.clone(), image.size(0)));
+                }
                 self.remove(&old);
             }
         }
         log::debug!("image store: {} textures, {:.1} MB", self.order.len(), self.bytes as f64 / 1048576.);
+    }
+
+    /// The exact same request (including raster size) is loading again.
+    /// Source or preference changes invalidate its id along with the texture.
+    pub fn evicted_adaptive_size(&self, id: &SharedString) -> Option<Size<DevicePixels>> {
+        self.adaptive_sizes.iter().rev().find(|(key, _)| key == id).map(|(_, size)| *size)
     }
 
     /// Frees GPU atlas space of evicted textures (needs the window).
@@ -371,6 +387,7 @@ impl ImageStore {
     }
 
     fn invalidate_matching(&mut self, hit: impl Fn(&SharedString) -> bool) {
+        self.adaptive_sizes.retain(|(id, _)| !hit(id));
         let ids: Vec<SharedString> = self.ready.keys().filter(|k| hit(k)).cloned().collect();
         for id in &ids {
             self.remove(id);
@@ -450,6 +467,32 @@ mod tests {
         let item = futures::executor::block_on(rx.next()).unwrap();
         store.invalidate(&["ac:sideload_test:".into()]);
         assert!(store.on_loaded_with_original(item).is_none(), "stale adaptive dimensions cannot restore an old layout");
+    }
+
+    #[test]
+    fn evicted_adaptive_sizes_are_bounded_and_follow_texture_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _rx) = store(dir.path());
+        // Charge one on-screen image the entire budget without allocating it.
+        ready(&mut s, "c:visible", 4);
+        s.ready.get_mut("c:visible").unwrap().1 = BUDGET_BYTES;
+        s.bytes = BUDGET_BYTES;
+        for i in 0..=MAX_ADAPTIVE_SIZES {
+            s.used.insert("c:visible".into(), Instant::now());
+            ready(&mut s, &format!("ac:{i}:10x15"), 400);
+        }
+        ready(&mut s, "c:fixed", 400);
+        s.evict();
+        assert_eq!(s.adaptive_sizes.len(), MAX_ADAPTIVE_SIZES);
+        assert_eq!(s.evicted_adaptive_size(&"ac:0:10x15".into()), None);
+        assert_eq!(s.evicted_adaptive_size(&"c:fixed".into()), None);
+        let id = "ac:1:10x15".into();
+        assert!(!s.ready.contains_key(&id));
+        assert_eq!(s.evicted_adaptive_size(&id), Some(gpui_kit::size(DevicePixels(10), DevicePixels(10))));
+        assert_eq!(s.evicted_adaptive_size(&"ac:1:20x30".into()), None);
+        s.invalidate(&["ac:1:".into()]);
+        assert_eq!(s.evicted_adaptive_size(&id), None);
+        assert!(s.evicted_adaptive_size(&"ac:2:10x15".into()).is_some());
     }
 
     #[test]

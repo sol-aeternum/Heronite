@@ -358,7 +358,15 @@ impl CollectionView {
 
     /// Whole cover, independent of the fixed-family cache ids; even an
     /// explicit portrait/square/landscape frame contains all its artwork.
-    pub(super) fn adaptive_art(&mut self, key: &SharedString, w: f32, h: f32, scale: f32, priority: i32) -> Option<ImageSource> {
+    /// Return the raster size separately so a pending cover can keep its frame.
+    pub(super) fn adaptive_art(
+        &mut self,
+        key: &SharedString,
+        w: f32,
+        h: f32,
+        scale: f32,
+        priority: i32,
+    ) -> (FamilyPick, Option<Size<DevicePixels>>) {
         let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
         let id: SharedString = format!("ac:{key}:{pw}x{ph}").into();
         let families = &self.family_chains;
@@ -371,7 +379,19 @@ impl CollectionView {
         } else {
             self.images.get_or_request(&id, chain, pw, ph, heronite_images::Variant::Fit { ink: None }, priority)
         };
-        image.map(ImageSource::Render)
+        let failed = image.is_none() && self.images.is_failed(&id);
+        let raster = match &image {
+            Some(image) => Some(image.size(0)),
+            None if failed => None,
+            // Use the same rounding as the Fit worker. An explicit preset's
+            // slot ratio is not a measurement of the image inside it.
+            None => self.images.evicted_adaptive_size(&id).or_else(|| {
+                let (_, (sw, sh)) = families.adaptive.get(key)?;
+                let (w, h) = heronite_images::geometry::fit_size(*sw, *sh, pw, ph);
+                Some(size(DevicePixels(w as i32), DevicePixels(h as i32)))
+            }),
+        };
+        (FamilyPick { src: image.map(ImageSource::Render), failed }, raster)
     }
 
     /// When a visible cover was downloaded or a fallback was used, its
