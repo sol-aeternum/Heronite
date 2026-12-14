@@ -321,6 +321,10 @@ str_enum! {
 str_enum! {
     pub enum Idle { Off = "off", Attract = "attract", Dim = "dim" } default Off
 }
+str_enum! {
+    /// How the slideshow identifies the game and shows the clock.
+    pub enum IdleLayout { Classic = "classic", Showcase = "showcase" } default Classic
+}
 
 /// One LB / RB tab: a layout showing a set of games.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -905,6 +909,7 @@ pub struct ConsolePrefs {
     /// Add matching cartridge or disc art to prominent console game logos.
     pub show_physical_media_logos: bool,
     pub idle: Idle,
+    pub idle_layout: IdleLayout,
     /// The tab shown last (`nav.startOn: last`).
     pub last_tab: usize,
     /// The filter choices console mode starts with next time.
@@ -927,6 +932,7 @@ impl Default for ConsolePrefs {
             fullscreen: true,
             show_physical_media_logos: false,
             idle: Idle::Off,
+            idle_layout: IdleLayout::Classic,
             last_tab: 0,
             kept_filters: KeptFilters::default(),
             controller: ControllerPrefs::default(),

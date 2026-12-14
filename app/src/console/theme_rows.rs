@@ -262,6 +262,9 @@ fn opt_row(o: &Opt, cx: &Ctx) -> Row {
     if matches!(o.id, "controls.sound_style" | "controls.sound_volume") {
         row = row.enabled(p.theme.controls.sounds);
     }
+    if o.id == "startup.idle_layout" {
+        row = row.child_of("startup.idle").enabled(p.idle == Idle::Attract);
+    }
     if o.id == "layouts.grid_panel_art" {
         row = row.enabled(p.theme.layouts.grid_panel == GridPanel::Right);
     }

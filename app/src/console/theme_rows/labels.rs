@@ -119,3 +119,4 @@ label_fn!(console_button_name, ConsoleButton {
 });
 label_fn!(auto_console_name, AutoConsole { Off => n_!("Nothing"), Ask => n_!("Ask"), On => n_!("Enter console mode") });
 label_fn!(idle_name, Idle { Off => n_!("Nothing"), Attract => n_!("Show the games by themselves"), Dim => n_!("Dim the screen") });
+label_fn!(idle_layout_name, IdleLayout { Classic => n_!("Classic"), Showcase => n_!("Showcase") });

@@ -74,6 +74,23 @@ fn startup_options_live_in_the_prefs_not_the_theme() {
 }
 
 #[test]
+fn only_the_slideshow_uses_the_saved_layout() {
+    use heronite_data::console_theme::{Idle, IdleLayout};
+    let enabled = |p: &ConsolePrefs| rows_of(p, Card::Startup).into_iter().find(|r| r.id == "startup.idle_layout").unwrap().enabled;
+    let mut p = ConsolePrefs::default();
+    assert_eq!((p.idle, p.idle_layout), (Idle::Off, IdleLayout::Classic));
+    assert!(!enabled(&p));
+    assert!(change(&mut p, "startup.idle", choice(1)));
+    assert!(enabled(&p));
+    assert!(change(&mut p, "startup.idle_layout", choice(1)));
+    assert_eq!((p.idle, p.idle_layout), (Idle::Attract, IdleLayout::Showcase));
+    assert!(change(&mut p, "startup.idle", choice(2)));
+    assert!(!enabled(&p));
+    assert_eq!((p.idle, p.idle_layout), (Idle::Dim, IdleLayout::Showcase));
+    assert_eq!(p.theme, ConsolePrefs::default().theme);
+}
+
+#[test]
 fn tabs_stay_between_one_and_four() {
     let mut p = ConsolePrefs::default();
     let add = Command::new("tab.add", Arg::Press);

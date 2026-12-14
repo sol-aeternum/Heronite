@@ -23,6 +23,7 @@ const RECHECK_AFTER: Duration = Duration::from_secs(30);
 struct Request {
     lookup: PhysicalMediaLookup,
     generation: u64,
+    cache_only: bool,
 }
 
 struct Candidates {
@@ -35,6 +36,7 @@ struct Entry {
     lookup: PhysicalMediaLookup,
     generation: u64,
     queued: bool,
+    cache_only: bool,
     result: Option<Candidates>,
 }
 
@@ -47,30 +49,34 @@ pub(super) struct MediaCache {
 }
 
 impl MediaCache {
-    fn get(&mut self, lookup: &PhysicalMediaLookup) -> Option<(Arc<[ImageRef]>, bool)> {
+    fn get(&mut self, lookup: &PhysicalMediaLookup, cache_only: bool) -> Option<(Arc<[ImageRef]>, bool)> {
         let tx = self.tx.as_mut()?;
         let key = &lookup.game_key;
         if let Some(mut entry) = self.entries.shift_remove(key).filter(|entry| entry.lookup == *lookup) {
-            if !entry.queued && entry.result.as_ref().is_none_or(|ready| ready.found_at.elapsed() >= RECHECK_AFTER) {
+            // A foreground title can upgrade a cached-only lookup immediately.
+            // Never let a slideshow inherit permission to download from one.
+            let upgrade = entry.cache_only && !cache_only;
+            if !entry.queued && (upgrade || entry.result.as_ref().is_none_or(|ready| ready.found_at.elapsed() >= RECHECK_AFTER)) {
                 self.next_generation += 1;
                 let generation = self.next_generation;
-                if tx.try_send(Request { lookup: lookup.clone(), generation }).is_ok() {
+                if tx.try_send(Request { lookup: lookup.clone(), generation, cache_only }).is_ok() {
                     entry.queued = true;
+                    entry.cache_only = cache_only;
                     entry.generation = generation;
                 }
             }
-            let ready = entry.result.as_ref().map(|ready| (ready.files.clone(), ready.online));
+            let ready = entry.result.as_ref().map(|ready| (ready.files.clone(), ready.online && !cache_only));
             self.entries.insert(key.clone(), entry);
             return ready;
         }
         // A full queue gets another chance after the next result redraws.
         self.next_generation += 1;
         let generation = self.next_generation;
-        tx.try_send(Request { lookup: lookup.clone(), generation }).ok()?;
+        tx.try_send(Request { lookup: lookup.clone(), generation, cache_only }).ok()?;
         if self.entries.len() == MAX_GAMES {
             self.entries.shift_remove_index(0);
         }
-        self.entries.insert(key.clone(), Entry { lookup: lookup.clone(), generation, queued: true, result: None });
+        self.entries.insert(key.clone(), Entry { lookup: lookup.clone(), generation, queued: true, cache_only, result: None });
         None
     }
 
@@ -109,7 +115,7 @@ impl CollectionView {
                 let service = service.clone();
                 let (request, result) = cx
                     .background_spawn(async move {
-                        let online = crate::services::downloads::has_network();
+                        let online = !request.cache_only && crate::services::downloads::has_network();
                         let urls = service.launchbox_physical_media_for(&request.lookup, online);
                         let files = urls.into_iter().map(ImageRef::Url).collect();
                         (request, Candidates { files, online, found_at: Instant::now() })
@@ -142,7 +148,11 @@ impl CollectionView {
         self.images.clear_physical_logos();
     }
 
-    pub(super) fn physical_media(&mut self, game: &Arc<CollectionGame>) -> Option<(PhysicalMediaLookup, Option<(Arc<[ImageRef]>, bool)>)> {
+    pub(super) fn physical_media(
+        &mut self,
+        game: &Arc<CollectionGame>,
+        cache_only: bool,
+    ) -> Option<(PhysicalMediaLookup, Option<(Arc<[ImageRef]>, bool)>)> {
         self.console.media.tx.as_ref()?;
         let organize = Organize { extras: Some(&self.game_extras), ..Default::default() };
         let lookup = organize
@@ -154,7 +164,7 @@ impl CollectionView {
             self.images.clear_physical_game(&game.key);
         }
         let lookup = lookup?;
-        let result = self.console.media.get(&lookup);
+        let result = self.console.media.get(&lookup, cache_only);
         if result.as_ref().is_some_and(|(files, _)| files.is_empty()) {
             self.images.clear_physical_game(&game.key);
         }
@@ -213,6 +223,31 @@ mod tests {
     }
 
     #[test]
+    fn showcase_reuses_candidates_without_downloading_or_blocking_foreground_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = fixture(&DataPaths::at(dir.path()));
+        let identity = lookup(lib.get("sideload_rom").unwrap());
+        let (tx, mut rx) = channel(QUEUE_SIZE);
+        let mut cache = MediaCache { tx: Some(tx), ..Default::default() };
+        for _ in 0..120 {
+            assert!(cache.get(&identity, true).is_none());
+        }
+        let req = rx.try_recv().unwrap();
+        assert!(req.cache_only && rx.try_recv().is_err());
+        cache.finish(&req, candidates(Arc::from([]), false));
+        assert!(!cache.get(&identity, true).unwrap().1 && rx.try_recv().is_err());
+        assert!(!cache.get(&identity, false).unwrap().1);
+        let req = rx.try_recv().unwrap();
+        assert!(!req.cache_only);
+        let files = Arc::from([ImageRef::Url("https://example.invalid/cart.png".into())]);
+        cache.finish(&req, candidates(files, true));
+        assert!(cache.get(&identity, false).unwrap().1);
+        let (files, online) = cache.get(&identity, true).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!online && rx.try_recv().is_err());
+    }
+
+    #[test]
     fn unrelated_scraper_writes_and_reloads_keep_the_visible_composite() {
         let dir = tempfile::tempdir().unwrap();
         let paths = DataPaths::at(dir.path());
@@ -228,7 +263,7 @@ mod tests {
         let mut cache = MediaCache { tx: Some(tx), ..Default::default() };
         let (mut images, mut loaded) = ImageStore::new(paths.images_cache_dir(), &AppPaths::for_data(&paths));
         let identity = lookup(lib.get(&key).unwrap());
-        assert!(cache.get(&identity).is_none());
+        assert!(cache.get(&identity, false).is_none());
         let req = rx.try_recv().unwrap();
         cache.finish(&req, candidates(media.clone(), false));
         let ordinary: SharedString = "l:sideload_rom:180x64".into();
@@ -259,7 +294,7 @@ mod tests {
             assert!(lib.get(&format!("sideload_{title}")).unwrap().metadata.is_some());
             let next = lookup(lib.get(&key).unwrap());
             assert_eq!(next, identity);
-            let (files, online) = cache.get(&next).expect("candidate reuse");
+            let (files, online) = cache.get(&next, false).expect("candidate reuse");
             assert!(Arc::ptr_eq(&files, &media));
             let front = images.get_or_request(&ordinary, || panic!("foreground evicted by reload"), size.0, size.1, variant, 1).unwrap();
             assert!(Arc::ptr_eq(&front, &logo));
@@ -277,13 +312,13 @@ mod tests {
         let lib = fixture(&DataPaths::at(dir.path()));
         let mut game = lib.get("sideload_rom").unwrap().clone();
         let mut disabled = MediaCache::default();
-        assert!(disabled.get(&lookup(&game)).is_none() && disabled.entries.is_empty());
+        assert!(disabled.get(&lookup(&game), false).is_none() && disabled.entries.is_empty());
         let (tx, mut rx) = channel(QUEUE_SIZE);
         let mut cache = MediaCache { tx: Some(tx), ..Default::default() };
         let mut completed = 0;
         for n in 0..20_000 {
             Arc::make_mut(&mut game).key = format!("sideload_{n}");
-            assert!(cache.get(&lookup(&game)).is_none());
+            assert!(cache.get(&lookup(&game), false).is_none());
             if n % 10 == 0 {
                 if let Ok(request) = rx.try_recv() {
                     cache.finish(&request, candidates(Arc::from([]), true));
@@ -301,34 +336,34 @@ mod tests {
 
         Arc::make_mut(&mut game).key = "sideload_replaced".into();
         let original = lookup(&game);
-        cache.get(&original);
+        cache.get(&original, false);
         let stale = rx.try_recv().unwrap();
         let replacement = Arc::new((*game).clone());
         assert_eq!(lookup(&replacement), original);
-        assert!(cache.get(&lookup(&replacement)).is_none() && rx.try_recv().is_err(), "equivalent Arc reuses pending lookup");
+        assert!(cache.get(&lookup(&replacement), false).is_none() && rx.try_recv().is_err(), "equivalent Arc reuses pending lookup");
 
         let changed = PhysicalMediaLookup::new(&replacement, "nintendo_64", &MetadataSettings::default(), Lang::En).unwrap();
-        cache.get(&changed);
+        cache.get(&changed, false);
         let other = rx.try_recv().unwrap();
-        cache.get(&original);
+        cache.get(&original, false);
         let current = rx.try_recv().unwrap();
         let result = || candidates(Arc::from([ImageRef::Url("https://example.test/cart.png".into())]), true);
         cache.finish(&stale, result());
         cache.finish(&other, result());
-        assert!(cache.get(&original).is_none(), "even A-B-A rejects late results");
+        assert!(cache.get(&original, false).is_none(), "even A-B-A rejects late results");
         cache.finish(&current, result());
-        assert_eq!(cache.get(&original).unwrap().0.len(), 1);
+        assert_eq!(cache.get(&original, false).unwrap().0.len(), 1);
         assert!(rx.try_recv().is_err(), "repeat draws reuse the resolved files");
 
         cache.entries.get_mut(&original.game_key).unwrap().result.as_mut().unwrap().found_at -= RECHECK_AFTER;
-        assert!(cache.get(&original).is_some(), "retain candidates while rechecking");
+        assert!(cache.get(&original, false).is_some(), "retain candidates while rechecking");
         let refresh = rx.try_recv().unwrap();
         cache.finish(&refresh, Candidates { files: Arc::from([]), online: false, found_at: Instant::now() - RECHECK_AFTER });
-        assert!(cache.get(&original).unwrap().0.is_empty());
+        assert!(cache.get(&original, false).unwrap().0.is_empty());
         let retry = rx.try_recv().expect("retry an offline miss");
-        assert!(cache.get(&original).unwrap().0.is_empty() && rx.try_recv().is_err());
+        assert!(cache.get(&original, false).unwrap().0.is_empty() && rx.try_recv().is_err());
         cache.finish(&retry, result());
-        assert!(cache.get(&original).unwrap().1, "the resumed connection permits image downloads");
+        assert!(cache.get(&original, false).unwrap().1, "the resumed connection permits image downloads");
     }
 
     #[test]

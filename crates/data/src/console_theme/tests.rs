@@ -97,6 +97,19 @@ fn the_built_in_classic_and_first_cinema_become_cinema_unless_changed() {
 }
 
 #[test]
+fn slideshow_layout_is_optional_and_round_trips_separately_from_idle() {
+    for value in [json!({"idle": "attract"}), json!({"idle": "attract", "idleLayout": "future"})] {
+        let p: ConsolePrefs = serde_json::from_value(value).unwrap();
+        assert_eq!((p.idle, p.idle_layout), (Idle::Attract, IdleLayout::Classic));
+    }
+    let p = ConsolePrefs { idle_layout: IdleLayout::Showcase, ..ConsolePrefs::default() };
+    let value = serde_json::to_value(&p).unwrap();
+    assert_eq!(value["idleLayout"], "showcase");
+    assert_eq!(value["idle"], "off");
+    assert_eq!(serde_json::from_value::<ConsolePrefs>(value).unwrap(), p);
+}
+
+#[test]
 fn old_console_prefs_keep_plain_logos_until_opted_in() {
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths { config: dir.path().join("config"), cache: dir.path().join("cache") };

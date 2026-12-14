@@ -2,7 +2,7 @@
 //! found by row id.
 
 use super::*;
-use heronite_data::console_theme::{CarouselStyle, HintStyle};
+use heronite_data::console_theme::{CarouselStyle, HintStyle, IdleLayout};
 
 pub(super) enum Kind {
     Toggle {
@@ -530,6 +530,7 @@ pub(super) static OPTS: &[Opt] = &[
         },
     },
     sel!("startup.idle", Startup, n_!("After 5 minutes without input"), "", &[], Idle, idle_name, idle),
+    sel!("startup.idle_layout", Startup, n_!("Slideshow layout"), "", &[], IdleLayout, idle_layout_name, idle_layout),
 ];
 
 pub(super) fn opt(id: &str) -> Option<&'static Opt> {

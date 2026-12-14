@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use heronite_data::console_art::{logo_sources, LogoSource};
 use heronite_data::CollectionGame;
-use heronite_images::Variant;
+use heronite_images::{ImageRef, Variant};
 
 use super::super::CollectionView;
 use crate::console::{kit, look};
@@ -18,6 +18,7 @@ use crate::images::LogoSources;
 enum Slot {
     Badge,
     Title { display_width: f32 },
+    Showcase,
 }
 
 /// Request priority of a logo: above the covers around it, below the hero art.
@@ -29,6 +30,7 @@ const MAX_LOGO_CHAINS: usize = 256;
 struct Entry<G> {
     game: Arc<G>,
     sources: LogoSources,
+    idle: Option<LogoSources>,
 }
 
 /// Logo sources found per game (filled lazily, dropped with console mode).
@@ -56,7 +58,7 @@ impl<G> LogoCache<G> {
         }
         let home = self.home.get_or_insert_with(dirs::home_dir).as_deref();
         let sources = LogoSources::new(&sources(home));
-        let previous = self.games.insert(key.clone(), Entry { game: game.clone(), sources: sources.clone() });
+        let previous = self.games.insert(key.clone(), Entry { game: game.clone(), sources: sources.clone(), idle: None });
         let changed = match previous {
             Some(entry) => entry.sources.chain != sources.chain,
             None => {
@@ -69,6 +71,29 @@ impl<G> LogoCache<G> {
             }
         };
         (sources, changed)
+    }
+}
+
+impl<G> Entry<G> {
+    /// Reuse file-only chains. Replacing URLs with their cache paths gives
+    /// offline misses a distinct texture identity from ordinary requests.
+    fn for_idle(&mut self, cache: impl FnOnce() -> PathBuf) -> LogoSources {
+        self.idle
+            .get_or_insert_with(|| {
+                let dir = cache();
+                let files: Vec<_> = self
+                    .sources
+                    .chain
+                    .iter()
+                    .filter_map(|src| match src {
+                        ImageRef::File(path) => Some(LogoSource::File(path.clone())),
+                        ImageRef::Url(url) => Some(LogoSource::File(heronite_images::cache_path(&dir, url))),
+                        ImageRef::Find { .. } => None,
+                    })
+                    .collect();
+                LogoSources::new(&files)
+            })
+            .clone()
     }
 }
 
@@ -88,6 +113,10 @@ impl CollectionView {
     /// The prominent title on a game page, hero or full-screen game display.
     pub(super) fn console_title_logo(&mut self, key: &SharedString, w: f32, h: f32, on_art: bool, window: &Window) -> Option<ImageSource> {
         self.logo_for_slot(key, (w, h), on_art, Slot::Title { display_width: w }, window)
+    }
+
+    pub(super) fn showcase_logo(&mut self, key: &SharedString, size: (f32, f32), window: &Window) -> Option<ImageSource> {
+        self.logo_for_slot(key, size, true, Slot::Showcase, window)
     }
 
     /// Some screens draw an existing fixed-size logo inside a narrower column.
@@ -111,6 +140,8 @@ impl CollectionView {
         if stale {
             self.images.invalidate(&[format!("l:{key}:")]);
         }
+        let idle = matches!(slot, Slot::Showcase);
+        let sources = if idle { self.console.logos.games.get_mut(key)?.for_idle(|| paths.images_cache_dir()) } else { sources };
         let chain = &sources.chain;
         if chain.is_empty() {
             return None;
@@ -130,23 +161,28 @@ impl CollectionView {
         // The resolved texture includes the user's chosen logo and theme ink.
         // Prefer the last compatible composite during revalidation; otherwise
         // show the plain logo while the physical art is pending.
-        let composite = match slot {
-            Slot::Badge => None,
-            Slot::Title { display_width } => self.physical_media(&game).and_then(|(lookup, candidates)| {
-                let display_width = (display_width * px).round().max(1.) as u32;
-                let (media, allow_downloads) = candidates.as_ref().map_or((None, false), |(media, online)| (Some(media.as_ref()), *online));
-                self.images.physical_logo(
-                    key,
-                    &lookup,
-                    logo.as_ref(),
-                    chain,
-                    media,
-                    ((pw, ph), (display_width.min(pw), ph)),
-                    variant,
-                    allow_downloads,
-                )
-            }),
+        let display_width = match slot {
+            Slot::Badge => return logo.map(ImageSource::Render),
+            Slot::Title { display_width } => display_width,
+            Slot::Showcase => {
+                logo.as_ref()?;
+                w
+            }
         };
+        let composite = self.physical_media(&game, idle).and_then(|(lookup, candidates)| {
+            let display_width = (display_width * px).round().max(1.) as u32;
+            let (media, allow_downloads) = candidates.as_ref().map_or((None, false), |(media, online)| (Some(media.as_ref()), *online));
+            self.images.physical_logo(
+                key,
+                &lookup,
+                logo.as_ref(),
+                chain,
+                media,
+                ((pw, ph), (display_width.min(pw), ph)),
+                variant,
+                allow_downloads,
+            )
+        });
         composite.or(logo).map(ImageSource::Render)
     }
 }
@@ -173,6 +209,29 @@ mod tests {
 
     fn cache(home: Option<&str>) -> LogoCache<()> {
         LogoCache { home: Some(home.map(PathBuf::from)), ..Default::default() }
+    }
+
+    #[test]
+    fn idle_logos_only_use_local_files_and_the_shared_disk_cache() {
+        let url = "https://example.invalid/logo.png";
+        let mut cache = cache(None);
+        let game = Arc::new(());
+        let key: SharedString = "sideload_game".into();
+        let (regular, _) = cache.chain(&key, &game, |_| {
+            vec![LogoSource::File("mine.png".into()), LogoSource::SteamCache("other".into()), LogoSource::Url(url.into())]
+        });
+        let dir = Path::new("cache");
+        let entry = cache.games.get_mut(&key).unwrap();
+        let idle = entry.for_idle(|| dir.to_owned());
+        assert_eq!(&*idle.chain, &[ImageRef::File("mine.png".into()), ImageRef::File(heronite_images::cache_path(dir, url))]);
+        assert_ne!(idle.texture_id(&key, 400, 120, None), regular.texture_id(&key, 400, 120, None));
+        assert!(Arc::ptr_eq(&idle.chain, &entry.for_idle(|| panic!("rebuilt")).chain));
+
+        let (new, changed) = cache.chain(&key, &Arc::new(()), |_| vec![LogoSource::File("other.png".into())]);
+        assert!(changed);
+        let refreshed = cache.games.get_mut(&key).unwrap().for_idle(|| dir.to_owned());
+        assert_eq!(refreshed.texture_id(&key, 400, 120, None), new.texture_id(&key, 400, 120, None));
+        assert_ne!(refreshed.chain, idle.chain);
     }
 
     #[test]

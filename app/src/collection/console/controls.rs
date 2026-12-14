@@ -105,7 +105,7 @@ impl CollectionView {
         }
         // Not set: look again after another quiet spell.
         st.last_press = Instant::now();
-        let mode = themes::read(&self.app_paths, |p| p.idle);
-        self.start_idle(mode, cx);
+        let (mode, layout) = themes::read(&self.app_paths, |p| (p.idle, p.idle_layout));
+        self.start_idle(mode, layout, cx);
     }
 }
