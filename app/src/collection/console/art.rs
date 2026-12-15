@@ -85,10 +85,10 @@ impl<G> Entry<G> {
                     .sources
                     .chain
                     .iter()
-                    .filter_map(|src| match src {
-                        ImageRef::File(path) => Some(LogoSource::File(path.clone())),
-                        ImageRef::Url(url) => Some(LogoSource::File(heronite_images::cache_path(&dir, url))),
-                        ImageRef::Find { .. } => None,
+                    .map(|src| match src {
+                        ImageRef::File(path) => LogoSource::File(path.clone()),
+                        ImageRef::Url(url) => LogoSource::File(heronite_images::cache_path(&dir, url)),
+                        ImageRef::Find { dir, .. } => LogoSource::SteamCache(dir.clone()),
                     })
                     .collect();
                 LogoSources::new(&files)
@@ -223,7 +223,14 @@ mod tests {
         let dir = Path::new("cache");
         let entry = cache.games.get_mut(&key).unwrap();
         let idle = entry.for_idle(|| dir.to_owned());
-        assert_eq!(&*idle.chain, &[ImageRef::File("mine.png".into()), ImageRef::File(heronite_images::cache_path(dir, url))]);
+        assert_eq!(
+            &*idle.chain,
+            &[
+                ImageRef::File("mine.png".into()),
+                ImageRef::Find { dir: "other".into(), name: "logo.png".into() },
+                ImageRef::File(heronite_images::cache_path(dir, url)),
+            ]
+        );
         assert_ne!(idle.texture_id(&key, 400, 120, None), regular.texture_id(&key, 400, 120, None));
         assert!(Arc::ptr_eq(&idle.chain, &entry.for_idle(|| panic!("rebuilt")).chain));
 
