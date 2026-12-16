@@ -19,11 +19,7 @@ pub(super) struct Showcase {
 }
 
 impl Showcase {
-    pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<&String>) -> Self {
-        // Details assumes PC for an unknown platform. Only show a real one.
-        let platforms = game.into_iter().flat_map(|g| &g.metadata).flat_map(|m| &m.platforms);
-        let installed = game.into_iter().flat_map(|g| &g.game.install.platform);
-        let system = first_label(system.into_iter().chain(platforms).chain(installed));
+    pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<String>) -> Self {
         let genre = game.and_then(|g| first_label(&g.details.genres));
         Self { title, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()), logo: None }
     }

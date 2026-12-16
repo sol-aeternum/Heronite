@@ -6,7 +6,7 @@ use gpui_kit::{rgb, Rgba, SharedString};
 use heronite_data::appearance::CoverLabel;
 use heronite_data::collection::Game;
 use heronite_data::collection::{self, FacetKind, RelatedKind};
-use heronite_data::focus::focus_data;
+use heronite_data::focus::{focus_data, focus_meta_line};
 use heronite_data::hltb::WikiCache;
 use heronite_data::organize::{self, Organize};
 use heronite_data::status::display_status;
@@ -195,7 +195,7 @@ pub(super) fn year_in(date: &str) -> Option<i32> {
     })
 }
 
-pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, playing: bool) -> FocusVm {
+pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, system: Option<&str>, playing: bool) -> FocusVm {
     let fd = focus_data(lib, g, wiki);
     let d = &fd.details;
     let mut rows = Vec::new();
@@ -323,7 +323,7 @@ pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, play
     FocusVm {
         key: g.key.clone().into(),
         title: g.title.clone().into(),
-        meta_line: fd.meta_line.clone().into(),
+        meta_line: focus_meta_line(d.release_date.as_deref(), system.unwrap_or_default(), &d.genres, lib.date_locale).into(),
         cover_key: g.key.clone().into(),
         overview,
         overview_html,

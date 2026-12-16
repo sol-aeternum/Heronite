@@ -139,6 +139,25 @@ impl Organize<'_> {
         Some(self.extras.and_then(|e| e.system_ids.get(&g.key)).map(String::as_str).filter(|id| !id.trim().is_empty()).unwrap_or("other"))
     }
 
+    /// One system for the copy in the library. Catalog platforms name every
+    /// release of the game and their order says nothing about this copy.
+    pub fn copy_system(&self, g: &CollectionGame) -> Option<String> {
+        let installed = g.game.install.platform.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        match g.launch_kind.as_deref() {
+            Some("emulator") => {
+                // A named custom profile can still have the legacy "other" id.
+                let system = self.platform(g);
+                (system != "Other").then_some(system)
+            }
+            // Steam imports record the client OS even for games running through Proton.
+            Some("steam-uri") => Some("PC".into()),
+            _ if installed.is_some_and(|p| p.eq_ignore_ascii_case("browser")) => Some("Browser".into()),
+            _ if installed.is_none() && g.game.is_linux_native == Some(true) => Some("Linux".into()),
+            None | Some("unavailable") if g.runner == "sideload" && installed.is_none() => None,
+            _ => Some(self.platform(g)),
+        }
+    }
+
     /// The emulated system, else Linux / Mac for a native game, else PC.
     pub fn platform(&self, g: &CollectionGame) -> String {
         if let Some(system) = self.extras.and_then(|e| e.systems.get(&g.key)).filter(|s| !s.is_empty()) {
@@ -569,15 +588,46 @@ mod tests {
         extras.system_ids.insert(rom.key.clone(), String::new());
         for o in [Organize::default(), Organize { extras: Some(&extras), ..Default::default() }] {
             assert_eq!(o.platform(&rom), "Other");
+            assert_eq!(o.copy_system(&rom), None);
             assert_eq!(o.system_id(&rom), Some("other"));
             assert_eq!(o.platform(&native), "Linux");
             assert_eq!(o.system_id(&native), None);
         }
+        extras.systems.insert(rom.key.clone(), "My Arcade".into());
+        extras.system_ids.insert(rom.key.clone(), "other".into());
+        let o = Organize { extras: Some(&extras), ..Default::default() };
+        assert_eq!(o.copy_system(&rom).as_deref(), Some("My Arcade"));
+        assert_eq!(o.system_id(&rom), Some("other"));
         extras.systems.insert(rom.key.clone(), "Game Boy Color".into());
         extras.system_ids.insert(rom.key.clone(), "nintendo_gameboycolor".into());
         let o = Organize { extras: Some(&extras), ..Default::default() };
         assert_eq!(o.platform(&rom), "Game Boy Color");
+        assert_eq!(o.copy_system(&rom).as_deref(), Some("Game Boy Color"));
         assert_eq!(o.system_id(&rom), Some("nintendo_gameboycolor"));
+    }
+
+    #[test]
+    fn copy_system_ignores_the_order_of_catalog_releases() {
+        let o = Organize::default();
+        for (kind, platform, expected) in [
+            ("executable", "Windows", Some("PC")),
+            ("xbox", "windows", Some("PC")),
+            ("steam-uri", "linux", Some("PC")),
+            ("steam-uri", "", Some("PC")),
+            ("executable", "linux", Some("Linux")),
+            ("executable", "osx", Some("Mac")),
+            ("executable", "Browser", Some("Browser")),
+            ("emulator", "linux", None),
+            ("unavailable", "", None),
+        ] {
+            let copy = game_with("game", "sideload", |game, _, metadata, meta, _| {
+                meta.launch_kind = kind.into();
+                game.install.platform = (!platform.is_empty()).then(|| platform.to_owned());
+                metadata.platforms = vec!["Xbox Series X".into(), "PlayStation 5".into(), "Windows".into()];
+            });
+            assert_eq!(o.copy_system(&copy).as_deref(), expected, "{kind} {platform}");
+            assert_eq!(copy.details.platforms, ["Xbox Series X", "PlayStation 5", "Windows"]);
+        }
     }
 
     #[test]
