@@ -340,20 +340,69 @@ pub fn motion() -> Motion {
     palette().motion
 }
 
+/// The same instant and formatting for the console's inline and stacked clocks.
+pub struct ClockParts {
+    pub time: String,
+    pub period: Option<String>,
+    pub date: Option<String>,
+}
+
+impl ClockParts {
+    pub fn at(now: chrono::DateTime<chrono::Local>) -> Option<Self> {
+        let t = theme();
+        Self::format(now.naive_local(), t.interface.clock, t.interface.date)
+    }
+
+    fn format(now: chrono::NaiveDateTime, clock: Clock, date: bool) -> Option<Self> {
+        let format = match clock {
+            Clock::Off => return None,
+            Clock::H24 => "%H:%M",
+            Clock::H12 => "%-I:%M",
+        };
+        Some(Self {
+            time: now.format(format).to_string(),
+            period: (clock == Clock::H12).then(|| now.format("%p").to_string()),
+            date: date.then(|| now.format("%d/%m").to_string()),
+        })
+    }
+
+    fn inline(self) -> String {
+        let mut time = self.time;
+        if let Some(period) = self.period {
+            time.push(' ');
+            time.push_str(&period);
+        }
+        match self.date {
+            Some(date) => format!("{date}  {time}"),
+            None => time,
+        }
+    }
+}
+
 /// "21:04", "9:04 PM", or nothing; with the date before it when asked.
 pub fn clock_text(now: chrono::DateTime<chrono::Local>) -> Option<String> {
-    let t = theme();
-    let time = match t.interface.clock {
-        Clock::Off => return None,
-        Clock::H24 => now.format("%H:%M").to_string(),
-        Clock::H12 => now.format("%-I:%M %p").to_string(),
-    };
-    Some(if t.interface.date { format!("{}  {time}", now.format("%d/%m")) } else { time })
+    ClockParts::at(now).map(ClockParts::inline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_clock_keeps_the_console_format_and_switches() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
+        let at = |hour, clock, date| ClockParts::format(day.and_hms_opt(hour, 4, 0).unwrap(), clock, date);
+        assert!(at(21, Clock::Off, true).is_none());
+        let plain = at(7, Clock::H24, false).unwrap();
+        assert!(plain.date.is_none() && plain.period.is_none());
+        assert_eq!(plain.inline(), "07:04");
+        assert_eq!(at(21, Clock::H24, true).unwrap().inline(), "07/09  21:04");
+        let evening = at(21, Clock::H12, true).unwrap();
+        assert_eq!((evening.time.as_str(), evening.period.as_deref(), evening.date.as_deref()), ("9:04", Some("PM"), Some("07/09")));
+        assert_eq!(evening.inline(), "07/09  9:04 PM");
+        assert_eq!(at(0, Clock::H12, false).unwrap().inline(), "12:04 AM");
+        assert_eq!(at(12, Clock::H12, false).unwrap().inline(), "12:04 PM");
+    }
 
     #[test]
     fn controller_families() {

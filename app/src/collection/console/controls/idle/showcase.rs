@@ -37,12 +37,7 @@ impl Showcase {
 impl RenderOnce for Showcase {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let side = u(kit::vw() * 0.063);
-        let clock = kit::clock()
-            .flex_none()
-            .font_family(kit::heading_font())
-            .text_size(u((kit::vw() * 0.035).min(30.)))
-            .text_color(theme::white_a(0.9));
-        let mut caption = div().flex_1().min_w_0().flex().flex_col().items_start().gap(u(8.));
+        let mut caption = div().absolute().left(side).right(side).bottom(relative(0.096)).flex().flex_col().items_start().gap(u(8.));
         if !self.title.is_empty() || self.logo.is_some() {
             let (width, height) = Self::size();
             let name = match self.logo {
@@ -60,10 +55,49 @@ impl RenderOnce for Showcase {
             .absolute()
             .inset_0()
             .bg(linear_gradient(90., linear_color_stop(theme::black_a(0.32), 0.), linear_color_stop(theme::black_a(0.), 0.55)))
-            .child(
-                div().absolute().left(side).right(side).bottom(relative(0.096)).flex().items_end().gap(u(24.)).child(caption).child(clock),
-            )
+            .child(caption)
+            .children(showcase_clock(side))
     }
+}
+
+fn showcase_clock(side: Pixels) -> Option<Div> {
+    let clock = look::ClockParts::at(chrono::Local::now())?;
+    let size = (kit::vw() * 0.065).min(54.);
+    let label = |text: String| div().text_size(u(size * 0.43)).line_height(u(size * 0.5)).text_color(theme::white_a(0.94)).child(text);
+    // Shade the corner from a zero-height line, fading into the art at the
+    // left and bottom. The shadow stays behind the type even on white skies.
+    let shadow = BoxShadow::new(px(0.), px(0.), theme::black_a(0.88)).blur_radius(u(size * 1.42)).spread_radius(u(size * 2.9));
+    let shade = div().absolute().left(u(size * 1.3)).right(-side).top(u(-size * 0.6)).h(px(0.)).shadow(vec![shadow]);
+    Some(
+        div()
+            .absolute()
+            .top(relative(0.063))
+            .right(side)
+            .flex()
+            .flex_col()
+            .items_end()
+            .whitespace_nowrap()
+            .font_family("Rubik")
+            .font_weight(theme::W_BOLD)
+            .text_color(white())
+            .child(shade)
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(u(size * 0.15))
+                    .child(div().font_family(theme::FONT_MONO).text_size(u(size)).line_height(u(size)).child(clock.time))
+                    .children(clock.period.map(label)),
+            )
+            .children(clock.date.map(|date| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(size * 0.2))
+                    .child(div().w(u(size * 0.65)).h(u(2.)).rounded_full().bg(theme::console_focus()))
+                    .child(label(date))
+            })),
+    )
 }
 
 fn first_label<'a>(values: impl IntoIterator<Item = &'a String>) -> Option<&'a str> {
