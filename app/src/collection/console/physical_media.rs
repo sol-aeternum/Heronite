@@ -23,7 +23,7 @@ const RECHECK_AFTER: Duration = Duration::from_secs(30);
 struct Request {
     lookup: PhysicalMediaLookup,
     generation: u64,
-    cache_only: bool,
+    local_index_only: bool,
 }
 
 struct Candidates {
@@ -32,11 +32,20 @@ struct Candidates {
     found_at: Instant,
 }
 
+impl Request {
+    fn resolve(&self, online: bool, find: impl FnOnce(&PhysicalMediaLookup, bool) -> Vec<String>) -> Candidates {
+        // Showcase may fetch art for the visible logo, but must never
+        // trigger a database download while the slideshow runs.
+        let urls = find(&self.lookup, online && !self.local_index_only);
+        Candidates { files: urls.into_iter().map(ImageRef::Url).collect(), online, found_at: Instant::now() }
+    }
+}
+
 struct Entry {
     lookup: PhysicalMediaLookup,
     generation: u64,
     queued: bool,
-    cache_only: bool,
+    local_index_only: bool,
     result: Option<Candidates>,
 }
 
@@ -49,34 +58,33 @@ pub(super) struct MediaCache {
 }
 
 impl MediaCache {
-    fn get(&mut self, lookup: &PhysicalMediaLookup, cache_only: bool) -> Option<(Arc<[ImageRef]>, bool)> {
+    fn get(&mut self, lookup: &PhysicalMediaLookup, local_index_only: bool) -> Option<(Arc<[ImageRef]>, bool)> {
         let tx = self.tx.as_mut()?;
         let key = &lookup.game_key;
         if let Some(mut entry) = self.entries.shift_remove(key).filter(|entry| entry.lookup == *lookup) {
-            // A foreground title can upgrade a cached-only lookup immediately.
-            // Never let a slideshow inherit permission to download from one.
-            let upgrade = entry.cache_only && !cache_only;
+            // A foreground title can upgrade the index immediately after a Showcase lookup.
+            let upgrade = entry.local_index_only && !local_index_only;
             if !entry.queued && (upgrade || entry.result.as_ref().is_none_or(|ready| ready.found_at.elapsed() >= RECHECK_AFTER)) {
                 self.next_generation += 1;
                 let generation = self.next_generation;
-                if tx.try_send(Request { lookup: lookup.clone(), generation, cache_only }).is_ok() {
+                if tx.try_send(Request { lookup: lookup.clone(), generation, local_index_only }).is_ok() {
                     entry.queued = true;
-                    entry.cache_only = cache_only;
+                    entry.local_index_only = local_index_only;
                     entry.generation = generation;
                 }
             }
-            let ready = entry.result.as_ref().map(|ready| (ready.files.clone(), ready.online && !cache_only));
+            let ready = entry.result.as_ref().map(|ready| (ready.files.clone(), ready.online));
             self.entries.insert(key.clone(), entry);
             return ready;
         }
         // A full queue gets another chance after the next result redraws.
         self.next_generation += 1;
         let generation = self.next_generation;
-        tx.try_send(Request { lookup: lookup.clone(), generation, cache_only }).ok()?;
+        tx.try_send(Request { lookup: lookup.clone(), generation, local_index_only }).ok()?;
         if self.entries.len() == MAX_GAMES {
             self.entries.shift_remove_index(0);
         }
-        self.entries.insert(key.clone(), Entry { lookup: lookup.clone(), generation, queued: true, cache_only, result: None });
+        self.entries.insert(key.clone(), Entry { lookup: lookup.clone(), generation, queued: true, local_index_only, result: None });
         None
     }
 
@@ -115,10 +123,10 @@ impl CollectionView {
                 let service = service.clone();
                 let (request, result) = cx
                     .background_spawn(async move {
-                        let online = !request.cache_only && crate::services::downloads::has_network();
-                        let urls = service.launchbox_physical_media_for(&request.lookup, online);
-                        let files = urls.into_iter().map(ImageRef::Url).collect();
-                        (request, Candidates { files, online, found_at: Instant::now() })
+                        let result = request.resolve(crate::services::downloads::has_network(), |lookup, refresh| {
+                            service.launchbox_physical_media_for(lookup, refresh)
+                        });
+                        (request, result)
                     })
                     .await;
                 if this
@@ -151,7 +159,7 @@ impl CollectionView {
     pub(super) fn physical_media(
         &mut self,
         game: &Arc<CollectionGame>,
-        cache_only: bool,
+        local_index_only: bool,
     ) -> Option<(PhysicalMediaLookup, Option<(Arc<[ImageRef]>, bool)>)> {
         self.console.media.tx.as_ref()?;
         let organize = Organize { extras: Some(&self.game_extras), ..Default::default() };
@@ -164,7 +172,7 @@ impl CollectionView {
             self.images.clear_physical_game(&game.key);
         }
         let lookup = lookup?;
-        let result = self.console.media.get(&lookup, cache_only);
+        let result = self.console.media.get(&lookup, local_index_only);
         if result.as_ref().is_some_and(|(files, _)| files.is_empty()) {
             self.images.clear_physical_game(&game.key);
         }
@@ -223,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn showcase_reuses_candidates_without_downloading_or_blocking_foreground_titles() {
+    fn showcase_can_fetch_visible_art_without_upgrading_the_index() {
         let dir = tempfile::tempdir().unwrap();
         let lib = fixture(&DataPaths::at(dir.path()));
         let identity = lookup(lib.get("sideload_rom").unwrap());
@@ -233,18 +241,34 @@ mod tests {
             assert!(cache.get(&identity, true).is_none());
         }
         let req = rx.try_recv().unwrap();
-        assert!(req.cache_only && rx.try_recv().is_err());
-        cache.finish(&req, candidates(Arc::from([]), false));
-        assert!(!cache.get(&identity, true).unwrap().1 && rx.try_recv().is_err());
-        assert!(!cache.get(&identity, false).unwrap().1);
-        let req = rx.try_recv().unwrap();
-        assert!(!req.cache_only);
-        let files = Arc::from([ImageRef::Url("https://example.invalid/cart.png".into())]);
-        cache.finish(&req, candidates(files, true));
+        let ready = req.resolve(true, |lookup, refresh| {
+            assert_eq!(lookup, &identity);
+            assert!(!refresh);
+            vec!["https://example.invalid/cart.png".into()]
+        });
+        let files = ready.files.clone();
+        assert!(matches!(files.as_ref(), [ImageRef::Url(_)]));
+        cache.finish(&req, ready);
+        for _ in 0..120 {
+            let (ready, online) = cache.get(&identity, true).unwrap();
+            assert!(online && Arc::ptr_eq(&ready, &files) && rx.try_recv().is_err());
+        }
+        // Opening the title can refresh the index. A subsequent offline
+        // slideshow still sees the candidates, for use from disk only.
         assert!(cache.get(&identity, false).unwrap().1);
-        let (files, online) = cache.get(&identity, true).unwrap();
-        assert_eq!(files.len(), 1);
-        assert!(!online && rx.try_recv().is_err());
+        let req = rx.try_recv().unwrap();
+        let foreground = req.resolve(true, |_, refresh| {
+            assert!(refresh);
+            Vec::new()
+        });
+        assert!(foreground.online);
+        let offline = req.resolve(false, |_, refresh| {
+            assert!(!refresh);
+            vec!["https://example.invalid/cart.png".into()]
+        });
+        cache.finish(&req, offline);
+        let (ready, online) = cache.get(&identity, true).unwrap();
+        assert!(!online && ready == files && rx.try_recv().is_err());
     }
 
     #[test]
