@@ -12,13 +12,22 @@ use heronite_images::{ImageRef, Variant};
 
 use super::super::CollectionView;
 use crate::console::{kit, look};
-use crate::images::LogoSources;
+use crate::images::{ImageStore, LogoSources};
 
 /// Small logos in tiles and lists keep their plain artwork.
 enum Slot {
     Badge,
     Title { display_width: f32 },
     Showcase,
+    Preload { compose: bool },
+}
+
+/// A plain logo can already be drawable while its media lookup runs.
+/// Wait only for the visible request's prerequisites, never for a download.
+#[derive(Default)]
+struct Logo {
+    image: Option<ImageSource>,
+    waiting: bool,
 }
 
 /// Request priority of a logo: above the covers around it, below the hero art.
@@ -99,16 +108,29 @@ impl<G> Entry<G> {
 
 impl CollectionView {
     pub(super) fn console_logo(&mut self, key: &SharedString, w: f32, h: f32, on_art: bool, window: &Window) -> Option<ImageSource> {
-        self.logo_for_slot(key, (w, h), on_art, Slot::Badge, window)
+        self.logo_for_slot(key, (w, h), on_art, Slot::Badge, window).image
     }
 
     /// The prominent title on a game page, hero or full-screen game display.
     pub(super) fn console_title_logo(&mut self, key: &SharedString, w: f32, h: f32, on_art: bool, window: &Window) -> Option<ImageSource> {
-        self.logo_for_slot(key, (w, h), on_art, Slot::Title { display_width: w }, window)
+        self.logo_for_slot(key, (w, h), on_art, Slot::Title { display_width: w }, window).image
     }
 
-    pub(super) fn showcase_logo(&mut self, key: &SharedString, size: (f32, f32), window: &Window) -> Option<ImageSource> {
-        self.logo_for_slot(key, size, true, Slot::Showcase, window)
+    pub(super) fn showcase_logo(
+        &mut self,
+        key: &SharedString,
+        next: Option<&SharedString>,
+        size: (f32, f32),
+        window: &Window,
+    ) -> Option<ImageSource> {
+        self.images.keep_physical_preload(Some(key), next);
+        let visible = self.logo_for_slot(key, size, true, Slot::Showcase, window);
+        // Start local work for both slides in order. The current game gets
+        // first use of the single download/composition worker even on a miss.
+        if let Some(next) = next {
+            self.logo_for_slot(next, size, true, Slot::Preload { compose: !visible.waiting }, window);
+        }
+        visible.image
     }
 
     /// Some screens draw an existing fixed-size logo inside a narrower column.
@@ -121,61 +143,80 @@ impl CollectionView {
         on_art: bool,
         window: &Window,
     ) -> Option<ImageSource> {
-        self.logo_for_slot(key, size, on_art, Slot::Title { display_width }, window)
+        self.logo_for_slot(key, size, on_art, Slot::Title { display_width }, window).image
     }
 
-    fn logo_for_slot(&mut self, key: &SharedString, (w, h): (f32, f32), on_art: bool, slot: Slot, window: &Window) -> Option<ImageSource> {
-        let game = self.lib.as_ref()?.get(key)?.clone();
+    fn logo_for_slot(&mut self, key: &SharedString, (w, h): (f32, f32), on_art: bool, slot: Slot, window: &Window) -> Logo {
+        let Some(game) = self.lib.as_ref().and_then(|lib| lib.get(key)).cloned() else { return Logo::default() };
         let shots = self.lib.as_ref().and_then(|l| Some(&l.settings.screenshots.folder).filter(|f| !f.is_empty())).map(PathBuf::from);
         let paths = &self.data_paths;
         let (sources, stale) = self.console.logos.chain(key, &game, |home| logo_sources(paths, shots.as_deref(), home, &game));
         if stale {
             self.images.invalidate(&[format!("l:{key}:")]);
         }
-        let idle = matches!(slot, Slot::Showcase);
-        let sources = if idle { self.console.logos.games.get_mut(key)?.for_idle(|| paths.images_cache_dir()) } else { sources };
+        let idle = matches!(slot, Slot::Showcase | Slot::Preload { .. });
+        let sources = if idle {
+            let Some(entry) = self.console.logos.games.get_mut(key) else { return Logo::default() };
+            entry.for_idle(|| paths.images_cache_dir())
+        } else {
+            sources
+        };
         let chain = &sources.chain;
         if chain.is_empty() {
-            return None;
+            return Logo::default();
         }
         let px = kit::scale() * window.scale_factor();
         let (pw, ph) = ((w * px).round().max(1.) as u32, (h * px).round().max(1.) as u32);
         let ink = (!on_art && kit::light()).then_some(look::INK_RGB);
         let id = sources.texture_id(key, pw, ph, ink);
         let variant = Variant::Fit { ink };
-        let logo = self.images.get_or_request(&id, || chain.to_vec(), pw, ph, variant, LOGO_PRIORITY);
+        let preload = matches!(slot, Slot::Preload { .. });
+        let priority = if preload { 0 } else { LOGO_PRIORITY };
+        let logo = self.images.get_or_request(&id, || chain.to_vec(), pw, ph, variant, priority);
         if logo.is_none() && self.images.is_failed(&id) {
             if matches!(slot, Slot::Title { .. }) {
                 self.images.clear_physical_game(key);
             }
-            return None;
+            return Logo::default();
         }
         // The resolved texture includes the user's chosen logo and theme ink.
         // Prefer the last compatible composite during revalidation; otherwise
         // show the plain logo while the physical art is pending.
         let display_width = match slot {
-            Slot::Badge => return logo.map(ImageSource::Render),
+            Slot::Badge => return Logo { image: logo.map(ImageSource::Render), waiting: false },
             Slot::Title { display_width } => display_width,
-            Slot::Showcase => {
-                logo.as_ref()?;
-                w
-            }
+            Slot::Showcase | Slot::Preload { .. } => w,
         };
-        let composite = self.physical_media(&game, idle).and_then(|(lookup, candidates)| {
+        // The on-disk index and local logo can resolve concurrently. Waiting
+        // for a redraw between them can cost most of a slide on a slow GPU.
+        let physical = self.physical_media(&game, idle);
+        if (idle && logo.is_none()) || matches!(slot, Slot::Preload { compose: false }) {
+            return Logo { image: None, waiting: true };
+        }
+        let waiting = matches!(physical, Some((_, None)));
+        let composite = physical.and_then(|(lookup, candidates)| {
             let display_width = (display_width * px).round().max(1.) as u32;
             let (media, allow_downloads) = candidates.as_ref().map_or((None, false), |(media, online)| (Some(media.as_ref()), *online));
-            self.images.physical_logo(
-                key,
-                &lookup,
-                logo.as_ref(),
-                chain,
-                media,
-                ((pw, ph), (display_width.min(pw), ph)),
-                variant,
-                allow_downloads,
-            )
+            let request = |images: &mut ImageStore| {
+                images.physical_logo(
+                    key,
+                    &lookup,
+                    logo.as_ref(),
+                    chain,
+                    media,
+                    ((pw, ph), (display_width.min(pw), ph)),
+                    variant,
+                    allow_downloads,
+                )
+            };
+            if preload {
+                self.images.preload_physical(request);
+                None
+            } else {
+                request(&mut self.images)
+            }
         });
-        composite.or(logo).map(ImageSource::Render)
+        Logo { image: composite.or(logo).map(ImageSource::Render), waiting }
     }
 }
 
