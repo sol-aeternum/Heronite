@@ -577,7 +577,7 @@ mod tests {
         json_store::write(
             &paths.sideload_library(),
             &json!({"games":[
-                {"runner":"sideload","app_name":"pc","title":"PC","install":{}}
+                {"runner":"sideload","app_name":"pc","title":"Portal","install":{}}
             ]}),
         )
         .unwrap();
@@ -589,7 +589,7 @@ mod tests {
             }}),
         )
         .unwrap();
-        json_store::write(&paths.steam_owned(), &json!({"games":[{"appId":"1","name":"PC"}],"updatedAt":AT})).unwrap();
+        json_store::write(&paths.steam_owned(), &json!({"games":[{"appId":"1","name":"Portal"}],"updatedAt":AT})).unwrap();
 
         let file = game_file(&paths, "sideload", "pc");
         let doc = json!({"sets":[

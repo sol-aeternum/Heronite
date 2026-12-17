@@ -278,7 +278,7 @@ mod tests {
         write(
             paths.sideload_library(),
             serde_json::json!({"games":[
-                {"runner":"sideload","app_name":"rom","title":"ROM","install":{}},
+                {"runner":"sideload","app_name":"rom","title":"Cartridge","install":{}},
                 {"runner":"sideload","app_name":"pc","title":"PC","install":{}}
             ]}),
         );
@@ -291,11 +291,15 @@ mod tests {
                     "remappedExecutable":dir.path().join("game.exe")}
             }}),
         );
-        write(paths.store_config(), serde_json::json!({"games":{"hidden":[{"appName":"rom","title":"ROM"}]}}));
+        write(paths.store_config(), serde_json::json!({"games":{"hidden":[{"appName":"rom","title":"Cartridge"}]}}));
         write(
             paths.steam_owned(),
-            serde_json::json!({"games":[{"appId":"1","name":"PC"},{"appId":"2","name":"ROM"}],"updatedAt":"2026-01-02T03:04:05Z"}),
+            serde_json::json!({"games":[{"appId":"1","name":"PC"},{"appId":"2","name":"Cartridge"}],"updatedAt":"2026-01-02T03:04:05Z"}),
         );
+
+        // A two-letter title alone must not add an unrelated Steam achievement set.
+        assert!(library_orders(&paths).unwrap()["sideload_pc"].is_empty());
+        write(paths.metadata(), serde_json::json!({"games":{"sideload:pc":{"appName":"pc","runner":"sideload","steamAppId":"1"}}}));
 
         let order = library_orders(&paths).unwrap();
         assert_eq!(order["sideload_rom"], [Source::Rpcs3, Source::RetroAchievements]);
