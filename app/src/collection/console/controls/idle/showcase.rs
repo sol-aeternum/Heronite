@@ -59,11 +59,7 @@ impl RenderOnce for Showcase {
 fn showcase_clock(side: Pixels) -> Option<Div> {
     let clock = look::ClockParts::at(chrono::Local::now())?;
     let size = (kit::vw() * 0.065).min(54.);
-    let label = |text: String| div().text_size(u(size * 0.43)).line_height(u(size * 0.5)).text_color(theme::white_a(0.94)).child(text);
-    // Shade the corner from a zero-height line, fading into the art at the
-    // left and bottom. The shadow stays behind the type even on white skies.
-    let shadow = BoxShadow::new(px(0.), px(0.), theme::black_a(0.88)).blur_radius(u(size * 1.42)).spread_radius(u(size * 2.9));
-    let shade = div().absolute().left(u(size * 1.3)).right(-side).top(u(-size * 0.6)).h(px(0.)).shadow(vec![shadow]);
+    let label = |text| clock_text(text).text_size(u(size * 0.43)).line_height(u(size * 0.5)).text_color(theme::white_a(0.94));
     Some(
         div()
             .absolute()
@@ -76,13 +72,12 @@ fn showcase_clock(side: Pixels) -> Option<Div> {
             .font_family("Rubik")
             .font_weight(theme::W_BOLD)
             .text_color(white())
-            .child(shade)
             .child(
                 div()
                     .flex()
                     .items_baseline()
                     .gap(u(size * 0.15))
-                    .child(div().font_family(theme::FONT_MONO).text_size(u(size)).line_height(u(size)).child(clock.time))
+                    .child(clock_text(clock.time).font_family(theme::FONT_MONO).text_size(u(size)).line_height(u(size)))
                     .children(clock.period.map(label)),
             )
             .children(clock.date.map(|date| {
@@ -94,6 +89,17 @@ fn showcase_clock(side: Pixels) -> Option<Div> {
                     .child(label(date))
             })),
     )
+}
+
+// Feather the glyph edges with a slight downward bias. Only the foreground sets the size.
+fn clock_text(text: String) -> Div {
+    let text: SharedString = text.into();
+    let shadow = |x, y, alpha| div().absolute().left(u(x)).top(u(y)).text_color(theme::black_a(alpha)).child(text.clone());
+    let mut label = div().relative().child(shadow(0., -1.35, 0.16)).child(shadow(0., 2.1, 0.18));
+    for side in [-1., 1.] {
+        label = label.child(shadow(side * 1.45, 0.8, 0.21)).child(shadow(side * 0.75, -0.45, 0.29)).child(shadow(side * 0.75, 1.25, 0.34));
+    }
+    label.child(text)
 }
 
 fn first_label<'a>(values: impl IntoIterator<Item = &'a String>) -> Option<&'a str> {
