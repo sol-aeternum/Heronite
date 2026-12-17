@@ -51,6 +51,8 @@ heronite-update = { path = "../crates/update" }
 image = { workspace = true, features = ["jpeg", "png", "ico"] }
 smallvec = "1"
 indexmap.workspace = true
+# Ctrl+C cancels the emulated series scan on Windows as well as Unix.
+signal-hook.workspace = true
 futures = "0.3"
 trash.workspace = true
 chrono.workspace = true
@@ -66,7 +68,6 @@ shlex.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-signal-hook.workspace = true
 
 # Controllers for console mode. Windows reads them through SDL instead
 # (heronite-platform's `controllers`).
