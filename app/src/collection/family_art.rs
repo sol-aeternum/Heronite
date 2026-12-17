@@ -33,8 +33,6 @@ use heronite_images::ImageRef;
 use super::{adaptive_size, CollectionView};
 use crate::images::{original_path, original_size, to_chain, OriginalSize};
 
-/// The games' own square and wide covers, resolved at load; only games that
-/// have some are listed.
 #[derive(Default, Clone, PartialEq)]
 pub(super) struct FamilyChains {
     pub square: HashMap<SharedString, Vec<ImageRef>>,
@@ -409,10 +407,6 @@ impl CollectionView {
     }
 
     /// The picture of `family` for the game `key` at `pw`×`ph` physical px.
-    /// `cover_key`: the game whose cover a card shows (another copy's, when
-    /// copies are merged); `background`: the texture id prefix the view
-    /// gives its background (a wide view without a wide cover); `whole`: the
-    /// whole picture in its own shape (see `whole_cover.rs`).
     pub(super) fn family_art(
         &mut self,
         key: &SharedString,

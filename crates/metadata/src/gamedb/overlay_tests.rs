@@ -74,7 +74,6 @@ fn overlay_hint_is_raw_distinct_and_never_used_as_a_title_guess() {
     seed_game(&ctx, 1, "Actual Expansion", true, None);
     assert!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().is_none());
     seed_game(&ctx, 1, "Actual Expansion", true, Some(123));
-    // Without an owned Steam/GOG ID, do not search the overlay at all.
     assert!(offline_gate().resolve(&ctx, &game, None, None, "en").unwrap().is_none());
     assert_eq!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().unwrap().0.id, 1);
 
@@ -144,13 +143,9 @@ fn accented_bucket_recovers_only_a_complete_exact_native_set() {
     assert_eq!(bucket_of(catalogue), "@");
     assert_eq!(normalize_title(catalogue), normalize_title(&game.title));
     empty_buckets(&ctx, &game.title);
-    // Unrelated rows intentionally lack detail caches. Prefix or fuzzy
-    // scanning the @ bucket would attempt to fetch one and error.
     seed_bucket(&ctx, "@", &[(1, "Ōkami HD Deluxe Edition".into()), (2, "Ōkami HD".into()), (3, "Æther Test".into())]);
     seed_game(&ctx, 2, catalogue, true, Some(587620));
     assert_eq!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().unwrap().0.id, 2);
-    // Exact normalized spelling alone is not native proof and the fallback
-    // must not become a title match, even for a PC game.
     seed_game(&ctx, 2, catalogue, true, None);
     assert!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().is_none());
     assert!(offline_gate().resolve(&ctx, &game, None, None, "en").unwrap().is_none());
@@ -168,8 +163,6 @@ fn accented_bucket_recovers_only_a_complete_exact_native_set() {
     entries.push((25, catalogue.into()));
     seed_bucket(&ctx, "@", &entries);
     seed_game(&ctx, 24, catalogue, true, None);
-    // ID 1 still matches, but the complete candidate set is oversized;
-    // no truncation and no attempt to fetch uncached ID 25.
     assert!(offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().is_none());
 }
 

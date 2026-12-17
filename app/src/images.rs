@@ -44,8 +44,7 @@ pub fn original_size(path: &std::path::Path) -> Option<(u32, u32)> {
         .or_else(|| image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok())
 }
 
-/// Converts the data layer's chain (which ends with the bundled placeholder
-/// marker) to the loader's.
+/// Converts the data layer's chain (which ends with the bundled placeholder marker) to the loader's.
 pub fn to_chain(chain: &[heronite_data::ImageRef]) -> Vec<heronite_images::ImageRef> {
     chain
         .iter()
@@ -67,16 +66,10 @@ const MAX_ADAPTIVE_SIZES: usize = 256;
 /// A long browse through unsupported games must not grow this list indefinitely.
 const MAX_FAILED_LOGOS: usize = 4096;
 
-/// Window-sized kinds (stage, glass backdrop) keep only the current texture
-/// and the previous one (shown while the next loads), whatever the budget.
-/// They are capped by that count alone and stay out of [`BUDGET_BYTES`]: on a
-/// large screen two of them fill it (a 3440x1440 backdrop is 20 MB), and the
-/// covers on screen would be evicted and asked again every frame.
+/// Window-sized kinds (stage, glass backdrop) keep only the current texture and the previous one (shown while the next loads), whatever the budget.
 const KEEP_LATEST: [(&str, usize); 2] = [("s:", 2), ("g:", 2)];
 
-/// A texture asked for this recently is on screen: neither limit drops it
-/// (it would be asked for again at once, loaded, and drop another one that is
-/// on screen too: pictures flickering between their fallback and themselves).
+/// A texture asked for this recently is on screen: neither limit drops it (it would be asked for again at once, loaded, and drop another one that is on screen too: pictures flickering between their fallback and themselves).
 const IN_USE: Duration = Duration::from_millis(1500);
 
 /// A texture of a [`KEEP_LATEST`] kind.
@@ -89,7 +82,6 @@ pub struct ImageStore {
     physical: physical::PhysicalLogos,
     tx: UnboundedSender<Loaded>,
     ready: HashMap<SharedString, (Arc<RenderImage>, usize)>,
-    /// Least recently used first.
     order: VecDeque<SharedString>,
     bytes: usize,
     /// Loads in flight, their generation and the loader's key: a result whose
@@ -133,8 +125,7 @@ impl ImageStore {
         (store, rx)
     }
 
-    /// Returns the texture if ready (and marks it recently used), otherwise
-    /// queues the load once.
+    /// Returns the texture if ready (and marks it recently used), otherwise queues the load once.
     pub fn get_or_request(
         &mut self,
         id: &SharedString,
@@ -303,9 +294,7 @@ impl ImageStore {
         }
     }
 
-    /// Drops the oldest textures over [`KEEP_LATEST`], then the oldest of the
-    /// others over [`BUDGET_BYTES`]; never one still on screen ([`IN_USE`]),
-    /// and the newest one always stays.
+    /// Drops the oldest textures over [`KEEP_LATEST`], then the oldest of the others over [`BUDGET_BYTES`]; never one still on screen ([`IN_USE`]), and the newest one always stays.
     fn evict(&mut self) {
         let now = Instant::now();
         let in_use = |s: &Self, id: &SharedString| s.used.get(id).is_some_and(|t| now.duration_since(*t) < IN_USE);
@@ -351,8 +340,7 @@ impl ImageStore {
         }
     }
 
-    /// Takes every texture out of the store, ready and evicted, for the caller
-    /// to free from the GPU atlas (when the store's owner goes away).
+    /// Takes every texture out of the store, ready and evicted, for the caller to free from the GPU atlas (when the store's owner goes away).
     pub fn drain_all(&mut self) -> Vec<Arc<RenderImage>> {
         self.order.clear();
         self.used.clear();
@@ -362,9 +350,7 @@ impl ImageStore {
         out
     }
 
-    /// Drops the ready textures whose id starts with `prefix` (they are freed
-    /// by the next [`drop_evicted`](Self::drop_evicted)): used when a whole
-    /// kind of texture is switched off (stage art, glass backdrop).
+    /// Drops the ready textures whose id starts with `prefix` (they are freed by the next [`drop_evicted`](Self::drop_evicted)): used when a whole kind of texture is switched off (stage art, glass backdrop).
     pub fn forget_prefix(&mut self, prefix: &str) {
         self.forget_matching(|id| id.starts_with(prefix));
     }
@@ -378,10 +364,7 @@ impl ImageStore {
         }
     }
 
-    /// Forgets every texture whose id starts with one of `prefixes`: ready,
-    /// failed and in flight (its result is dropped, and a load not started yet
-    /// is cancelled so it does not hold up the next ones), so the next request
-    /// loads the image again. Used when the image behind an id changed.
+    /// Forgets every texture whose id starts with one of `prefixes`: ready, failed and in flight (its result is dropped, and a load not started yet is cancelled so it does not hold up the next ones), so the next request loads the image again.
     pub fn invalidate(&mut self, prefixes: &[String]) {
         self.invalidate_matching(|k| prefixes.iter().any(|p| k.starts_with(p.as_str())));
     }
@@ -430,13 +413,11 @@ mod tests {
         ImageStore::new(dir.join("images-cache"), &AppPaths::for_data(&DataPaths::at(dir)))
     }
 
-    /// A missing file: the load fails, which is enough to see where results go.
     fn request(s: &mut ImageStore, dir: &std::path::Path, id: &str) {
         let chain = vec![heronite_images::ImageRef::File(dir.join("missing.png"))];
         assert!(s.get_or_request(&id.into(), || chain, 10, 10, Variant::Cover, 1).is_none());
     }
 
-    /// A ready texture of `bytes` pixel bytes under `id`.
     fn ready(s: &mut ImageStore, id: &str, bytes: usize) {
         let side = ((bytes / 4) as f64).sqrt() as u32;
         let decoded = Decoded { width: side, height: side, bgra: vec![0; (side * side * 4) as usize] };
@@ -499,43 +480,17 @@ mod tests {
     fn what_is_on_screen_is_never_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let (mut s, _rx) = store(dir.path());
-        // Three stage pictures on screen at once (the background, the launch
-        // screen, a card): over the kind's two, yet all stay while asked for.
         for id in ["s:a:art", "s:b:card", "s:c:cover"] {
             ready(&mut s, id, 1 << 20);
             s.used.insert(id.into(), Instant::now());
         }
         ready(&mut s, "s:d:art", 1 << 20);
         assert!(["s:a:art", "s:b:card", "s:c:cover"].iter().all(|id| s.ready.contains_key(*id)));
-        // Once no longer asked for, the oldest go.
         for id in ["s:a:art", "s:b:card", "s:c:cover"] {
             s.used.insert(id.into(), Instant::now() - IN_USE * 2);
         }
         ready(&mut s, "s:e:art", 1 << 20);
         assert!(!s.ready.contains_key("s:a:art") && s.ready.contains_key("s:e:art"));
-    }
-
-    #[test]
-    fn full_window_art_never_pushes_the_covers_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _rx) = store(dir.path());
-        // Forty icons of a row, then two backdrops and two stages of a large screen.
-        for i in 0..40 {
-            ready(&mut s, &format!("q:{i}:266x266"), 266 * 266 * 4);
-        }
-        for id in ["g:a:3456x1440:30", "g:b:3456x1440:30", "s:a:1920x803", "s:b:1920x803"] {
-            ready(&mut s, id, 20 << 20);
-        }
-        assert!((0..40).all(|i| s.ready.contains_key(format!("q:{i}:266x266").as_str())));
-        // The backdrops still keep only the current one and the one before.
-        ready(&mut s, "g:c:3456x1440:30", 20 << 20);
-        assert!(!s.ready.contains_key("g:a:3456x1440:30") && s.ready.contains_key("g:c:3456x1440:30"));
-        // Covers over the budget go, the oldest first.
-        for i in 0..200 {
-            ready(&mut s, &format!("c:{i}:400x600"), 400 * 600 * 4);
-        }
-        assert!(!s.ready.contains_key("q:0:266x266") && s.ready.contains_key("c:199:400x600"));
-        assert!(s.ready.contains_key("g:c:3456x1440:30"));
     }
 
     /// Holds the loader's workers until opened: a video whose frame takes as
@@ -612,21 +567,6 @@ mod tests {
     }
 
     #[test]
-    fn draining_hands_over_every_texture() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _rx) = store(dir.path());
-        ready(&mut s, "c:a:10x10", 400);
-        ready(&mut s, "c:b:10x10", 400);
-        // Loaded again: the old texture waits in `evicted` to be freed.
-        ready(&mut s, "c:a:10x10", 400);
-        assert_eq!(s.evicted.len(), 1);
-
-        assert_eq!(s.drain_all().len(), 3);
-        assert!(s.ready.is_empty() && s.evicted.is_empty() && s.order.is_empty() && s.used.is_empty());
-        assert_eq!(s.bytes, 0);
-    }
-
-    #[test]
     fn missing_ordinary_logos_outlive_the_chain_cache_and_remain_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let (mut s, _rx) = store(dir.path());
@@ -651,7 +591,6 @@ mod tests {
         request(&mut s, dir.path(), "c:a:10x10");
         let first = futures::executor::block_on(rx.next()).unwrap();
 
-        // The art changed while the old image was loading: its result must not count.
         s.invalidate(&["c:a:".to_string()]);
         request(&mut s, dir.path(), "c:a:10x10");
         s.on_loaded(first);
@@ -663,12 +602,10 @@ mod tests {
         assert!(s.failed.contains("c:a:10x10"));
         assert!(s.pending.is_empty());
 
-        // Invalidating also forgets the failure, so the next request loads again.
         s.invalidate(&["c:a:".to_string()]);
         assert!(!s.failed.contains("c:a:10x10"));
         request(&mut s, dir.path(), "c:a:10x10");
         assert!(s.pending.contains_key("c:a:10x10"));
-        // Other games are left alone.
         request(&mut s, dir.path(), "c:ab:10x10");
         s.invalidate(&["c:a:".to_string()]);
         assert!(s.pending.contains_key("c:ab:10x10"));

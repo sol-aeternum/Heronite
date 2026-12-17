@@ -9,8 +9,6 @@ fn owned(title: &str) -> SourceGame {
 }
 
 pub(super) fn offline_gate() -> Gate {
-    // No test should depend on a live static catalogue or silently fetch
-    // missing details from outside its bounded candidate set.
     Gate { blocked: Some(Instant::now() + Duration::from_secs(300)), ..Default::default() }
 }
 
@@ -19,7 +17,6 @@ pub(super) fn empty_buckets(ctx: &SourceContext<'_>, title: &str) {
         save(&root(ctx).join("buckets").join(format!("{bucket}.json")), &Bucket::new());
     }
     save(&root(ctx).join("buckets/@.json"), &Bucket::new());
-    // Tests use English Latin-script names only.
     let bucket: String = title.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).take(2).collect();
     save(&root(ctx).join("buckets/localized/eu").join(format!("{bucket}.json")), &Bucket::new());
 }
@@ -55,12 +52,9 @@ fn crowded_exact_titles_search_the_complete_native_set() {
         seed_game(&ctx, *id, name, true, (*id == 16).then_some(123));
     }
 
-    // The only native match is after the eight-candidate normal budget.
     let (row, how) = offline_gate().resolve(&ctx, &game, own, None, "en").unwrap().unwrap();
     assert_eq!((row.id, how), (16, MatchedBy::SteamId));
 
-    // The same widened tier is available for an authoritative cached store
-    // title, when the library's own display title diverges.
     let differently_named = owned("Different Title");
     let (row, how) = offline_gate().resolve(&ctx, &differently_named, own, Some("DOOM"), "en").unwrap().unwrap();
     assert_eq!((row.id, how), (16, MatchedBy::SteamId));
@@ -145,8 +139,6 @@ fn cached_native_decision_is_rechecked_when_detail_loses_store_link() {
     seed_game(&ctx, 1, &game.title, true, Some(123));
     let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
     assert_eq!((row.id, how), (1, MatchedBy::SteamId));
-    // A refreshed detail may lose its external store link. Do not reuse
-    // the formerly verified decision after the native proof disappears.
     seed_game(&ctx, 1, &game.title, true, None);
     let (row, how) = offline_gate().lookup(&ctx, &game, own).unwrap().unwrap();
     assert_eq!((row.id, how), (1, MatchedBy::FuzzyTitle));

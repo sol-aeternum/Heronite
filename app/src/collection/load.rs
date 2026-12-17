@@ -1,5 +1,3 @@
-//! Loading the library off the UI thread and applying it to the view.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,6 +22,7 @@ struct Loaded {
     extras: heronite_data::organize::GameExtras,
     actions: HashMap<String, Vec<heronite_data::game_actions::Action>>,
     ask_on_play: std::collections::HashSet<String>,
+    play_setups: HashMap<String, heronite_data::game_actions::PlaySetup>,
     covers: HashMap<SharedString, Vec<ImageRef>>,
     stages: HashMap<SharedString, Vec<ImageRef>>,
     families: super::family_art::FamilyChains,
@@ -43,6 +42,7 @@ fn load_all(
     let extras = super::organize::game_extras(&lib, data_paths, cache);
     let actions = heronite_data::game_actions::load(data_paths);
     let ask_on_play = heronite_data::game_actions::load_ask_on_play(data_paths);
+    let play_setups = heronite_data::game_actions::load_play(data_paths);
     let shots = (!lib.settings.screenshots.folder.is_empty()).then(|| std::path::PathBuf::from(&lib.settings.screenshots.folder));
     let ctx = ArtContext::new(data_paths, shots.as_deref());
     let mut covers = HashMap::new();
@@ -58,11 +58,9 @@ fn load_all(
         families.read_adaptive(&lib, &covers, &data_paths.images_cache_dir(), cache, previous);
     }
     log::info!("library: {} games loaded in {:?}", lib.games.len(), t.elapsed());
-    Ok(Loaded { lib, wiki, categories, smart_groups, extras, actions, ask_on_play, covers, stages, families })
+    Ok(Loaded { lib, wiki, categories, smart_groups, extras, actions, ask_on_play, play_setups, covers, stages, families })
 }
 
-/// A first load started just before the window opens, so it runs while the
-/// GPU comes up (~150 ms) instead of after the first frame.
 struct Preload {
     root: std::path::PathBuf,
     include_hidden: bool,
@@ -73,8 +71,6 @@ thread_local! {
     static PRELOAD: std::cell::RefCell<Option<Preload>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Starts loading the library for the window about to open; its view takes
-/// the result (`spawn_load`).
 pub fn preload_library(cx: &App) {
     let data_paths = DataPaths::detect();
     let app_paths = heronite_data::AppPaths::for_data(&data_paths);
@@ -85,8 +81,6 @@ pub fn preload_library(cx: &App) {
     PRELOAD.with(|p| *p.borrow_mut() = Some(Preload { root: data_paths.root, include_hidden, task }));
 }
 
-/// Drops a preload nobody took (the window did not open), so a later view
-/// never gets old data.
 pub fn discard_preload() {
     PRELOAD.with(|p| p.borrow_mut().take());
 }
@@ -210,6 +204,7 @@ impl CollectionView {
         self.game_extras = Arc::new(l.extras);
         self.user_actions = l.actions;
         self.ask_on_play = l.ask_on_play;
+        self.play_setups = l.play_setups;
         self.prune_category_filter();
         self.prune_smart_group_filter();
         if self.groups_need_updates() {
@@ -225,6 +220,7 @@ impl CollectionView {
         // Sunshine's list follows the installed games (when that is on).
         crate::services::sunshine::library_loaded(&lib, cx);
         self.lib = Some(lib);
+        self.store_media_reloaded();
         self.ext_library_loaded(cx);
         self.relist_home_shots(cx);
         if first {

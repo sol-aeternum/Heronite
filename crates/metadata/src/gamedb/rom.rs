@@ -91,7 +91,7 @@ fn release_date(released: &str) -> Option<ReleaseDate> {
 }
 
 fn offline_fallback(e: &anyhow::Error) -> bool {
-    crate::http::is_unreachable(e) || crate::http::is_busy(e)
+    crate::http::is_unreachable(e) || crate::http::busy_for(e).is_some()
 }
 
 const MAX_CACHED_DETAIL: u64 = 4 * 1024 * 1024;

@@ -98,14 +98,6 @@ impl<G> Entry<G> {
 }
 
 impl CollectionView {
-    /// The game's logo fitted inside `w`×`h` design px (transparent around
-    /// it, never cropped nor enlarged); `None` while it loads or when the
-    /// game has none (callers then show the name as text). The image keeps
-    /// the logo's aspect ratio, so it is usually smaller than the box: draw
-    /// it with `ObjectFit::Contain` in a box of that size, or let the `img`
-    /// take its own size. `on_art`: it sits over a picture with its own dark
-    /// gradient, so it keeps its light colours; else, on a light console
-    /// theme, its white parts are inked dark (they would vanish).
     pub(super) fn console_logo(&mut self, key: &SharedString, w: f32, h: f32, on_art: bool, window: &Window) -> Option<ImageSource> {
         self.logo_for_slot(key, (w, h), on_art, Slot::Badge, window)
     }

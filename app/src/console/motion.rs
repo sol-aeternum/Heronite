@@ -1,11 +1,3 @@
-//! Motion for console mode: smooth scrolling that follows the focus
-//! ([`Glide`]), entrances of screens / panels ([`enter`]) and the focus
-//! "pop" of rows and covers ([`press_epoch`], [`lift`]).
-//!
-//! Everything runs only while something moves (springs and one-shot
-//! animations request frames until they settle); an idle screen draws no
-//! frames. `HERONITE_NO_ANIMATIONS=1` turns it all off (jumps instead).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,15 +18,12 @@ pub fn reduced() -> bool {
     super::active() && super::look::motion() == heronite_data::console_theme::Motion::Reduced
 }
 
-/// Scrolling: critically damped, ~90% of the way in 170ms, keeps its speed
-/// when the target moves again (held directions).
+/// Scrolling: critically damped, ~90% of the way in 170ms, keeps its speed when the target moves again (held directions).
 const SCROLL: SpringConfig = SpringConfig::new(380., 39., 1.);
 /// Focus lift of covers: a touch of overshoot.
 pub const LIFT: SpringConfig = SpringConfig::new(520., 36., 1.);
-/// Fades between focused / unfocused states.
 pub const SOFT: SpringConfig = SpringConfig::new(300., 34.6, 1.);
-/// Slower and critically damped (~300 ms, no overshoot): sizes that change
-/// as the focus moves along a row.
+/// Slower and critically damped (~300 ms, no overshoot): sizes that change as the focus moves along a row.
 pub const GENTLE: SpringConfig = SpringConfig::new(170., 26.1, 1.);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,10 +57,7 @@ struct GlideState {
     waits: u8,
 }
 
-/// A scroll area that glides to the focused child. Put
-/// [`Glide::driver`] as the **last** child of the area (it is absolute and
-/// takes no room); it moves the offset during prepaint, from the child
-/// bounds of the last frame.
+/// A scroll area that glides to the focused child.
 #[derive(Clone)]
 pub struct Glide {
     handle: ScrollHandle,
@@ -98,8 +84,7 @@ impl Glide {
         st.waits = 0;
     }
 
-    /// Jumps to `goal`: now when the area was laid out, else on the next
-    /// frame.
+    /// Jumps to `goal`: now when the area was laid out, else on the next frame.
     pub fn jump(&self, goal: Goal) {
         let current = -self.get(self.handle.offset());
         // A logical range is recalculated when the new viewport/content
@@ -118,8 +103,7 @@ impl Glide {
         st.velocity = 0.;
     }
 
-    /// Glides `delta` px further (right stick on long text); repeated
-    /// steps add up to where the last one was heading.
+    /// Glides `delta` px further (right stick on long text); repeated steps add up to where the last one was heading.
     pub fn by(&self, delta: f32) {
         let from = match self.st.borrow().goal {
             Some(Goal::Offset(t)) => t,
@@ -129,7 +113,6 @@ impl Glide {
         self.go(Goal::Offset((from + delta).clamp(0., max)));
     }
 
-    /// Back to the start at once.
     pub fn reset(&self) {
         *self.st.borrow_mut() = GlideState::default();
         self.handle.set_offset(point(px(0.), px(0.)));
@@ -323,8 +306,7 @@ impl Follow {
     }
 }
 
-/// The time since the last frame of a set of [`Follow`]s (1/60 s on the
-/// first one after a rest, at most 1/20 s so a stall never jumps).
+/// The time since the last frame of a set of [`Follow`]s (1/60 s on the first one after a rest, at most 1/20 s so a stall never jumps).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameClock {
     last: Option<Instant>,
@@ -350,8 +332,7 @@ impl FrameClock {
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Called on every controller press: the focused row replays its pop, so
-/// a move or a change gives feedback.
+/// Called on every controller press: the focused row replays its pop, so a move or a change gives feedback.
 pub fn press() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
 }
@@ -360,15 +341,12 @@ pub fn press_epoch() -> u64 {
     EPOCH.load(Ordering::Relaxed)
 }
 
-/// Fades `el` in while it slides `dx`, `dy` design px into place (`el`
-/// must be `relative()`, or absolute with its own `left` / `top`). `id`
-/// restarts it: give a new id for each new content.
+/// Fades `el` in while it slides `dx`, `dy` design px into place (`el` must be `relative()`, or absolute with its own `left` / `top`).
 pub fn enter<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, el: E, ms: u64, dx: f32, dy: f32) -> AnyElement {
     enter_from(id, el, ms, dx, dy, 0.)
 }
 
-/// [`enter`] starting at `from` opacity (content that changes often, so a
-/// fast scroll never blanks it).
+/// [`enter`] starting at `from` opacity (content that changes often, so a fast scroll never blanks it).
 pub fn enter_from<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, el: E, ms: u64, dx: f32, dy: f32, from: f32) -> AnyElement {
     if !on() {
         return el.into_any_element();
@@ -387,8 +365,7 @@ pub fn enter_from<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, e
     .into_any_element()
 }
 
-/// A full-window layer (`absolute().inset_0()`) fading in while it rises
-/// `dy` design px (the layer keeps its size).
+/// A full-window layer (`absolute().inset_0()`) fading in while it rises `dy` design px (the layer keeps its size).
 pub fn layer_in(id: impl Into<ElementId>, child: impl IntoElement, ms: u64, dy: f32) -> AnyElement {
     let layer = div().absolute().inset_0().child(child);
     if !on() {
@@ -403,9 +380,7 @@ pub fn layer_in(id: impl Into<ElementId>, child: impl IntoElement, ms: u64, dy: 
         .into_any_element()
 }
 
-/// A new game's name (or logo) and the rest under it, as the console's homes
-/// bring them in: the name hidden, held, then fading in while it slides from
-/// the side; the rest after it (ms).
+/// A new game's name (or logo) and the rest under it, as the console's homes bring them in: the name hidden, held, then fading in while it slides from the side; the rest after it (ms).
 pub const NAME_HOLD: u64 = 300;
 pub const NAME_FADE: u64 = 450;
 pub const REST_HOLD: u64 = NAME_HOLD + 150;
@@ -413,11 +388,7 @@ pub const REST_FADE: u64 = 300;
 /// How long [`reveal`]'s slide takes.
 pub const REVEAL_SLIDE_MS: u64 = 550;
 
-/// `el` (`relative`) coming in for a new game (`id` names it: the same id
-/// never plays it again): hidden, then after `hold` ms it fades in over
-/// `fade` ms from `from` opacity (ease-out), sliding `dx` design px into
-/// place over [`REVEAL_SLIDE_MS`] with a cubic ease-out. Reduced motion keeps
-/// the fade; no motion shows it at once.
+/// `el` (`relative`) coming in for a new game (`id` names it: the same id never plays it again): hidden, then after `hold` ms it fades in over `fade` ms from `from` opacity (ease-out), sliding `dx` design px into place over [`REVEAL_SLIDE_MS`] with a cubic ease-out.
 pub fn reveal(id: impl Into<ElementId>, el: Div, hold: u64, fade: u64, dx: f32, from: f32) -> AnyElement {
     if !on() {
         return el.into_any_element();
@@ -442,8 +413,7 @@ pub fn fade_in<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, el: 
     enter(id, el, ms, 0., 0.)
 }
 
-/// `el` built at the spring position of `on` (0 = off, 1 = on); a new
-/// element starts settled. Without animations it is built at 0 or 1.
+/// `el` built at the spring position of `on` (0 = off, 1 = on); a new element starts settled.
 pub fn spring<E: IntoElement + 'static>(
     id: impl Into<ElementId>,
     el: E,
@@ -457,7 +427,6 @@ pub fn spring<E: IntoElement + 'static>(
     el.with_spring(id, SpringAnimation::new(cfg).to(on_).with_epsilon(0.004), move |el, phase| build(el, phase.0)).into_any_element()
 }
 
-/// Linear mix of two colours.
 pub fn mix(a: impl Into<Rgba>, b: impl Into<Rgba>, t: f32) -> Rgba {
     let (a, b) = (a.into(), b.into());
     let t = t.clamp(0., 1.);

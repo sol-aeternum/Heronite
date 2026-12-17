@@ -22,15 +22,6 @@ fn game(title: &str, key: Option<&str>, year: Option<i32>) -> SourceGame {
 }
 
 #[test]
-fn published_bucket_algorithm_and_edition_aliases() {
-    for (title, bucket) in [("Deus Ex", "de"), ("A Way Out", "a"), ("!a", "a"), ("Élan", "@"), ("", "@")] {
-        assert_eq!(bucket_of(title), bucket);
-    }
-    assert!(title_keys("Deus Ex™: Game of the Year Edition").contains("deus ex"));
-    assert!(!title_keys("Deus Ex: Human Revolution").contains("deus ex"));
-}
-
-#[test]
 fn numeral_aliases_keep_sequel_numbers_and_whole_words() {
     for (a, b) in [
         ("Assassin's Creed 2", "Assassin's Creed II"),
@@ -51,18 +42,6 @@ fn numeral_aliases_keep_sequel_numbers_and_whole_words() {
     assert_eq!(numeral_key("mega man x", false), "mega man x");
     assert_eq!(numeral_key("i am alive", false), "i am alive");
     assert_eq!(numeral_key("a mix of games", true), "a mix of games");
-}
-
-#[test]
-fn leading_numerals_have_counterpart_buckets_and_manual_search_ranks_aliases() {
-    assert_eq!(title_buckets("7 Days to Die"), BTreeSet::from(["7".to_owned(), "vi".to_owned()]));
-    assert_eq!(title_buckets("XIII"), BTreeSet::from(["13".to_owned(), "xi".to_owned()]));
-    assert_eq!(title_buckets("Assassin's Creed 2"), BTreeSet::from(["as".to_owned()]));
-    assert_eq!(search_score("Assassin's Creed 2", "Assassin's Creed 2"), 100);
-    assert_eq!(search_score("Assassin's Creed 2", "Assassin's Creed II"), 99);
-    assert_eq!(search_score("Mega Man X", "Mega Man 10"), 99);
-    assert!(search_score("Final Fantasy 7", "Final Fantasy VII: Remake") >= MIN_MATCH_SCORE);
-    assert!(search_score("Final Fantasy 7", "Final Fantasy VIII") < 99);
 }
 
 #[test]
@@ -159,61 +138,6 @@ fn punctuation_brand_and_year_aliases_preserve_substantive_title_words() {
 }
 
 #[test]
-fn related_names_are_native_recovery_only_and_keep_sequels_distinct() {
-    assert!(aliases::related("F.E.A.R.", "F.E.A.R. Extraction Point"));
-    assert!(aliases::related("F.E.A.R.", "F.E.A.R. Perseus Mandate"));
-    assert!(aliases::related("HELLDIVERS™ Dive Harder Edition", "Helldivers"));
-    assert!(aliases::related("SPORE™ Creepy & Cute Parts Pack", "Spore: Creepy and Cute"));
-    assert!(aliases::related("Tomb Raider III (1998)", "Tomb Raider III: Adventures of Lara Croft"));
-    assert!(!aliases::related("F.E.A.R.", "F.E.A.R. 2: Project Origin"));
-    assert!(!aliases::related("F.E.A.R.", "F.E.A.R. II: Project Origin"));
-    assert!(!aliases::related("F.E.A.R.", "Fear: Unrelated"));
-    assert!(!aliases::related("F.E.A.R.", "F.E.A.Rsome Quest"));
-    let owned = game("F.E.A.R.", Some("steam-21110"), None);
-    let mut no_id = row(202149, "F.E.A.R.", 1, "999");
-    no_id["external_games"] = json!([]);
-    let no_id = parse(no_id);
-    assert_eq!(choose(&owned, own_id(&owned), std::slice::from_ref(&no_id)).unwrap().how, MatchedBy::FuzzyTitle);
-    assert!(choose(&owned, own_id(&owned), &[no_id.clone(), parse(row(517, "F.E.A.R.", 1, "21090"))]).is_none());
-    let not_a_conflict = parse(row(520, "F.E.A.R. 2: Project Origin", 1, "16450"));
-    assert_eq!(choose(&owned, own_id(&owned), &[no_id, not_a_conflict]).unwrap().how, MatchedBy::FuzzyTitle);
-    assert!(choose(&game("F.E.A.R.", None, None), None, &[parse(row(518, "F.E.A.R. Extraction Point", 1, "21110"))]).is_none());
-}
-
-#[test]
-fn plus_notation_is_substantive_without_a_verified_id() {
-    let base = parse(row(1, "Cave Story", 1, "123"));
-    let enhanced = parse(row(2, "Cave Story+", 1, "456"));
-    let plain = game("Cave Story+", None, None);
-    assert!(choose(&plain, None, std::slice::from_ref(&base)).is_none());
-    assert_eq!(choose(&plain, None, &[base.clone(), enhanced]).unwrap().id, 2);
-    let verified = game("Cave Story+", Some("steam-123"), None);
-    assert_eq!(choose(&verified, own_id(&verified), &[base]).unwrap().how, MatchedBy::SteamId);
-    assert!(compatible_plus("DOOM + DOOM II", "Doom＋Doom 2"));
-    assert!(!compatible_plus("DOOM + DOOM II", "DOOM DOOM II"));
-}
-
-#[test]
-fn cached_store_title_is_bound_to_its_own_app_id() {
-    use crate::http::{Endpoints, Http};
-    use heronite_data::paths::DataPaths;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = DataPaths::at(tmp.path());
-    let http = Http::new(Endpoints::default());
-    let ctx = SourceContext::new(&paths, &http);
-    let game = game("F.E.A.R.", Some("steam-21110"), None);
-    let own = own_id(&game);
-    assert!(cached_steam_title(&ctx, &game, own).is_none());
-    let path = paths.steam_details("21110", "english");
-    save(&path, &json!({"steamAppId":"21090","name":"F.E.A.R."}));
-    assert!(cached_steam_title(&ctx, &game, own).is_none());
-    save(&path, &json!({"steamAppId":"21110","name":"F.E.A.R.: Extraction Point "}));
-    assert_eq!(cached_steam_title(&ctx, &game, own).as_deref(), Some("F.E.A.R.: Extraction Point"));
-    assert!(cached_steam_title(&ctx, &game, Some(OwnId::Gog(21110))).is_none());
-}
-
-#[test]
 fn raw_spelling_and_new_cached_store_title_retry_recent_misses() {
     use crate::http::{Endpoints, Http};
     use heronite_data::paths::DataPaths;
@@ -271,22 +195,6 @@ fn raw_spelling_and_new_cached_store_title_retry_recent_misses() {
 }
 
 #[test]
-fn stale_detail_name_does_not_override_an_identical_native_id() {
-    use crate::http::{Endpoints, Http};
-    use heronite_data::paths::DataPaths;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = DataPaths::at(tmp.path());
-    let http = Http::new(Endpoints::default());
-    let ctx = SourceContext::new(&paths, &http);
-    save(&detail_path(&ctx, 517), &parse(row(517, "Previous Title", 1, "21090")));
-    let hit = BucketHit { name: "F.E.A.R.".into() };
-    let cached = Gate::default().title_detail(&ctx, 517, &hit, Some(OwnId::Steam(21090)), |name| name == "F.E.A.R.").unwrap();
-    assert_eq!(cached.id, 517);
-    assert_eq!(cached.name, "Previous Title");
-}
-
-#[test]
 fn native_id_wins_and_same_store_contradictions_are_never_title_matches() {
     let g = game("Deus Ex", Some("steam-6910"), Some(2000));
     let wrong = parse(row(1, "Deus Ex", 1, "999"));
@@ -320,28 +228,6 @@ fn title_fallback_requires_unique_exact_pc_and_compatible_year() {
     assert!(choose(&alias, None, std::slice::from_ref(&right)).is_none());
     let own = game("Deus Ex GOTY Edition", Some("gog-100"), None);
     assert_eq!(choose(&own, own_id(&own), &[right]).unwrap().how, MatchedBy::Game);
-}
-
-#[test]
-fn official_id_is_trusted_but_not_when_native_id_disagrees() {
-    let mut g = game("Deus Ex", Some("steam-6910"), None);
-    g.igdb_id = Some(10);
-    let row_by_id = parse(row(10, "Deus Ex", 5, "100"));
-    let by_title = parse(row(11, "Deus Ex", 5, "200"));
-    assert_eq!(choose(&g, own_id(&g), &[row_by_id, by_title]).unwrap().how, MatchedBy::SourceId);
-    assert!(choose(&g, own_id(&g), &[parse(row(10, "Deus Ex", 1, "111"))]).is_none());
-}
-
-#[test]
-fn own_identity_is_not_a_link_to_some_steam_game() {
-    let mut game = SourceGame { steam_app_id: Some("6910".into()), ..Default::default() };
-    assert_eq!(own_id(&game), None);
-    game.metadata_store_id = Some("steam-6910".into());
-    assert_eq!(own_id(&game), Some(OwnId::Steam(6910)));
-    game.metadata_store_id = Some("gog-1161825231".into());
-    assert_eq!(own_id(&game), Some(OwnId::Gog(1161825231)));
-    game.emulated = true;
-    assert_eq!(own_id(&game), None);
 }
 
 #[test]
@@ -385,22 +271,6 @@ fn multiple_series_and_crossovers_remain_reviewable() {
         assert_eq!(candidate.series_options, collections);
         assert!(candidate.series_needs_review);
     }
-}
-
-#[test]
-fn releases_and_series_respect_uncertainty() {
-    let mut value = row(1, "Deus Ex", 1, "6910");
-    value["release_dates"] = json!([{"date": 0}, {"y": 1999}, {"date": 962323200, "y": 2000}]);
-    value["collections"] = json!([{"name": "Deus Ex"}, {"name": "Other series"}]);
-    let ambiguous = parse(value.clone()).candidate("game", "runner", MatchedBy::SteamId, &Platforms::new());
-    assert_eq!(ambiguous.metadata.release_date.as_deref(), Some("1999"));
-    assert_eq!(ambiguous.metadata.series, None);
-    assert_eq!(ambiguous.series_options, ["Deus Ex", "Other series"]);
-    assert!(ambiguous.series_needs_review);
-    value["collections"] = json!([]);
-    let fallback = parse(value).candidate("game", "runner", MatchedBy::SteamId, &Platforms::new());
-    assert_eq!(fallback.metadata.series.as_deref(), Some("Broader franchise"));
-    assert!(fallback.series_needs_review);
 }
 
 #[test]

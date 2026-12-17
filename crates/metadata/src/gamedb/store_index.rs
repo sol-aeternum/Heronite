@@ -1,7 +1,5 @@
-//! GameDB's native store index: every Steam and GOG uid the catalogue links,
-//! sharded by the first byte of the uid's SHA-256. It names a game's record
-//! directly, without downloading the large title buckets. A uid the complete
-//! index lacks is on no record, so no title search can verify it either.
+//! GameDB's native store index: every Steam and GOG uid the catalogue links, sharded by the first
+//! byte of the uid's SHA-256.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -127,11 +125,8 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
 type Shard = Entries<Value>;
 
 pub(super) enum Indexed {
-    /// The catalogue records that list this uid.
     Ids(Vec<u64>),
-    /// The complete index has no record for this uid.
     Absent,
-    /// No usable index: the title buckets are searched instead.
     Unknown,
     /// A present UID cannot be verified completely.
     Invalid,
