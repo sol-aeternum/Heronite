@@ -19,11 +19,7 @@ pub(super) struct Showcase {
 }
 
 impl Showcase {
-    pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<&String>) -> Self {
-        // Details assumes PC for an unknown platform. Only show a real one.
-        let platforms = game.into_iter().flat_map(|g| &g.metadata).flat_map(|m| &m.platforms);
-        let installed = game.into_iter().flat_map(|g| &g.game.install.platform);
-        let system = first_label(system.into_iter().chain(platforms).chain(installed));
+    pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<String>) -> Self {
         let genre = game.and_then(|g| first_label(&g.details.genres));
         Self { title, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()), logo: None }
     }
@@ -37,12 +33,7 @@ impl Showcase {
 impl RenderOnce for Showcase {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let side = u(kit::vw() * 0.063);
-        let clock = kit::clock()
-            .flex_none()
-            .font_family(kit::heading_font())
-            .text_size(u((kit::vw() * 0.035).min(30.)))
-            .text_color(theme::white_a(0.9));
-        let mut caption = div().flex_1().min_w_0().flex().flex_col().items_start().gap(u(8.));
+        let mut caption = div().absolute().left(side).right(side).bottom(relative(0.096)).flex().flex_col().items_start().gap(u(8.));
         if !self.title.is_empty() || self.logo.is_some() {
             let (width, height) = Self::size();
             let name = match self.logo {
@@ -60,10 +51,55 @@ impl RenderOnce for Showcase {
             .absolute()
             .inset_0()
             .bg(linear_gradient(90., linear_color_stop(theme::black_a(0.32), 0.), linear_color_stop(theme::black_a(0.), 0.55)))
-            .child(
-                div().absolute().left(side).right(side).bottom(relative(0.096)).flex().items_end().gap(u(24.)).child(caption).child(clock),
-            )
+            .child(caption)
+            .children(showcase_clock(side))
     }
+}
+
+fn showcase_clock(side: Pixels) -> Option<Div> {
+    let clock = look::ClockParts::at(chrono::Local::now())?;
+    let size = (kit::vw() * 0.065).min(54.);
+    let label = |text| clock_text(text).text_size(u(size * 0.43)).line_height(u(size * 0.5)).text_color(theme::white_a(0.94));
+    Some(
+        div()
+            .absolute()
+            .top(relative(0.063))
+            .right(side)
+            .flex()
+            .flex_col()
+            .items_end()
+            .whitespace_nowrap()
+            .font_family("Rubik")
+            .font_weight(theme::W_BOLD)
+            .text_color(white())
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(u(size * 0.15))
+                    .child(clock_text(clock.time).font_family(theme::FONT_MONO).text_size(u(size)).line_height(u(size)))
+                    .children(clock.period.map(label)),
+            )
+            .children(clock.date.map(|date| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(size * 0.2))
+                    .child(div().w(u(size * 0.65)).h(u(2.)).rounded_full().bg(theme::console_focus()))
+                    .child(label(date))
+            })),
+    )
+}
+
+// Feather the glyph edges with a slight downward bias. Only the foreground sets the size.
+fn clock_text(text: String) -> Div {
+    let text: SharedString = text.into();
+    let shadow = |x, y, alpha| div().absolute().left(u(x)).top(u(y)).text_color(theme::black_a(alpha)).child(text.clone());
+    let mut label = div().relative().child(shadow(0., -1.35, 0.16)).child(shadow(0., 2.1, 0.18));
+    for side in [-1., 1.] {
+        label = label.child(shadow(side * 1.45, 0.8, 0.21)).child(shadow(side * 0.75, -0.45, 0.29)).child(shadow(side * 0.75, 1.25, 0.34));
+    }
+    label.child(text)
 }
 
 fn first_label<'a>(values: impl IntoIterator<Item = &'a String>) -> Option<&'a str> {

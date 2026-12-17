@@ -199,8 +199,9 @@ impl CollectionView {
             let logo = self.showcase_logo(&key, Showcase::size(), window);
             if let Some(idle) = self.console.controls.idle.as_mut() {
                 idle.slides.update_showcase(&key, logo, |title| {
-                    let game = self.lib.as_ref().and_then(|l| l.get(&key));
-                    Showcase::new(title, game.map(AsRef::as_ref), self.game_extras.systems.get(key.as_ref()))
+                    let game = self.lib.as_ref().and_then(|l| l.get(&key)).map(AsRef::as_ref);
+                    let organize = heronite_data::organize::Organize { extras: Some(&self.game_extras), ..Default::default() };
+                    Showcase::new(title, game, game.and_then(|g| organize.copy_system(g)))
                 });
             }
         }
