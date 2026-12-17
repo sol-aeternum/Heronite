@@ -1,5 +1,5 @@
-//! Lazy LaunchBox index lookups for the prominent logo. Only the visible
-//! games enter the bounded queue. Source files and textures use ImageStore.
+//! Lazy LaunchBox index lookups for prominent logos. The bounded queue
+//! accepts visible games and one Showcase successor. Textures use ImageStore.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ struct Candidates {
 
 impl Request {
     fn resolve(&self, online: bool, find: impl FnOnce(&PhysicalMediaLookup, bool) -> Vec<String>) -> Candidates {
-        // Showcase may fetch art for the visible logo, but must never
+        // Showcase may fetch art for the current and next logos, but must never
         // trigger a database download while the slideshow runs.
         let urls = find(&self.lookup, online && !self.local_index_only);
         Candidates { files: urls.into_iter().map(ImageRef::Url).collect(), online, found_at: Instant::now() }
@@ -58,6 +58,10 @@ pub(super) struct MediaCache {
 }
 
 impl MediaCache {
+    pub(super) fn enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     fn get(&mut self, lookup: &PhysicalMediaLookup, local_index_only: bool) -> Option<(Arc<[ImageRef]>, bool)> {
         let tx = self.tx.as_mut()?;
         let key = &lookup.game_key;
@@ -237,6 +241,8 @@ mod tests {
         let identity = lookup(lib.get("sideload_rom").unwrap());
         let (tx, mut rx) = channel(QUEUE_SIZE);
         let mut cache = MediaCache { tx: Some(tx), ..Default::default() };
+        assert!(!MediaCache::default().enabled());
+        assert!(cache.enabled());
         for _ in 0..120 {
             assert!(cache.get(&identity, true).is_none());
         }

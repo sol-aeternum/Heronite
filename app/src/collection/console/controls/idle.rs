@@ -59,6 +59,18 @@ impl Slides {
         }
     }
 
+    /// While a backdrop loads, the requested key is itself the next slide.
+    /// Never look past it, or prefetch before the first picture commits.
+    fn next_showcase_key(&self, available: impl Fn(&SharedString) -> bool) -> Option<&SharedString> {
+        let current = &self.cur.as_ref()?.key;
+        let requested = self.order.get(self.at)?;
+        if requested != current {
+            return Some(requested);
+        }
+        // Skip known misses without fetching any backdrops or changing the queue.
+        (1..self.order.len()).map(|offset| &self.order[(self.at + offset) % self.order.len()]).find(|key| available(key))
+    }
+
     /// A logo (plain or composite) can arrive after the slide changed.
     /// Never update the held, outgoing caption or the next queued game.
     fn update_showcase(&mut self, key: &SharedString, logo: Option<ImageSource>, make: impl FnOnce(SharedString) -> Showcase) {
@@ -151,6 +163,16 @@ impl CollectionView {
         cx.notify();
     }
 
+    /// Cancel on input: the next idle tick can reshuffle before the next draw.
+    pub(super) fn wake_idle(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.console.controls.idle.take().is_none() {
+            return false;
+        }
+        self.images.keep_physical_preload(None, None);
+        cx.notify();
+        true
+    }
+
     fn next_slide(&mut self, cx: &mut Context<Self>) {
         let Some(idle) = self.console.controls.idle.as_mut() else { return };
         idle.slides.advance();
@@ -185,9 +207,21 @@ impl CollectionView {
             idle._timer = None;
         }
         if idle.layout == IdleLayout::Showcase {
-            let Some(current) = idle.slides.cur.as_ref() else { return };
+            let Some(current) = idle.slides.cur.as_ref() else {
+                self.images.keep_physical_preload(None, None);
+                return;
+            };
             let key = current.key.clone();
-            let logo = self.showcase_logo(&key, Showcase::size(), window);
+            let next = if self.console.media.enabled() {
+                idle.slides
+                    .next_showcase_key(|k| {
+                        chains.get(k).is_some_and(|c| !c.is_empty()) && !self.images.is_failed(&backdrop_id(Some(k), "art", (pw, ph), 0.))
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            let logo = self.showcase_logo(&key, next.as_ref(), Showcase::size(), window);
             if let Some(idle) = self.console.controls.idle.as_mut() {
                 idle.slides.update_showcase(&key, logo, |title| {
                     let game = self.lib.as_ref().and_then(|l| l.get(&key)).map(AsRef::as_ref);
@@ -212,8 +246,7 @@ impl CollectionView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.console.controls.idle = None;
-                    cx.notify();
+                    this.wake_idle(cx);
                 }),
             );
         let layer = match mode {
@@ -335,6 +368,27 @@ mod tests {
     }
 
     #[test]
+    fn showcase_warms_only_the_successor_even_while_the_next_backdrop_loads() {
+        let games = keys(4);
+        let mut slides = Slides { order: games.clone(), ..Default::default() };
+        assert_eq!(slides.next_showcase_key(|_| true), None);
+        slides.resolve(|_| Art::Ready(pic()), title);
+        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[1]));
+        assert_eq!(slides.next_showcase_key(|key| key != &games[1]), Some(&games[2]));
+        assert_eq!(slides.next_showcase_key(|_| false), None);
+        slides.advance();
+        slides.resolve(|_| Art::Loading, title);
+        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[1]));
+        slides.resolve(|key| if key == &games[1] { Art::Missing } else { Art::Loading }, title);
+        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[2]));
+        slides.resolve(|_| Art::Ready(pic()), title);
+        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[3]));
+        slides.advance();
+        slides.resolve(|_| Art::Ready(pic()), title);
+        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[0]));
+    }
+
+    #[test]
     fn showcase_tracks_only_committed_slides_and_holds_one_outgoing_logo() {
         use super::Showcase;
         use gpui_kit::ImageSource;
@@ -406,6 +460,7 @@ mod tests {
         s.advance();
         s.resolve(load, title);
         assert_eq!(s.order.len(), 1);
+        assert_eq!(s.next_showcase_key(|_| true), None);
         assert_eq!(s.at, 0);
         let cur = s.cur.as_ref().unwrap();
         assert_eq!(cur.title.as_ref(), "Game g1");
@@ -428,6 +483,7 @@ mod tests {
         );
         assert_eq!(count, MAX_SLIDES);
         assert!(s.order.is_empty() && s.cur.is_none() && s.prev.is_none());
+        assert_eq!(s.next_showcase_key(|_| true), None);
         s.advance();
         s.resolve(|_| panic!("retries an exhausted round"), title);
     }

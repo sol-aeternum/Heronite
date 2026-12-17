@@ -60,10 +60,8 @@ impl CollectionView {
 
     /// Every press, before it is routed.
     pub(super) fn console_controls_press(&mut self, pad: Pad, cx: &mut Context<Self>) -> bool {
-        let st = &mut self.console.controls;
-        st.last_press = Instant::now();
-        if st.idle.take().is_some() {
-            cx.notify();
+        self.console.controls.last_press = Instant::now();
+        if self.wake_idle(cx) {
             return true;
         }
         let theme = look::theme();

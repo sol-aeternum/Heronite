@@ -1,5 +1,5 @@
-//! The worker accepts only prominent logos already visible in a console
-//! view. A fast scroll cannot enqueue work for the entire library.
+//! The worker accepts prominent console logos and one upcoming Showcase
+//! logo. A fast scroll cannot enqueue work for the entire library.
 
 use super::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -34,6 +34,7 @@ impl Drop for Entry {
 pub(super) struct PhysicalLogos {
     worker: Option<SyncSender<Job>>,
     entries: VecDeque<Entry>,
+    preload: Option<u64>,
 }
 
 struct Job {
@@ -215,6 +216,34 @@ impl PhysicalLogos {
 }
 
 impl ImageStore {
+    /// Own only a newly queued composite. Joining an existing foreground
+    /// request must never make that request cancellable by an idle session.
+    pub(crate) fn preload_physical(&mut self, request: impl FnOnce(&mut Self) -> Option<Arc<RenderImage>>) {
+        let before = self.next_gen;
+        request(self);
+        if self.next_gen != before {
+            self.keep_physical_preload(None, None);
+            self.physical.preload = Some(self.next_gen);
+        }
+    }
+
+    /// Promote the preload on a slide change. On wake or a skip, discard
+    /// only that pending generation, preserving completed and shared art.
+    pub(crate) fn keep_physical_preload(&mut self, current: Option<&SharedString>, next: Option<&SharedString>) {
+        let Some(generation) = self.physical.preload.take() else { return };
+        let Some(entry) = self.physical.entries.iter_mut().find(|entry| entry.generation == generation) else { return };
+        if !self.pending.contains_key(&entry.id) || Some(&entry.game) == current {
+            return;
+        }
+        if Some(&entry.game) == next {
+            self.physical.preload = Some(generation);
+        } else {
+            entry.active.store(false, Ordering::Release);
+            entry.dirty = true;
+            self.pending.remove(&entry.id);
+        }
+    }
+
     /// The exact chosen logo (including manual overrides and light-theme
     /// treatment) is handed to the worker by Arc. No pixels are copied here.
     pub(crate) fn physical_logo(
@@ -344,6 +373,7 @@ impl ImageStore {
     }
 
     pub(crate) fn clear_physical_logos(&mut self) {
+        self.physical.preload = None;
         while let Some(entry) = self.physical.entries.pop_front() {
             self.remove_physical(&entry.id);
         }
@@ -510,6 +540,77 @@ mod tests {
         store.on_loaded(stale);
         assert!(store.physical_logo(&key, &1, None, &[], Some(&old), size, variant, false).is_none());
         assert!(store.pending.is_empty() && store.ready.is_empty());
+    }
+
+    #[test]
+    fn showcase_promotes_one_pending_composite_and_discards_late_skips_and_wakeups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut rx) = ImageStore::new(dir.path().join("downloads"), &AppPaths::for_data(&DataPaths::at(dir.path())));
+        let logo = Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(RgbaImage::from_pixel(80, 20, Rgba([240, 20, 60, 255])))]));
+        let file = dir.path().join("cart.png");
+        RgbaImage::from_fn(40, 40, |x, y| Rgba([12, 250, 16, if x > 0 && y > 0 { 255 } else { 0 }])).save(&file).unwrap();
+        let media = [ImageRef::File(file)];
+        let current = "sideload_a".into();
+        let next = "sideload_b".into();
+        let other = "sideload_c".into();
+        let request = |images: &mut ImageStore| {
+            images.physical_logo(&next, &1, Some(&logo), &[], Some(&media), ((180, 64), (180, 64)), Variant::Fit { ink: None }, false)
+        };
+
+        store.preload_physical(request);
+        let skipped = event(&mut rx);
+        store.keep_physical_preload(Some(&current), Some(&other));
+        assert!(store.pending.is_empty());
+        store.preload_physical(request);
+        store.on_loaded(skipped);
+        assert!(store.ready.is_empty());
+        let woke = event(&mut rx);
+        store.keep_physical_preload(None, None);
+        store.on_loaded(woke);
+        assert!(store.pending.is_empty() && store.ready.is_empty());
+
+        store.preload_physical(request);
+        let generation = store.next_gen;
+        for _ in 0..120 {
+            store.keep_physical_preload(Some(&current), Some(&next));
+            store.preload_physical(request);
+        }
+        assert_eq!(store.next_gen, generation);
+        assert_eq!(store.pending.len(), 1);
+        store.keep_physical_preload(Some(&next), Some(&other));
+        assert!(request(&mut store).is_none(), "still loading at the transition");
+        store.keep_physical_preload(None, None);
+        store.on_loaded(event(&mut rx));
+        let ready = request(&mut store).unwrap();
+        store.preload_physical(request);
+        store.keep_physical_preload(None, None);
+        assert!(Arc::ptr_eq(&ready, &request(&mut store).unwrap()));
+        assert_eq!(store.next_gen, generation);
+
+        store.clear_physical_logos();
+        store.preload_physical(request);
+        let disabled = event(&mut rx);
+        store.clear_physical_logos();
+        store.on_loaded(disabled);
+        assert!(store.pending.is_empty() && store.ready.is_empty());
+
+        // A completed preload is ready on the first visible call, without
+        // submitting a second job to download or compose the same art.
+        store.clear_physical_logos();
+        store.preload_physical(request);
+        store.on_loaded(event(&mut rx));
+        let generation = store.next_gen;
+        store.keep_physical_preload(Some(&next), Some(&other));
+        assert!(request(&mut store).is_some());
+        assert_eq!(store.next_gen, generation);
+
+        // A foreground request that predates this preload belongs to its caller.
+        store.clear_physical_logos();
+        assert!(request(&mut store).is_none());
+        store.preload_physical(request);
+        store.keep_physical_preload(None, None);
+        store.on_loaded(event(&mut rx));
+        assert!(request(&mut store).is_some());
     }
 
     #[test]
