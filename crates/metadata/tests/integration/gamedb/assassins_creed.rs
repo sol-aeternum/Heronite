@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 fn sorted(paths: &DataPaths) -> Vec<(String, String, Option<String>)> {
     let mut games = Library::load(paths).unwrap().games;
     games.sort_by(|a, b| series_release_order(a, b));
-    games.iter().map(|g| (g.title.clone(), g.details.release_date.clone().unwrap(), g.metadata.as_ref().unwrap().series.clone())).collect()
+    games.iter().map(|g| (g.title.clone(), g.release_date().unwrap().to_owned(), g.metadata.as_ref().unwrap().series.clone())).collect()
 }
 
 #[test]

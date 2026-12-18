@@ -143,7 +143,7 @@ pub fn targets_of(game: &CollectionGame) -> Vec<SourceTarget> {
             out.push(SourceTarget::Retro(RetroTarget {
                 roms,
                 platform_id,
-                platforms: game.details.platforms.clone(),
+                platforms: game.platforms(),
                 title: game.title.clone(),
                 pinned_game_id: None,
             }));

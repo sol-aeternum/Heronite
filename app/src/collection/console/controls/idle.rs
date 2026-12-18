@@ -65,7 +65,7 @@ impl Slides {
         let current = &self.cur.as_ref()?.key;
         let requested = self.order.get(self.at)?;
         if requested != current {
-            return Some(requested);
+            return available(requested).then_some(requested);
         }
         // Skip known misses without fetching any backdrops or changing the queue.
         (1..self.order.len()).map(|offset| &self.order[(self.at + offset) % self.order.len()]).find(|key| available(key))
@@ -141,7 +141,7 @@ impl CollectionView {
         if mode == IdleMode::Off || self.console.controls.idle.is_some() {
             return;
         }
-        let mut keys: Vec<SharedString> = self.stage_chains.iter().filter(|(_, c)| !c.is_empty()).map(|(k, _)| k.clone()).collect();
+        let mut keys = self.art.stage_keys();
         keys.sort();
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
         let order = if mode == IdleMode::Attract { shuffled(keys, seed) } else { Vec::new() };
@@ -182,19 +182,12 @@ impl CollectionView {
     fn prepare_idle_art(&mut self, window: &Window) {
         let Some(idle) = self.console.controls.idle.as_mut().filter(|i| i.mode == IdleMode::Attract) else { return };
         let (pw, ph) = backdrop_size(window);
-        let chains = &self.stage_chains;
+        let art = &self.art;
         let lib = self.lib.as_ref();
         idle.slides.resolve(
             |key| {
                 let id = backdrop_id(Some(key), "art", (pw, ph), 0.);
-                match self.images.get_or_request(
-                    &id,
-                    || chains.get(key).cloned().unwrap_or_default(),
-                    pw,
-                    ph,
-                    Variant::Stage { blur_px: 0., saturation: 1. },
-                    1000,
-                ) {
+                match self.images.get_or_request(&id, || art.stage(key), pw, ph, Variant::Stage { blur_px: 0., saturation: 1. }, 1000) {
                     Some(image) => Art::Ready(image),
                     None if self.images.is_failed(&id) => Art::Missing,
                     None => Art::Loading,
@@ -214,9 +207,7 @@ impl CollectionView {
             let key = current.key.clone();
             let next = if self.console.media.enabled() {
                 idle.slides
-                    .next_showcase_key(|k| {
-                        chains.get(k).is_some_and(|c| !c.is_empty()) && !self.images.is_failed(&backdrop_id(Some(k), "art", (pw, ph), 0.))
-                    })
+                    .next_showcase_key(|k| art.has_stage(k) && !self.images.is_failed(&backdrop_id(Some(k), "art", (pw, ph), 0.)))
                     .cloned()
             } else {
                 None
@@ -379,6 +370,7 @@ mod tests {
         slides.advance();
         slides.resolve(|_| Art::Loading, title);
         assert_eq!(slides.next_showcase_key(|_| true), Some(&games[1]));
+        assert_eq!(slides.next_showcase_key(|key| key != &games[1]), None, "do not warm a removed or failed pending stage");
         slides.resolve(|key| if key == &games[1] { Art::Missing } else { Art::Loading }, title);
         assert_eq!(slides.next_showcase_key(|_| true), Some(&games[2]));
         slides.resolve(|_| Art::Ready(pic()), title);

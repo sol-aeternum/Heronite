@@ -38,7 +38,6 @@ pub use launchers::launcher_icon;
 pub(crate) use metadata::labels as metadata_labels;
 pub use section::Section;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState, MoveDown};
@@ -116,9 +115,7 @@ impl Global for Offer {}
 
 pub struct LibraryOffer {
     pub lib: Arc<Library>,
-    pub chains: HashMap<SharedString, Vec<ImageRef>>,
-    pub stages: HashMap<SharedString, Vec<ImageRef>>,
-    pub wide: HashMap<SharedString, Vec<ImageRef>>,
+    pub art: crate::images::ArtChains,
 }
 
 /// Called by the Collection right before it shows the Settings page.
@@ -199,7 +196,7 @@ impl SettingsPage {
         let mut adaptive = adaptive::State::default();
         if let Some(l) = library {
             adaptive.set_library(&l.lib);
-            storage.set_library(l.lib, l.chains, l.stages, l.wide);
+            storage.set_library(l.lib, l.art);
         }
         let appearance = appearance::State::new(&ctx, &settings, chain, window, cx);
         let screenshots = screenshots::State::new(&ctx, &settings, window, cx);
@@ -341,7 +338,7 @@ impl SettingsPage {
             self.appearance.set_chain(offer.chain);
             if let Some(l) = offer.library {
                 self.adaptive.set_library(&l.lib);
-                self.storage.set_library(l.lib, l.chains, l.stages, l.wide);
+                self.storage.set_library(l.lib, l.art);
                 console_mode::library_changed(self);
             }
         }
@@ -370,7 +367,7 @@ impl SettingsPage {
     /// needs (`refresh` brings it back when the page is shown).
     pub fn hidden(&mut self, window: &mut Window) {
         controls::hidden(self);
-        self.storage.hidden(window);
+        self.storage.page_hidden(window);
         console_mode::hidden(self, window);
         self.logs.release();
     }
@@ -379,7 +376,7 @@ impl SettingsPage {
     /// game was uninstalled from Storage): Storage looks again.
     pub fn set_library(&mut self, offer: LibraryOffer, cx: &mut Context<Self>) {
         self.adaptive.set_library(&offer.lib);
-        let changed = self.storage.set_library(offer.lib, offer.chains, offer.stages, offer.wide);
+        let changed = self.storage.set_library(offer.lib, offer.art);
         console_mode::library_changed(self);
         if changed {
             metadata::library_changed(self, cx);
@@ -429,7 +426,7 @@ impl SettingsPage {
     /// Starts the background work a section needs.
     fn on_section_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.section != Section::Storage {
-            self.storage.hidden(window);
+            self.storage.section_hidden(window);
         }
         if self.section != Section::Logs {
             self.logs.release();

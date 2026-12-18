@@ -5,17 +5,18 @@ use std::time::Instant;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::hltb::WikiCache;
-use heronite_data::{art, ArtContext, DataPaths, Library};
+use heronite_data::{DataPaths, Library};
 use heronite_i18n::tr;
-use heronite_images::ImageRef;
 use heronite_metadata::{images::gamedb_art_source, ArtKind};
 
-use super::{stage, CollectionView};
-use crate::images::to_chain;
+use super::{family_art::AdaptiveDimensions, stage, CollectionView};
+use crate::images::ArtChains;
 
 /// Everything loaded from disk off the UI thread.
 struct Loaded {
-    lib: Library,
+    lib: Arc<Library>,
+    art: ArtChains,
+    adaptive: AdaptiveDimensions,
     wiki: WikiCache,
     categories: heronite_data::categories::Categories,
     smart_groups: heronite_data::smart_groups::SmartGroups,
@@ -23,19 +24,16 @@ struct Loaded {
     actions: HashMap<String, Vec<heronite_data::game_actions::Action>>,
     ask_on_play: std::collections::HashSet<String>,
     play_setups: HashMap<String, heronite_data::game_actions::PlaySetup>,
-    covers: HashMap<SharedString, Vec<ImageRef>>,
-    stages: HashMap<SharedString, Vec<ImageRef>>,
-    families: super::family_art::FamilyChains,
 }
 
 fn load_all(
     data_paths: &DataPaths,
     cache: &std::path::Path,
     include_hidden: bool,
-    previous: &super::family_art::AdaptiveDimensions,
+    previous: &AdaptiveDimensions,
 ) -> anyhow::Result<Loaded> {
     let t = Instant::now();
-    let lib = Library::load_with(data_paths, include_hidden)?;
+    let lib = Arc::new(Library::load_with(data_paths, include_hidden)?);
     let wiki = WikiCache::load(data_paths);
     let categories = heronite_data::categories::Categories::load(data_paths);
     let smart_groups = heronite_data::smart_groups::SmartGroups::load(data_paths);
@@ -43,22 +41,10 @@ fn load_all(
     let actions = heronite_data::game_actions::load(data_paths);
     let ask_on_play = heronite_data::game_actions::load_ask_on_play(data_paths);
     let play_setups = heronite_data::game_actions::load_play(data_paths);
-    let shots = (!lib.settings.screenshots.folder.is_empty()).then(|| std::path::PathBuf::from(&lib.settings.screenshots.folder));
-    let ctx = ArtContext::new(data_paths, shots.as_deref());
-    let mut covers = HashMap::new();
-    let mut stages = HashMap::new();
-    let mut families = super::family_art::FamilyChains::default();
-    for g in &lib.games {
-        let key: SharedString = g.key.clone().into();
-        covers.insert(key.clone(), to_chain(&art::card_cover(&ctx, g)));
-        families.add(&ctx, &key, g, lib.settings.adaptive_covers.enabled);
-        stages.insert(key, to_chain(&art::stage_art(&ctx, g)));
-    }
-    if lib.settings.adaptive_covers.enabled {
-        families.read_adaptive(&lib, &covers, &data_paths.images_cache_dir(), cache, previous);
-    }
+    let art = ArtChains::new(lib.clone());
+    let adaptive = AdaptiveDimensions::read(&lib, &art, &data_paths.images_cache_dir(), cache, previous);
     log::info!("library: {} games loaded in {:?}", lib.games.len(), t.elapsed());
-    Ok(Loaded { lib, wiki, categories, smart_groups, extras, actions, ask_on_play, play_setups, covers, stages, families })
+    Ok(Loaded { lib, art, adaptive, wiki, categories, smart_groups, extras, actions, ask_on_play, play_setups })
 }
 
 struct Preload {
@@ -97,7 +83,7 @@ impl CollectionView {
         let cache = self.app_paths.cache.clone();
         let include_hidden = self.ui.show_hidden;
         let preloaded = if self.lib.is_none() { take_preload(&data_paths, include_hidden) } else { None };
-        let previous = self.family_chains.adaptive.clone();
+        let previous = self.adaptive.clone();
         cx.spawn(async move |this, cx| {
             let loaded = match preloaded {
                 Some(task) => task.await,
@@ -154,50 +140,42 @@ impl CollectionView {
         self.stage_enabled = bg.enabled;
         self.grey_uninstalled = s.grey_uninstalled_games && !s.all_tiles_in_color;
         self.set_card_shape(s.cover_aspect);
-        // Textures are keyed by game, not by image: a game whose art changed
-        // (custom cover/background, metadata) must load it again.
-        let mut stale: Vec<String> = Vec::new();
-        // A kept GameDB picture is atomically replaced under the same
-        // localart path. Its recorded CDN source changes when sharpened
-        // (and changes back on Undo), even when its image chain is equal.
-        let gamedb_changed = |key: &SharedString, kind| {
-            let before = self.lib.as_ref().and_then(|lib| lib.get(key.as_ref())).and_then(|g| g.metadata.as_deref());
-            let after = l.lib.get(key.as_ref()).and_then(|g| g.metadata.as_deref());
-            before.and_then(|md| gamedb_art_source(md, kind)) != after.and_then(|md| gamedb_art_source(md, kind))
-        };
-        for (key, chain) in self.cover_chains.iter() {
-            if l.covers.get(key) != Some(chain) {
-                stale.push(format!("c:{key}:"));
-            }
-            if gamedb_changed(key, ArtKind::Cover) {
-                stale.extend([format!("c:{key}:"), format!("cr:{key}:"), format!("s:{key}:cover:")]);
-            }
-        }
-        for (key, chain) in &self.stage_chains {
-            if l.stages.get(key) != Some(chain) {
-                stale.extend([format!("s:{key}:"), format!("g:{key}:"), format!("b:{key}:")]);
-            }
-            if gamedb_changed(key, ArtKind::Hero) {
-                stale.extend([
-                    format!("s:{key}:"),
-                    format!("g:{key}:"),
-                    format!("b:{key}:"),
-                    format!("cw:{key}:"),
-                    format!("cr:{key}:"),
-                    format!("d:{key}:"),
-                    format!("s:home:art:{key}:"),
-                    format!("g:home:art:{key}:"),
-                ]);
+        // A GameDB quality refresh (or Undo) can replace a kept image
+        // under the very same localart path. Its recorded CDN URL changes.
+        let mut stale = self.adaptive.stale(&l.adaptive);
+        if let Some(previous) = self.lib.as_ref() {
+            for game in &previous.games {
+                let key = &game.key;
+                let before = game.metadata.as_deref();
+                let after = l.lib.get(key).and_then(|g| g.metadata.as_deref());
+                let changed = |kind| before.and_then(|md| gamedb_art_source(md, kind)) != after.and_then(|md| gamedb_art_source(md, kind));
+                if changed(ArtKind::Cover) {
+                    stale.extend([format!("c:{key}:"), format!("cr:{key}:"), format!("s:{key}:cover:")]);
+                }
+                if changed(ArtKind::Hero) {
+                    stale.extend([
+                        format!("s:{key}:"),
+                        format!("g:{key}:"),
+                        format!("b:{key}:"),
+                        format!("cw:{key}:"),
+                        format!("cr:{key}:"),
+                        format!("d:{key}:"),
+                        format!("s:home:art:{key}:"),
+                        format!("g:home:art:{key}:"),
+                    ]);
+                }
             }
         }
-        stale.extend(self.family_chains.stale(&l.families));
         if !stale.is_empty() {
             self.images.invalidate(&stale);
         }
-        self.cover_chains = std::rc::Rc::new(l.covers);
-        self.stage_chains = l.stages;
-        l.families.keep_new_measurements(&self.family_chains);
-        self.family_chains = l.families;
+        l.adaptive.keep_new_measurements(&self.adaptive);
+        self.adaptive = l.adaptive;
+        // The old library can no longer reconstruct a deleted custom cover.
+        // Each tracked texture compares its original chain at next use.
+        let lib = l.lib;
+        self.images.recheck_sources();
+        self.art = l.art;
         self.wiki = Arc::new(l.wiki);
         self.categories = l.categories;
         self.smart_groups = l.smart_groups;
@@ -205,6 +183,9 @@ impl CollectionView {
         self.user_actions = l.actions;
         self.ask_on_play = l.ask_on_play;
         self.play_setups = l.play_setups;
+        if !crate::console::active() {
+            self.console.clear_sources();
+        }
         self.prune_category_filter();
         self.prune_smart_group_filter();
         if self.groups_need_updates() {
@@ -216,7 +197,6 @@ impl CollectionView {
         // The first games of a new setup (Steam import) get a selection too.
         let before = self.lib.as_ref().map_or(0, |lib| lib.games.len());
         let was_empty = before == 0;
-        let lib = Arc::new(l.lib);
         // Sunshine's list follows the installed games (when that is on).
         crate::services::sunshine::library_loaded(&lib, cx);
         self.lib = Some(lib);
@@ -286,9 +266,9 @@ impl CollectionView {
             log::info!("library on screen after {:?}", self.started.elapsed());
             self.apply_debug_env(cx);
             self.maybe_open_onboarding(cx);
-            crate::trim_heap_later();
         } else if was_empty {
             self.maybe_open_onboarding(cx);
         }
+        crate::trim_heap_later();
     }
 }

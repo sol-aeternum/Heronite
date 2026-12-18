@@ -56,6 +56,94 @@ pub fn to_chain(chain: &[heronite_data::ImageRef]) -> Vec<heronite_images::Image
         .collect()
 }
 
+/// Computes a game's cover, stage and cover-family image chains on demand from
+/// the loaded [`heronite_data::Library`] instead of pre-allocating URL vectors
+/// for every game in the library.
+#[derive(Clone, Default)]
+pub struct ArtChains {
+    lib: Option<Arc<heronite_data::Library>>,
+    shots: Option<Arc<std::path::PathBuf>>,
+}
+
+impl ArtChains {
+    pub fn new(lib: Arc<heronite_data::Library>) -> Self {
+        let shots =
+            (!lib.settings.screenshots.folder.is_empty()).then(|| Arc::new(std::path::PathBuf::from(&lib.settings.screenshots.folder)));
+        Self { lib: Some(lib), shots }
+    }
+
+    pub fn clear(&mut self) {
+        self.lib = None;
+        self.shots = None;
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (&self.lib, &other.lib) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn ctx<'a>(&'a self, lib: &'a heronite_data::Library) -> heronite_data::ArtContext<'a> {
+        heronite_data::ArtContext::new(&lib.paths, self.shots.as_deref().map(std::path::PathBuf::as_path))
+    }
+
+    pub(crate) fn game(&self, key: &str) -> Option<(heronite_data::ArtContext<'_>, &heronite_data::CollectionGame)> {
+        let lib = self.lib.as_deref()?;
+        Some((self.ctx(lib), lib.get(key)?))
+    }
+
+    pub fn cover(&self, key: &str) -> Vec<heronite_images::ImageRef> {
+        let Some((ctx, g)) = self.game(key) else { return Vec::new() };
+        to_chain(&heronite_data::art::card_cover(&ctx, g))
+    }
+
+    pub fn stage(&self, key: &str) -> Vec<heronite_images::ImageRef> {
+        let Some(lib) = self.lib.as_deref() else { return Vec::new() };
+        let Some(g) = lib.get(key) else { return Vec::new() };
+        to_chain(&heronite_data::art::stage_art(&self.ctx(lib), g))
+    }
+
+    pub fn has_stage(&self, key: &str) -> bool {
+        let Some(lib) = self.lib.as_deref() else { return false };
+        let Some(g) = lib.get(key) else { return false };
+        heronite_data::art::has_stage_art(&self.ctx(lib), g)
+    }
+
+    pub fn family_own(&self, family: heronite_data::cover_family::CoverFamily, key: &str) -> Vec<heronite_images::ImageRef> {
+        let Some(lib) = self.lib.as_deref() else { return Vec::new() };
+        let Some(g) = lib.get(key) else { return Vec::new() };
+        to_chain(&heronite_data::art::family_art(&self.ctx(lib), g, family))
+    }
+
+    pub fn has_family_own(&self, family: heronite_data::cover_family::CoverFamily, key: &str) -> bool {
+        let Some(lib) = self.lib.as_deref() else { return false };
+        let Some(g) = lib.get(key) else { return false };
+        heronite_data::art::has_family_art(&self.ctx(lib), g, family)
+    }
+
+    /// Cover chain for a `runner:appName` metadata key (`zoom` stored as `sideload`).
+    pub fn cover_by_metadata_key(&self, metadata_key: &str) -> Vec<heronite_images::ImageRef> {
+        let Some(lib) = self.lib.as_deref() else { return Vec::new() };
+        let Some((runner, app_name)) = metadata_key.split_once(':') else { return Vec::new() };
+        let key = format!("{runner}_{app_name}");
+        let g = lib.get(&key).or_else(|| (runner == "sideload").then(|| lib.get(&format!("zoom_{app_name}"))).flatten());
+        let Some(g) = g else { return Vec::new() };
+        to_chain(&heronite_data::art::card_cover(&self.ctx(lib), g))
+    }
+
+    pub fn game_count(&self) -> usize {
+        self.lib.as_ref().map_or(0, |l| l.games.len())
+    }
+
+    pub fn stage_keys(&self) -> Vec<SharedString> {
+        let Some(lib) = self.lib.as_deref() else { return Vec::new() };
+        let ctx = self.ctx(lib);
+        lib.games.iter().filter(|g| heronite_data::art::has_stage_art(&ctx, g)).map(|g| g.key.clone().into()).collect()
+    }
+}
+
 /// Pixel bytes the ready textures may hold, besides the window-sized kinds
 /// of [`KEEP_LATEST`]. Each one also has a copy in the GPU atlas, so the real
 /// cost is about twice this.
@@ -71,6 +159,13 @@ const KEEP_LATEST: [(&str, usize); 2] = [("s:", 2), ("g:", 2)];
 
 /// A texture asked for this recently is on screen: neither limit drops it (it would be asked for again at once, loaded, and drop another one that is on screen too: pictures flickering between their fallback and themselves).
 const IN_USE: Duration = Duration::from_millis(1500);
+
+fn chain_hash(chain: &[heronite_images::ImageRef]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    chain.hash(&mut h);
+    h.finish()
+}
 
 /// A texture of a [`KEEP_LATEST`] kind.
 fn kept_by_count(id: &str) -> bool {
@@ -96,6 +191,11 @@ pub struct ImageStore {
     adaptive_sizes: VecDeque<(SharedString, Size<DevicePixels>)>,
     /// When each ready texture was last asked for.
     used: HashMap<SharedString, Instant>,
+    /// A hash of the chain each tracked texture was loaded from.
+    sources: HashMap<SharedString, u64>,
+    /// Textures whose chain is compared again at their next request (the
+    /// library reloaded: a custom cover reset or a file that appeared).
+    recheck: HashSet<SharedString>,
 }
 
 impl ImageStore {
@@ -121,6 +221,8 @@ impl ImageStore {
             evicted: Vec::new(),
             adaptive_sizes: VecDeque::new(),
             used: HashMap::new(),
+            sources: HashMap::new(),
+            recheck: HashSet::new(),
         };
         (store, rx)
     }
@@ -178,13 +280,28 @@ impl ImageStore {
         priority: i32,
         original: Option<Option<OriginalSize>>,
     ) -> Option<Arc<RenderImage>> {
+        // Both ordinary and adaptive requests go through here. A composite
+        // instead watches its foreground and physical media on its worker.
+        let mut chain = Some(chain);
+        let mut fresh = None;
+        if self.recheck.remove(id) {
+            let next = (chain.take().expect("not taken yet"))();
+            if self.sources.get(id) != Some(&chain_hash(&next)) {
+                self.invalidate_matching(|k| k == id);
+            }
+            fresh = Some(next);
+        }
         if let Some(img) = self.ready_image(id) {
             return Some(img);
         }
         if self.pending.contains_key(id) || self.failed.contains(id) {
             return None;
         }
-        let chain = chain();
+        let chain = match fresh {
+            Some(chain) => chain,
+            None => (chain.take().expect("not taken yet"))(),
+        };
+        self.sources.insert(id.clone(), chain_hash(&chain));
         if chain.is_empty() {
             self.remember_failure(id.clone());
             return None;
@@ -282,12 +399,18 @@ impl ImageStore {
             if self.failed_logos.len() > MAX_FAILED_LOGOS {
                 let oldest = self.failed_logos.pop_front().expect("over capacity");
                 self.failed.remove(&oldest);
+                self.sources.remove(&oldest);
+                self.recheck.remove(&oldest);
             }
         }
     }
 
     fn remove(&mut self, id: &SharedString) {
         self.used.remove(id);
+        if !self.pending.contains_key(id) && !self.failed.contains(id) {
+            self.sources.remove(id);
+            self.recheck.remove(id);
+        }
         if let Some((img, size)) = self.ready.remove(id) {
             self.bytes -= size;
             self.evicted.push(img);
@@ -344,6 +467,8 @@ impl ImageStore {
     pub fn drain_all(&mut self) -> Vec<Arc<RenderImage>> {
         self.order.clear();
         self.used.clear();
+        self.sources.clear();
+        self.recheck.clear();
         self.bytes = 0;
         let mut out: Vec<Arc<RenderImage>> = self.ready.drain().map(|(_, (img, _))| img).collect();
         out.append(&mut self.evicted);
@@ -378,6 +503,8 @@ impl ImageStore {
         self.used.retain(|k, _| !hit(k));
         self.order.retain(|k| !hit(k));
         self.failed.retain(|k| !hit(k));
+        self.sources.retain(|k, _| !hit(k));
+        self.recheck.retain(|k| !hit(k));
         self.failed_logos.retain(|k| !hit(k));
         let stale: Vec<RequestKey> = self.pending.iter().filter(|(k, _)| hit(k)).filter_map(|(_, (_, key))| *key).collect();
         self.pending.retain(|k, _| !hit(k));
@@ -390,6 +517,14 @@ impl ImageStore {
         }
     }
 
+    /// The library reloaded: every texture compares the chain it is asked
+    /// with next against the one it was loaded from, and loads again when
+    /// they differ. Textures are keyed by game, not by image, so a reset
+    /// custom cover keeps its id while its picture changes.
+    pub fn recheck_sources(&mut self) {
+        self.recheck = self.sources.keys().cloned().collect();
+    }
+
     /// Every source of `id` failed: there is no image to wait for.
     pub fn is_failed(&self, id: &SharedString) -> bool {
         self.failed.contains(id)
@@ -397,8 +532,17 @@ impl ImageStore {
 
     /// Forgets the failed loads so they are tried again (e.g. after the library changed on disk).
     pub fn clear_failed(&mut self) {
-        // Derived images have their own retry interval and source-stamp watcher.
-        self.failed.retain(|id| self.physical.entries_contain(id));
+        // Composites have their own retry interval and source watcher.
+        self.failed.retain(|id| {
+            if self.physical.entries_contain(id) {
+                return true;
+            }
+            if !self.ready.contains_key(id) && !self.pending.contains_key(id) {
+                self.sources.remove(id);
+                self.recheck.remove(id);
+            }
+            false
+        });
         self.failed_logos.clear();
     }
 }
@@ -427,6 +571,34 @@ mod tests {
         s.on_loaded(Loaded::Texture((id.into(), generation, Ok(Arc::new(decoded)), None)));
         // Not on screen (unless a test says so).
         s.used.insert(id.into(), Instant::now() - IN_USE * 2);
+    }
+
+    #[test]
+    fn idle_eligibility_and_stage_chains_follow_the_reloaded_library() {
+        use heronite_data::{json_store, Library};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let games = json!({"games":[
+            {"runner":"sideload","app_name":"rom","title":"ROM","install":{}},
+            {"runner":"sideload","app_name":"bare","title":"Bare","install":{}}
+        ]});
+        json_store::write(&paths.sideload_library(), &games).unwrap();
+        let key = "sideload_rom";
+        let url = "https://example.invalid/custom.jpg";
+        json_store::write(&paths.art(), &json!({"games":{"sideload:rom":{"heroUrl":url}}})).unwrap();
+        let load = || ArtChains::new(Arc::new(Library::load(&paths).unwrap()));
+        let art = load();
+        assert_eq!(art.stage_keys(), vec![SharedString::from(key)]);
+        assert!(art.has_stage(key));
+        assert_eq!(art.stage(key), vec![ImageRef::Url(url.into())]);
+        assert!(!art.has_stage("sideload_bare") && art.stage("sideload_bare").is_empty());
+
+        json_store::write(&paths.art(), &json!({"games":{}})).unwrap();
+        let reset = load();
+        assert!(reset.stage_keys().is_empty());
+        assert!(!reset.has_stage(key) && reset.stage(key).is_empty());
     }
 
     #[test]
@@ -581,7 +753,31 @@ mod tests {
         s.get_or_request(&"l:another:1:8x8".into(), Vec::new, 8, 8, variant, 1);
         assert_eq!(s.failed.len(), MAX_FAILED_LOGOS);
         assert_eq!(s.failed_logos.len(), MAX_FAILED_LOGOS);
+        assert_eq!(s.sources.len(), MAX_FAILED_LOGOS);
         assert!(!s.is_failed(&first));
+        s.recheck_sources();
+        s.clear_failed();
+        assert!(s.sources.is_empty() && s.recheck.is_empty());
+    }
+
+    #[test]
+    fn a_reload_loads_again_only_what_changed_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _rx) = store(dir.path());
+        let custom = vec![heronite_images::ImageRef::File(dir.path().join("custom.png"))];
+        let default = vec![heronite_images::ImageRef::Url("https://example.invalid/cover.jpg".into())];
+        let id: SharedString = "c:a:10x10".into();
+        ready(&mut s, &id, 1 << 10);
+        s.sources.insert(id.clone(), chain_hash(&custom));
+
+        s.recheck_sources();
+        assert!(s.get_or_request(&id, || custom.clone(), 10, 10, Variant::Cover, 1).is_some());
+        assert!(s.get_or_request(&id, || default.clone(), 10, 10, Variant::Cover, 1).is_some());
+
+        s.recheck_sources();
+        assert!(s.get_or_request(&id, || default.clone(), 10, 10, Variant::Cover, 1).is_none());
+        assert!(!s.ready.contains_key(&id) && s.pending.contains_key(&id));
+        assert_eq!(s.sources.get(&id), Some(&chain_hash(&default)));
     }
 
     #[test]

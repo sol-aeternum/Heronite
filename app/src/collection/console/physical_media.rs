@@ -318,6 +318,7 @@ mod tests {
             )
             .unwrap();
             images.clear_failed();
+            images.recheck_sources();
             let previous = lib.get(&key).unwrap().clone();
             lib = Library::load(&paths).unwrap();
             assert!(!Arc::ptr_eq(&previous, lib.get(&key).unwrap()));
@@ -326,7 +327,7 @@ mod tests {
             assert_eq!(next, identity);
             let (files, online) = cache.get(&next, false).expect("candidate reuse");
             assert!(Arc::ptr_eq(&files, &media));
-            let front = images.get_or_request(&ordinary, || panic!("foreground evicted by reload"), size.0, size.1, variant, 1).unwrap();
+            let front = images.get_or_request(&ordinary, || chain.to_vec(), size.0, size.1, variant, 1).unwrap();
             assert!(Arc::ptr_eq(&front, &logo));
             let composite = images
                 .physical_logo(&key, &next, Some(&front), &chain, Some(&files), (size, size), variant, online)

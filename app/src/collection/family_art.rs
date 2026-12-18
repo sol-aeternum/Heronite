@@ -3,13 +3,9 @@
 //! own art of that family, else (wide views) its background, else its tall
 //! cover cropped.
 //!
-//! The tall cover and the background keep their chains (`cover_chains`,
-//! `stage_chains`) and their texture ids, so a library with only tall
-//! covers draws and caches exactly what it did: a crop of the tall cover is
-//! requested as `c:` (the tall cover's id), a background as the view's own
-//! prefix. Only a game's own square or wide art has ids of its own (`q:`,
-//! `w:`). A whole cover ("Cover fit") adds `whole_cover::ID_SUFFIX` to any
-//! of them.
+//! Fixed-family chains are resolved on demand. Tall cover crops share
+//! the original texture ID and backgrounds retain the view's prefix.
+//! Only square and wide family pictures have their own IDs.
 //!
 //! Adaptive views deliberately bypass fixed-family cropping: they keep the
 //! original cover's source priority, honor matching custom family art for
@@ -17,6 +13,7 @@
 //! on workers, shared across reloads and cached by the local file's version.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -27,28 +24,16 @@ use gpui_kit::*;
 use heronite_data::adaptive_covers::AdaptiveCoverPreference;
 use heronite_data::art::{self, CoverOrigin};
 use heronite_data::cover_family::CoverFamily;
-use heronite_data::{ArtContext, CollectionGame, Library};
+use heronite_data::Library;
 use heronite_images::ImageRef;
 
 use super::{adaptive_size, CollectionView};
-use crate::images::{original_path, original_size, to_chain, OriginalSize};
-
-#[derive(Default, Clone, PartialEq)]
-pub(super) struct FamilyChains {
-    pub square: HashMap<SharedString, Vec<ImageRef>>,
-    pub wide: HashMap<SharedString, Vec<ImageRef>>,
-    // Only needed by adaptive explicit shape choices. Provider art in a
-    // family is still a fallback behind the original box front.
-    custom_square: HashMap<SharedString, ImageRef>,
-    custom_wide: HashMap<SharedString, ImageRef>,
-    /// Source dimensions, measured only when Adaptive Covers is enabled.
-    pub adaptive: AdaptiveDimensions,
-}
+use crate::images::{original_path, original_size, to_chain, ArtChains, OriginalSize};
 
 /// An off-thread stat of a source, used to distinguish a replaced local
 /// picture (including metadata-art overwritten under the same URL) from
 /// the one whose dimensions and texture we already have.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SourceStamp {
     source: ImageRef,
     path: Option<PathBuf>,
@@ -69,7 +54,8 @@ impl SourceStamp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AdaptiveArt {
-    sources: Vec<SourceStamp>,
+    /// Keep just the fingerprint. The full chain is rebuilt on demand.
+    stamp: u64,
     original: Option<OriginalSize>,
     preference: AdaptiveCoverPreference,
     fallback: AdaptiveCoverPreference,
@@ -89,7 +75,10 @@ impl AdaptiveArt {
         app_cache: &Path,
     ) -> Self {
         let sources: Vec<_> = chain.iter().map(|source| SourceStamp::read(source, cache)).collect();
-        let previous = previous.filter(|p| p.sources == sources);
+        let mut hasher = DefaultHasher::new();
+        sources.hash(&mut hasher);
+        let stamp = hasher.finish();
+        let previous = previous.filter(|p| p.stamp == stamp);
         // Only Original Aspect needs a measurement. Reuse an unchanged source
         // (including a failed measurement) while the mode is still Original.
         let original = if let Some(previous) = previous.filter(|p| p.original.is_some() || p.preference == preference) {
@@ -106,7 +95,7 @@ impl AdaptiveArt {
         };
         let fallback = AdaptiveCoverPreference::recommended(system);
         let box_area = adaptive_size::nominal_box_area(system);
-        Self { sources, original, preference, fallback, box_area }
+        Self { stamp, original, preference, fallback, box_area }
     }
 
     fn ratio(&self) -> f32 {
@@ -210,75 +199,48 @@ impl AdaptiveDimensions {
     }
 }
 
-impl FamilyChains {
-    /// Adds `game`'s own art (off the UI thread: it checks local files).
-    pub fn add(&mut self, ctx: &ArtContext<'_>, key: &SharedString, game: &CollectionGame, adaptive: bool) {
-        for (family, map, custom) in
-            [(CoverFamily::Square, &mut self.square, &mut self.custom_square), (CoverFamily::Wide, &mut self.wide, &mut self.custom_wide)]
-        {
-            let own = to_chain(&art::family_art(ctx, game, family));
-            if !own.is_empty() {
-                map.insert(key.clone(), own);
-            }
-            if adaptive {
-                if let Some(picture) = art::custom_family_art(ctx, game, family).and_then(|picture| to_chain(&[picture]).pop()) {
-                    custom.insert(key.clone(), picture);
-                }
-            }
+/// Only an explicit matching override precedes the original front.
+/// Provider family art is a fallback, never a substitute background.
+fn adaptive_sources(
+    preference: AdaptiveCoverPreference,
+    custom: Option<ImageRef>,
+    primary: Vec<ImageRef>,
+    square: Vec<ImageRef>,
+    wide: Vec<ImageRef>,
+) -> Vec<ImageRef> {
+    let (first, second) = if preference == AdaptiveCoverPreference::Landscape { (wide, square) } else { (square, wide) };
+    let mut chain = Vec::new();
+    for picture in custom.into_iter().chain(primary).chain(first).chain(second) {
+        if !chain.contains(&picture) {
+            chain.push(picture);
         }
     }
+    chain
+}
 
-    fn own(&self, family: CoverFamily, key: &str) -> &[ImageRef] {
-        let map = match family {
-            CoverFamily::Tall => return &[],
-            CoverFamily::Square => &self.square,
-            CoverFamily::Wide => &self.wide,
-        };
-        map.get(key).map_or(&[], Vec::as_slice)
-    }
+fn adaptive_chain(art: &ArtChains, key: &str, preference: AdaptiveCoverPreference) -> Vec<ImageRef> {
+    let Some((ctx, g)) = art.game(key) else { return Vec::new() };
+    let family = match preference {
+        AdaptiveCoverPreference::Square => Some(CoverFamily::Square),
+        AdaptiveCoverPreference::Landscape => Some(CoverFamily::Wide),
+        _ => None,
+    };
+    let custom = family.and_then(|f| art::custom_family_art(&ctx, g, f)).and_then(|item| to_chain(&[item]).pop());
+    adaptive_sources(
+        preference,
+        custom,
+        to_chain(&art::card_cover(&ctx, g)),
+        to_chain(&art::family_art(&ctx, g, CoverFamily::Square)),
+        to_chain(&art::family_art(&ctx, g, CoverFamily::Wide)),
+    )
+}
 
-    /// Adaptive views use the existing primary chain (custom cover, original
-    /// metadata box front, store covers) rather than asking a shape family
-    /// to replace box fronts with their background. An explicit matching
-    /// family override *set by the user* goes first. Already-kept provider
-    /// square and wide pictures are fallbacks behind the primary chain.
-    fn adaptive_chain(
-        &self,
-        key: &str,
-        covers: &HashMap<SharedString, Vec<ImageRef>>,
-        preference: AdaptiveCoverPreference,
-    ) -> Vec<ImageRef> {
-        let custom = match preference {
-            AdaptiveCoverPreference::Square => self.custom_square.get(key),
-            AdaptiveCoverPreference::Landscape => self.custom_wide.get(key),
-            _ => None,
-        };
-        let extras = if preference == AdaptiveCoverPreference::Landscape {
-            [CoverFamily::Wide, CoverFamily::Square]
-        } else {
-            [CoverFamily::Square, CoverFamily::Wide]
-        };
-        let mut chain = Vec::new();
-        for picture in
-            custom.into_iter().chain(covers.get(key).into_iter().flatten()).chain(self.own(extras[0], key)).chain(self.own(extras[1], key))
-        {
-            if !chain.contains(picture) {
-                chain.push(picture.clone());
-            }
+impl AdaptiveDimensions {
+    /// Measure on the loading thread only for the opt-in adaptive layout.
+    pub fn read(lib: &Library, art: &ArtChains, cache: &Path, app_cache: &Path, previous: &Self) -> Self {
+        if !lib.settings.adaptive_covers.enabled {
+            return Self::default();
         }
-        chain
-    }
-
-    /// Run exclusively off the UI thread, once per library load. An art
-    /// source with an unchanged path/version keeps its measured dimensions.
-    pub fn read_adaptive(
-        &mut self,
-        lib: &Library,
-        covers: &HashMap<SharedString, Vec<ImageRef>>,
-        cache: &Path,
-        app_cache: &Path,
-        previous: &AdaptiveDimensions,
-    ) {
         let mut headers = None;
         let dimensions = lib
             .games
@@ -287,40 +249,33 @@ impl FamilyChains {
                 let key: SharedString = game.key.clone().into();
                 let system = heronite_metadata::platforms::emulated_system_id(game);
                 let preference = lib.settings.adaptive_covers.preference(&key, system);
-                let chain = self.adaptive_chain(&key, covers, preference);
-                let art = AdaptiveArt::read(&chain, cache, previous.0.get(&key), preference, system, &mut headers, app_cache);
-                (key, art)
+                let chain = adaptive_chain(art, &key, preference);
+                let measured = AdaptiveArt::read(&chain, cache, previous.0.get(&key), preference, system, &mut headers, app_cache);
+                (key, measured)
             })
             .collect();
-        self.adaptive = AdaptiveDimensions(Arc::new(dimensions), previous.1.wrapping_add(1));
         if let Some(headers) = headers {
             headers.save();
         }
+        Self(Arc::new(dimensions), previous.1.wrapping_add(1))
     }
 
-    /// Preserve measurements that arrived while the off-thread library
-    /// load was running, but only for unchanged artwork/preference.
+    /// Preserve measurements received during the off-thread load, only
+    /// when the artwork and preference are still the same.
     pub fn keep_new_measurements(&mut self, current: &Self) {
-        for (key, art) in current.adaptive.0.iter() {
+        for (key, art) in current.0.iter() {
             let Some(known) = &art.original else { continue };
-            if self.adaptive.0.get(key).is_some_and(|next| next.sources == art.sources && next.preference == art.preference) {
-                self.adaptive.learn(key, known.clone());
+            if self.0.get(key).is_some_and(|next| next.stamp == art.stamp && next.preference == art.preference) {
+                self.learn(key, known.clone());
             }
         }
     }
 
-    /// The id prefixes of the games whose own art changed in `next`.
-    pub fn stale(&self, next: &FamilyChains) -> Vec<String> {
+    /// Also invalidate same-path replacements and changes of preference.
+    pub fn stale(&self, next: &Self) -> Vec<String> {
         let mut out = Vec::new();
-        for (prefix, now, then) in [("q", &self.square, &next.square), ("w", &self.wide, &next.wide)] {
-            for (key, chain) in now {
-                if then.get(key) != Some(chain) {
-                    out.push(format!("{prefix}:{key}:"));
-                }
-            }
-        }
-        for (key, art) in self.adaptive.0.iter() {
-            if next.adaptive.0.get(key).is_none_or(|next_art| next_art.sources != art.sources || next_art.preference != art.preference) {
+        for (key, art) in self.0.iter() {
+            if next.0.get(key).is_none_or(|a| a.stamp != art.stamp || a.preference != art.preference) {
                 out.push(format!("ac:{key}:"));
             }
         }
@@ -344,14 +299,14 @@ impl CollectionView {
     /// Changes when a measurement affects layout geometry, in particular
     /// when newly downloaded original art has a different shape.
     pub(super) fn adaptive_layout_revision(&self) -> u64 {
-        self.family_chains.adaptive.1
+        self.adaptive.1
     }
 
     /// The cover's width / height and optional physical box-area hint.
     /// When original dimensions are unknown, use the platform-shaped
     /// placeholder until the actual source loads.
     pub(super) fn adaptive_cover_geometry(&self, key: &str) -> (f32, Option<u32>) {
-        self.family_chains.adaptive.0.get(key).map_or((2. / 3., None), |art| (art.ratio(), art.box_area))
+        self.adaptive.0.get(key).map_or((2. / 3., None), |art| (art.ratio(), art.box_area))
     }
 
     /// Whole cover, independent of the fixed-family cache ids; even an
@@ -367,12 +322,12 @@ impl CollectionView {
     ) -> (FamilyPick, Option<Size<DevicePixels>>) {
         let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
         let id: SharedString = format!("ac:{key}:{pw}x{ph}").into();
-        let families = &self.family_chains;
-        let covers = &self.cover_chains;
-        let preference = families.adaptive.0.get(key).map_or(AdaptiveCoverPreference::Portrait, |art| art.preference);
-        let chain = || families.adaptive_chain(key, covers, preference);
+        let dimensions = &self.adaptive;
+        let art = &self.art;
+        let preference = dimensions.0.get(key).map_or(AdaptiveCoverPreference::Portrait, |art| art.preference);
+        let chain = || adaptive_chain(art, key, preference);
         let image = if preference == AdaptiveCoverPreference::OriginalAspect {
-            let known = families.adaptive.get(key).cloned();
+            let known = dimensions.get(key).cloned();
             self.images.get_or_request_original(&id, chain, pw, ph, priority, known)
         } else {
             self.images.get_or_request(&id, chain, pw, ph, heronite_images::Variant::Fit { ink: None }, priority)
@@ -384,7 +339,7 @@ impl CollectionView {
             // Use the same rounding as the Fit worker. An explicit preset's
             // slot ratio is not a measurement of the image inside it.
             None => self.images.evicted_adaptive_size(&id).or_else(|| {
-                let (_, (sw, sh)) = families.adaptive.get(key)?;
+                let (_, (sw, sh)) = dimensions.get(key)?;
                 let (w, h) = heronite_images::geometry::fit_size(*sw, *sh, pw, ph);
                 Some(size(DevicePixels(w as i32), DevicePixels(h as i32)))
             }),
@@ -397,13 +352,13 @@ impl CollectionView {
     /// The next layout pass can repack rows and navigation from them.
     pub(super) fn adaptive_art_loaded(&mut self, id: &str, original: OriginalSize) {
         let Some((key, _)) = id.strip_prefix("ac:").and_then(|s| s.rsplit_once(':')) else { return };
-        self.family_chains.adaptive.learn(key, original);
+        self.adaptive.learn(key, original);
     }
 
     /// Where the picture of `family` for `key` comes from (see [`Self::family_art`]).
     pub(super) fn family_origin(&self, key: &str, cover_key: &str, family: CoverFamily) -> CoverOrigin {
-        let has_stage = family == CoverFamily::Wide && self.stage_chains.get(key).is_some_and(|c| !c.is_empty());
-        art::family_origin(family, !self.family_chains.own(family, cover_key).is_empty(), has_stage)
+        let has_stage = family == CoverFamily::Wide && self.art.has_stage(key);
+        art::family_origin(family, self.art.has_family_own(family, cover_key), has_stage)
     }
 
     /// The picture of `family` for the game `key` at `pw`×`ph` physical px.
@@ -417,13 +372,9 @@ impl CollectionView {
         background: &str,
         whole: bool,
     ) -> FamilyPick {
-        let own = self.family_chains.own(family, cover_key);
-        let stage = match family {
-            CoverFamily::Wide => self.stage_chains.get(key).map_or(&[][..], Vec::as_slice),
-            _ => &[],
-        };
-        let tall = self.cover_chains.get(cover_key).map_or(&[][..], Vec::as_slice);
-        let id = match (art::family_origin(family, !own.is_empty(), !stage.is_empty()), family) {
+        let has_own = self.art.has_family_own(family, cover_key);
+        let has_stage = family == CoverFamily::Wide && self.art.has_stage(key);
+        let id = match (art::family_origin(family, has_own, has_stage), family) {
             (CoverOrigin::Own, CoverFamily::Square) => format!("q:{cover_key}:{pw}x{ph}"),
             (CoverOrigin::Own, CoverFamily::Wide) => format!("w:{cover_key}:{pw}x{ph}"),
             (CoverOrigin::Background, _) => format!("{background}:{key}:{pw}x{ph}"),
@@ -431,9 +382,22 @@ impl CollectionView {
         };
         let (variant, suffix) = super::whole_cover::variant(whole);
         let id: SharedString = format!("{id}{suffix}").into();
+        let art_chains = &self.art;
         let src = self
             .images
-            .get_or_request(&id, || art::pick_family(family, own, stage, tall).0, pw, ph, variant, priority)
+            .get_or_request(
+                &id,
+                || {
+                    let own = art_chains.family_own(family, cover_key);
+                    let stage = if family == CoverFamily::Wide { art_chains.stage(key) } else { Vec::new() };
+                    let tall = art_chains.cover(cover_key);
+                    art::pick_family(family, &own, &stage, &tall).0
+                },
+                pw,
+                ph,
+                variant,
+                priority,
+            )
             .map(ImageSource::Render);
         let failed = src.is_none() && self.images.is_failed(&id);
         FamilyPick { src, failed }
@@ -545,10 +509,7 @@ mod tests {
         let chain = [ImageRef::File(path.clone())];
         let old = read(&chain, dir.path(), None, Portrait);
         let original = read(&chain, dir.path(), Some(&old), OriginalAspect);
-        let family = |art| FamilyChains {
-            adaptive: AdaptiveDimensions(Arc::new([("key".into(), art)].into_iter().collect()), 0),
-            ..Default::default()
-        };
+        let family = |art| AdaptiveDimensions(Arc::new([("key".into(), art)].into_iter().collect()), 0);
         assert_eq!(family(old).stale(&family(original.clone())), vec!["ac:key:"]);
 
         let mut replaced = png(1000, 800);
@@ -561,33 +522,21 @@ mod tests {
 
     #[test]
     fn primary_box_front_remains_ahead_of_optional_families() {
-        let key: SharedString = "sideload_game".into();
         let primary = ImageRef::Url("https://example.invalid/original-box-front.png".into());
         let square = ImageRef::Url("https://example.invalid/square.png".into());
         let wide = ImageRef::Url("https://example.invalid/wide.png".into());
-        let families = FamilyChains {
-            square: [(key.clone(), vec![square.clone()])].into_iter().collect(),
-            wide: [(key.clone(), vec![primary.clone(), wide.clone()])].into_iter().collect(),
-            ..Default::default()
-        };
-        let covers = [(key.clone(), vec![primary.clone()])].into_iter().collect();
-        assert_eq!(families.adaptive_chain(&key, &covers, OriginalAspect), vec![primary.clone(), square.clone(), wide.clone()]);
-        assert_eq!(families.adaptive_chain(&key, &covers, Landscape), vec![primary, wide, square]);
+        let chain = |p| adaptive_sources(p, None, vec![primary.clone()], vec![square.clone()], vec![primary.clone(), wide.clone()]);
+        assert_eq!(chain(OriginalAspect), vec![primary.clone(), square.clone(), wide.clone()]);
+        assert_eq!(chain(Landscape), vec![primary, wide, square]);
     }
 
     #[test]
     fn explicit_matching_custom_family_art_wins_but_original_still_uses_primary() {
-        let key: SharedString = "sideload_game".into();
         let primary = ImageRef::File("original.png".into());
         let custom = ImageRef::File("custom-square.png".into());
         let square = ImageRef::File("provider-square.png".into());
-        let families = FamilyChains {
-            custom_square: [(key.clone(), custom.clone())].into_iter().collect(),
-            square: [(key.clone(), vec![custom.clone(), square.clone()])].into_iter().collect(),
-            ..Default::default()
-        };
-        let covers = [(key.clone(), vec![primary.clone()])].into_iter().collect();
-        assert_eq!(families.adaptive_chain(&key, &covers, Square), vec![custom.clone(), primary.clone(), square.clone()]);
-        assert_eq!(families.adaptive_chain(&key, &covers, OriginalAspect), vec![primary, custom, square]);
+        let chain = |p, first| adaptive_sources(p, first, vec![primary.clone()], vec![custom.clone(), square.clone()], vec![]);
+        assert_eq!(chain(Square, Some(custom.clone())), vec![custom.clone(), primary.clone(), square.clone()]);
+        assert_eq!(chain(OriginalAspect, None), vec![primary, custom, square]);
     }
 }

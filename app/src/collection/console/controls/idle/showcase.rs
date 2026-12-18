@@ -20,7 +20,7 @@ pub(super) struct Showcase {
 
 impl Showcase {
     pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<String>) -> Self {
-        let genre = game.and_then(|g| first_label(&g.details.genres));
+        let genre = game.and_then(|g| first_label(g.genres()));
         Self { title, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()), logo: None }
     }
 
@@ -102,7 +102,7 @@ fn clock_text(text: String) -> Div {
     label.child(text)
 }
 
-fn first_label<'a>(values: impl IntoIterator<Item = &'a String>) -> Option<&'a str> {
+fn first_label<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     values.into_iter().map(|s| s.trim()).find(|s| !s.is_empty())
 }
 
@@ -135,8 +135,8 @@ fn showcase_facts(system: Option<&str>, genre: Option<&str>) -> Option<Div> {
 mod tests {
     #[test]
     fn showcase_skips_empty_metadata() {
-        assert_eq!(super::first_label(&["  ".into(), " Arcade ".into(), "PC".into()]), Some("Arcade"));
-        assert_eq!(super::first_label(&[" ".into()]), None);
+        assert_eq!(super::first_label(["  ", " Arcade ", "PC"]), Some("Arcade"));
+        assert_eq!(super::first_label([" "]), None);
         assert!(super::showcase_facts(None, None).is_none());
     }
 }
