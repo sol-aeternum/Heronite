@@ -319,18 +319,17 @@ pub struct ClockParts {
 impl ClockParts {
     pub fn at(now: chrono::DateTime<chrono::Local>) -> Option<Self> {
         let t = theme();
-        Self::format(now.naive_local(), t.interface.clock, t.interface.date)
+        Self::format(now.naive_local(), t.interface.clock, t.interface.date, heronite_i18n::clock_24h())
     }
 
-    fn format(now: chrono::NaiveDateTime, clock: Clock, date: bool) -> Option<Self> {
-        let format = match clock {
-            Clock::Off => return None,
-            Clock::H24 => "%H:%M",
-            Clock::H12 => "%-I:%M",
-        };
+    fn format(now: chrono::NaiveDateTime, clock: Clock, date: bool, h24: bool) -> Option<Self> {
+        if clock == Clock::Off {
+            return None;
+        }
+        let format = if h24 { "%H:%M" } else { "%-I:%M" };
         Some(Self {
             time: now.format(format).to_string(),
-            period: (clock == Clock::H12).then(|| now.format("%p").to_string()),
+            period: (!h24).then(|| now.format("%p").to_string()),
             date: date.then(|| now.format("%d/%m").to_string()),
         })
     }
@@ -358,18 +357,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stacked_clock_keeps_the_console_format_and_switches() {
+    fn stacked_and_inline_clocks_share_the_general_time_format_and_theme_switches() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
-        let at = |hour, clock, date| ClockParts::format(day.and_hms_opt(hour, 4, 0).unwrap(), clock, date);
-        assert!(at(21, Clock::Off, true).is_none());
-        let plain = at(7, Clock::H24, false).unwrap();
+        let at = |hour, h24, date| ClockParts::format(day.and_hms_opt(hour, 4, 0).unwrap(), Clock::On, date, h24);
+        assert!(ClockParts::format(day.and_hms_opt(21, 4, 0).unwrap(), Clock::Off, true, false).is_none());
+        let plain = at(7, true, false).unwrap();
         assert!(plain.date.is_none() && plain.period.is_none());
         assert_eq!(plain.inline(), "07:04");
-        assert_eq!(at(21, Clock::H24, true).unwrap().inline(), "07/09  21:04");
-        let evening = at(21, Clock::H12, true).unwrap();
+        assert_eq!(at(21, true, true).unwrap().inline(), "07/09  21:04");
+        let evening = at(21, false, true).unwrap();
         assert_eq!((evening.time.as_str(), evening.period.as_deref(), evening.date.as_deref()), ("9:04", Some("PM"), Some("07/09")));
         assert_eq!(evening.inline(), "07/09  9:04 PM");
-        assert_eq!(at(0, Clock::H12, false).unwrap().inline(), "12:04 AM");
-        assert_eq!(at(12, Clock::H12, false).unwrap().inline(), "12:04 PM");
+        assert_eq!(at(0, false, false).unwrap().inline(), "12:04 AM");
+        assert_eq!(at(12, false, false).unwrap().inline(), "12:04 PM");
     }
 }

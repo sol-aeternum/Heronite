@@ -252,9 +252,11 @@ fn local_target(game: &CollectionGame) -> Option<LocalTarget> {
     Some(LocalTarget { app_name: game.app_name.clone(), folders, launcher_prefix, steam_app_id, pin: None })
 }
 
-/// The order the sets of a game are shown in: the order of its targets.
+/// The order the sets of a game are shown in: the order of its targets, then
+/// what an extension imported, always last, so any source of the game's own
+/// that has achievements is shown in its place.
 pub fn order_of(targets: &[SourceTarget]) -> Vec<Source> {
-    targets.iter().map(SourceTarget::source).collect()
+    targets.iter().map(SourceTarget::source).chain([Source::Extension]).collect()
 }
 
 /// The orders for repairing old index entries without refreshing their
@@ -298,12 +300,12 @@ mod tests {
         );
 
         // A two-letter title alone must not add an unrelated Steam achievement set.
-        assert!(library_orders(&paths).unwrap()["sideload_pc"].is_empty());
+        assert_eq!(library_orders(&paths).unwrap()["sideload_pc"], [Source::Extension]);
         write(paths.metadata(), serde_json::json!({"games":{"sideload:pc":{"appName":"pc","runner":"sideload","steamAppId":"1"}}}));
 
         let order = library_orders(&paths).unwrap();
-        assert_eq!(order["sideload_rom"], [Source::Rpcs3, Source::RetroAchievements]);
-        assert_eq!(order["sideload_pc"], [Source::Steam]);
+        assert_eq!(order["sideload_rom"], [Source::Rpcs3, Source::RetroAchievements, Source::Extension]);
+        assert_eq!(order["sideload_pc"], [Source::Steam, Source::Extension]);
         assert!(!order.contains_key("sideload_missing"));
         assert!(!app.achievement_prefs().exists());
 
@@ -311,8 +313,8 @@ mod tests {
         // decide which set the index will show.
         crate::prefs::write(&app, &Prefs { emulator_trophies: false, game_files: true, ..Prefs::default() }).unwrap();
         let order = library_orders(&paths).unwrap();
-        assert_eq!(order["sideload_rom"], [Source::RetroAchievements]);
-        assert_eq!(order["sideload_pc"], [Source::Local, Source::Steam]);
+        assert_eq!(order["sideload_rom"], [Source::RetroAchievements, Source::Extension]);
+        assert_eq!(order["sideload_pc"], [Source::Local, Source::Steam, Source::Extension]);
     }
 
     #[test]

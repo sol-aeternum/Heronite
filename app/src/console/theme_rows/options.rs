@@ -1,5 +1,5 @@
 use super::*;
-use heronite_data::console_theme::{CarouselStyle, HintStyle, IdleLayout};
+use heronite_data::console_theme::{CarouselStyle, HintStyle, IdleGames, IdleLayout};
 
 pub(super) enum Kind {
     Toggle {
@@ -116,6 +116,26 @@ macro_rules! colour {
 
 pub(super) const SHELF_LAYOUTS: &[Layout] = &[Layout::Shelves, Layout::Cinema, Layout::Spotlight, Layout::Xbox];
 pub(super) const LIMITS: [u32; 4] = [10, 20, 40, 0];
+/// The screen saver's waits offered, minutes (within `IDLE_MINUTES`).
+const IDLE_WAITS: [(u16, &str); 9] = [
+    (1, "1 min"),
+    (2, "2 min"),
+    (3, "3 min"),
+    (5, "5 min"),
+    (10, "10 min"),
+    (15, "15 min"),
+    (20, "20 min"),
+    (30, "30 min"),
+    (60, "60 min"),
+];
+/// The slideshow's times per picture offered, seconds (within `IDLE_SLIDE_SECS`).
+const IDLE_SLIDES: [(u16, &str); 8] =
+    [(5, "5 s"), (10, "10 s"), (15, "15 s"), (20, "20 s"), (30, "30 s"), (45, "45 s"), (60, "60 s"), (120, "120 s")];
+
+/// The first of `offered` at least `v` (a time typed into the file shows as the next one offered).
+fn at_least(offered: &[(u16, &str)], v: u16) -> usize {
+    offered.iter().position(|(o, _)| *o >= v).unwrap_or(offered.len() - 1)
+}
 
 pub(super) static OPTS: &[Opt] = &[
     tgl!(
@@ -474,6 +494,16 @@ pub(super) static OPTS: &[Opt] = &[
         theme.layouts.carousel_style
     ),
     tgl!("layouts.xbox_groups", Layouts, n_!("Series X: groups under the tiles"), "", &[Layout::Xbox], theme.layouts.xbox_groups),
+    sel!(
+        "layouts.dashboard.art",
+        Layouts,
+        n_!("Dashboard: pictures"),
+        n_!("Covers give the tiles their shape."),
+        &[Layout::Dashboard],
+        DashboardArt,
+        dashboard_art_name,
+        theme.layouts.dashboard.art
+    ),
     tgl!("layouts.dashboard.week", Layouts, n_!("Dashboard: this week"), "", &[Layout::Dashboard], theme.layouts.dashboard.week),
     tgl!("layouts.dashboard.downloads", Layouts, n_!("Dashboard: downloads"), "", &[Layout::Dashboard], theme.layouts.dashboard.downloads),
     tgl!(
@@ -525,8 +555,42 @@ pub(super) static OPTS: &[Opt] = &[
             set: |p, i| p.console_button = ConsoleButton::CHOICES[i],
         },
     },
-    sel!("startup.idle", Startup, n_!("After 5 minutes without input"), "", &[], Idle, idle_name, idle),
+    sel!(
+        "startup.idle",
+        Startup,
+        n_!("Screen saver"),
+        n_!("When nothing is pressed for a while. The slideshow keeps OLED screens from showing the same picture for hours."),
+        &[],
+        Idle,
+        idle_name,
+        idle
+    ),
+    Opt {
+        id: "startup.idle_after",
+        card: Card::Startup,
+        label: n_!("Start after"),
+        desc: "",
+        on: &[],
+        kind: Kind::Choice {
+            names: || IDLE_WAITS.iter().map(|(_, name)| *name).collect(),
+            get: |p| at_least(&IDLE_WAITS, p.idle_minutes),
+            set: |p, i| p.idle_minutes = IDLE_WAITS[i].0,
+        },
+    },
     sel!("startup.idle_layout", Startup, n_!("Slideshow layout"), "", &[], IdleLayout, idle_layout_name, idle_layout),
+    sel!("startup.idle_games", Startup, n_!("Games in the slideshow"), "", &[], IdleGames, idle_games_name, idle_games),
+    Opt {
+        id: "startup.idle_slide",
+        card: Card::Startup,
+        label: n_!("Time per picture"),
+        desc: "",
+        on: &[],
+        kind: Kind::Choice {
+            names: || IDLE_SLIDES.iter().map(|(_, name)| *name).collect(),
+            get: |p| at_least(&IDLE_SLIDES, p.idle_slide_secs),
+            set: |p, i| p.idle_slide_secs = IDLE_SLIDES[i].0,
+        },
+    },
 ];
 
 pub(super) fn opt(id: &str) -> Option<&'static Opt> {

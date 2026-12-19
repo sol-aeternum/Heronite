@@ -40,12 +40,12 @@ fn toggles_choices_and_numbers_write_the_theme() {
     let mut p = ConsolePrefs::default();
     assert!(change(&mut p, "nav.wrap", Value::Toggle(true)));
     assert!(p.theme.nav.wrap);
-    assert!(change(&mut p, "interface.clock", choice(2)));
+    assert!(change(&mut p, "interface.clock", choice(1)));
     assert_eq!(p.theme.interface.clock, heronite_data::console_theme::Clock::Off);
     let n = Value::Number { value: 200, min: 80, max: 140, step: 5, suffix: "%" };
     assert!(change(&mut p, "interface.scale", n));
     assert_eq!(p.theme.interface.scale, 140, "clamped");
-    assert!(!change(&mut p, "interface.clock", choice(2)), "same value changes nothing");
+    assert!(!change(&mut p, "interface.clock", choice(1)), "same value changes nothing");
     assert!(!change(&mut p, "interface.clock", choice(99)), "out of range is ignored");
 }
 
@@ -127,8 +127,12 @@ fn layout_options_wait_for_a_tab_that_uses_them() {
     assert!(change(&mut p, "layouts.grid_panel_art", choice(1)));
     assert_eq!(p.theme.layouts.grid_panel_art, GridPanelArt::Wide);
     assert!(!row(&p, "layouts.dashboard.week").enabled);
+    assert!(!row(&p, "layouts.dashboard.art").enabled);
     change(&mut p, "tab.0.layout", choice(3));
     assert!(row(&p, "layouts.dashboard.week").enabled);
+    assert!(row(&p, "layouts.dashboard.art").enabled);
+    assert!(change(&mut p, "layouts.dashboard.art", choice(1)));
+    assert_eq!(p.theme.layouts.dashboard.art, heronite_data::console_theme::DashboardArt::Square);
     assert!(applies("layouts.dashboard.week", &p.theme));
     assert!(!applies("layouts.carousel_reflect", &p.theme));
     assert!(applies("nav.wrap", &p.theme));
@@ -220,6 +224,26 @@ fn an_installed_theme_is_listed_and_picked_by_its_package_key() {
     let gone = Data { installed: Vec::new(), ..data.clone() };
     p.based_on = "package:night-shelf".into();
     assert!(is_edited(&p, &gone));
+}
+
+#[test]
+fn the_screen_saver_options_wait_for_the_screen_saver() {
+    use heronite_data::console_theme::IdleGames;
+    let mut p = ConsolePrefs::default();
+    let row = |p: &ConsolePrefs, id: &str| rows_of(p, Card::Startup).into_iter().find(|r| r.id.as_ref() == id).unwrap();
+    assert!(!row(&p, "startup.idle_after").enabled && !row(&p, "startup.idle_slide").enabled, "off");
+    assert!(change(&mut p, "startup.idle", choice(2)));
+    assert!(row(&p, "startup.idle_after").enabled, "dim waits too");
+    assert!(!row(&p, "startup.idle_games").enabled && !row(&p, "startup.idle_slide").enabled, "dimming shows no pictures");
+    assert!(change(&mut p, "startup.idle", choice(1)));
+    assert!(row(&p, "startup.idle_games").enabled && row(&p, "startup.idle_slide").enabled);
+    assert!(change(&mut p, "startup.idle_after", choice(0)));
+    assert!(change(&mut p, "startup.idle_games", choice(1)));
+    assert!(change(&mut p, "startup.idle_slide", choice(7)));
+    assert_eq!((p.idle_minutes, p.idle_games, p.idle_slide_secs), (1, IdleGames::Installed, 120));
+    // A time written by hand shows as the next one offered.
+    p.idle_minutes = 7;
+    assert!(matches!(row(&p, "startup.idle_after").value, Value::Choice { index: 4, .. }));
 }
 
 #[test]

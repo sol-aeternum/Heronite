@@ -1,30 +1,33 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use heronite_data::console_theme::{Idle as IdleMode, IdleLayout};
+use heronite_data::console_theme::{Idle as IdleMode, IdleGames, IdleLayout};
 use heronite_images::Variant;
 
 use super::super::super::CollectionView;
 use super::super::backdrop::{backdrop_id, backdrop_size};
 use crate::console::kit::{self, u};
-use crate::console::{look, motion};
+use crate::console::{look, motion, themes};
 use crate::theme;
 
 mod showcase;
 use showcase::Showcase;
 
-/// Quiet time before the idle screen shows.
-pub(super) const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
-const SLIDE_SECS: u64 = 14;
-const SLIDE_FPS: f32 = 60.;
+/// The zoom moves a few pixels a second (under half a pixel a frame at 15):
+/// as smooth as at 60, for a quarter of the work over the hours a screen
+/// saver can stay up.
+const SLIDE_FPS: f32 = 15.;
 const MAX_SLIDES: usize = 60;
 
 pub(super) struct Idle {
     mode: IdleMode,
     layout: IdleLayout,
     slides: Slides,
+    slide: Duration,
     _timer: Option<Task<()>>,
 }
 
@@ -33,6 +36,9 @@ struct Slides {
     /// A shuffled queue. The requested game can still be loading.
     order: Vec<SharedString>,
     at: usize,
+    /// A turn advances even with a single picture. Only a ready picture
+    /// takes the new corner, so a delayed load cannot move the old clock.
+    turn: usize,
     cur: Option<Slide>,
     prev: Option<Slide>,
 }
@@ -42,6 +48,10 @@ struct Slide {
     key: SharedString,
     title: SharedString,
     image: Arc<RenderImage>,
+    turn: usize,
+    /// The outgoing picture freezes at its last drawn scale, not the
+    /// unzoomed size, when the next picture starts fading over it.
+    zoom: Rc<Cell<f32>>,
     // Moves into prev with the picture. Never reload the outgoing caption.
     showcase: Option<Showcase>,
 }
@@ -56,6 +66,7 @@ impl Slides {
     fn advance(&mut self) {
         if !self.order.is_empty() {
             self.at = (self.at + 1) % self.order.len();
+            self.turn = self.turn.wrapping_add(1);
         }
     }
 
@@ -97,9 +108,17 @@ impl Slides {
                     if let Some(current) = self.cur.as_mut().filter(|s| s.key == *key) {
                         // A new texture for the same game (e.g. after a resize).
                         current.image = image;
+                        current.turn = self.turn;
                     } else {
                         self.prev = self.cur.take();
-                        self.cur = Some(Slide { key: key.clone(), title: title(key), image, showcase: None });
+                        self.cur = Some(Slide {
+                            key: key.clone(),
+                            title: title(key),
+                            image,
+                            turn: self.turn,
+                            zoom: Rc::default(),
+                            showcase: None,
+                        });
                     }
                     return;
                 }
@@ -116,6 +135,17 @@ fn caption<T: Default>(previous: Option<T>, current: T, opacity: f32) -> T {
         previous.unwrap_or_default()
     } else {
         current
+    }
+}
+
+/// The corner of the clock on turn `turns`, `(top, right)`: it goes round
+/// the screen, so nothing stays lit in one place on an OLED screen.
+fn clock_corner(turns: usize) -> (bool, bool) {
+    match turns % 4 {
+        0 => (false, false),
+        1 => (true, true),
+        2 => (false, true),
+        _ => (true, false),
     }
 }
 
@@ -141,10 +171,8 @@ impl CollectionView {
         if mode == IdleMode::Off || self.console.controls.idle.is_some() {
             return;
         }
-        let mut keys = self.art.stage_keys();
-        keys.sort();
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
-        let order = if mode == IdleMode::Attract { shuffled(keys, seed) } else { Vec::new() };
+        let (games, slide) = themes::read(&self.app_paths, |p| (p.idle_games, p.idle_slide()));
+        let order = if mode == IdleMode::Attract { self.idle_order(games) } else { Vec::new() };
         let mode = if order.is_empty() { IdleMode::Dim } else { mode };
         let timer = cx.spawn(async move |this, cx| {
             // Dim has nothing to advance.
@@ -152,14 +180,14 @@ impl CollectionView {
                 return;
             }
             loop {
-                cx.background_executor().timer(Duration::from_secs(SLIDE_SECS)).await;
+                cx.background_executor().timer(slide).await;
                 if this.update(cx, |this, cx| this.next_slide(cx)).is_err() {
                     break;
                 }
             }
         });
         let slides = Slides { order, ..Default::default() };
-        self.console.controls.idle = Some(Idle { mode, layout, slides, _timer: Some(timer) });
+        self.console.controls.idle = Some(Idle { mode, layout, slides, slide, _timer: Some(timer) });
         cx.notify();
     }
 
@@ -171,6 +199,19 @@ impl CollectionView {
         self.images.keep_physical_preload(None, None);
         cx.notify();
         true
+    }
+
+    /// The games of `games` that have art, shuffled.
+    fn idle_order(&self, games: IdleGames) -> Vec<SharedString> {
+        let mut keys: Vec<SharedString> = self
+            .console_games(games.as_str())
+            .iter()
+            .map(|g| SharedString::from(g.key.clone()))
+            .filter(|k| self.art.has_stage(k))
+            .collect();
+        keys.sort();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
+        shuffled(keys, seed)
     }
 
     fn next_slide(&mut self, cx: &mut Context<Self>) {
@@ -234,12 +275,8 @@ impl CollectionView {
             .inset_0()
             .occlude()
             .bg(theme::black_a(if mode == IdleMode::Dim { 0.92 } else { 1. }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.wake_idle(cx);
-                }),
-            );
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.console_pointer_used(cx)))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| this.console_pointer_moved(e.position, cx)));
         let layer = match mode {
             IdleMode::Attract => layer.child(Self::slide(idle, window)),
             _ => layer,
@@ -247,45 +284,59 @@ impl CollectionView {
         Some(motion::fade_in("console-idle", layer, 1400))
     }
 
-    /// One animation drives both the image and its caption. The clock stays put.
+    /// One fade drives both the image and its caption. Only Classic changes corners.
     fn slide(idle: &Idle, window: &Window) -> AnyElement {
         let slides = &idle.slides;
-        let Some(Slide { key, title, image, showcase }) = slides.cur.clone() else {
+        let slide = idle.slide;
+        let Some(Slide { key, title, image, turn, zoom, showcase }) = slides.cur.clone() else {
             return match idle.layout {
-                IdleLayout::Classic => Self::idle_clock(SharedString::default()).into_any_element(),
+                IdleLayout::Classic => Self::idle_clock(SharedString::default(), 0).into_any_element(),
                 IdleLayout::Showcase => Showcase::default().into_any_element(),
             };
         };
         let size = crate::ui::content_size(window);
         let (w, h) = (f32::from(size.width), f32::from(size.height));
-        let still = move |i: Arc<RenderImage>| {
-            img(ImageSource::Render(i)).absolute().left(px(0.)).top(px(0.)).w(px(w)).h(px(h)).object_fit(ObjectFit::Cover)
+        let picture = move |i: Arc<RenderImage>, t: f32| {
+            img(ImageSource::Render(i))
+                .absolute()
+                .object_fit(ObjectFit::Cover)
+                .left(px(-w * 0.03 * t))
+                .top(px(-h * 0.03 * t))
+                .w(px(w * (1. + 0.06 * t)))
+                .h(px(h * (1. + 0.06 * t)))
         };
         let drift = move |i: Arc<RenderImage>, tag: SharedString| -> AnyElement {
-            if !motion::on() {
-                return still(i).into_any_element();
+            if !motion::on() || motion::reduced() {
+                return picture(i, 0.).into_any_element();
             }
             // Grows 6% over the slide, from the centre.
-            let pic = img(ImageSource::Render(i)).absolute().object_fit(ObjectFit::Cover);
-            pic.with_animation(tag, Animation::new(Duration::from_secs(SLIDE_SECS + 2)).with_max_fps(SLIDE_FPS), move |el, t| {
-                el.left(px(-w * 0.03 * t)).top(px(-h * 0.03 * t)).w(px(w * (1. + 0.06 * t))).h(px(h * (1. + 0.06 * t)))
-            })
-            .into_any_element()
+            let scale = zoom.clone();
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(tag, Animation::new(slide + Duration::from_secs(2)).with_max_fps(SLIDE_FPS), move |el, t| {
+                    scale.set(t);
+                    el.child(picture(i.clone(), t))
+                })
+                .into_any_element()
         };
-        let previous = slides.prev.as_ref().map(|s| s.title.clone());
+        let previous = slides.prev.as_ref().map(|s| (s.title.clone(), s.turn));
         let previous_showcase = slides.prev.as_ref().and_then(|s| s.showcase.clone());
-        let base = div().absolute().inset_0().overflow_hidden().children(slides.prev.as_ref().map(|s| still(s.image.clone())));
+        let base =
+            div().absolute().inset_0().overflow_hidden().children(slides.prev.as_ref().map(|s| picture(s.image.clone(), s.zoom.get())));
         let tag = SharedString::from(format!("idle-slide-{key}"));
         let draw = move |layer: Div, opacity: f32| {
             let foreground = div().absolute().inset_0().child(drift(image.clone(), tag.clone()));
+            let (label, shown) = caption(previous.clone(), (title.clone(), turn), opacity);
+            let top = showcase.is_none() && clock_corner(shown).0;
             let layer = layer.child(foreground.opacity(opacity)).child(div().absolute().inset_0().bg(linear_gradient(
-                0.,
+                if top { 180. } else { 0. },
                 linear_color_stop(theme::black_a(0.8), 0.),
                 linear_color_stop(theme::black_a(0.), 0.5),
             )));
             match &showcase {
                 Some(current) => layer.child(caption(previous_showcase.clone(), current.clone(), opacity)),
-                None => layer.child(Self::idle_clock(caption(previous.clone(), title.clone(), opacity))),
+                None => layer.child(Self::idle_clock(label, shown)),
             }
         };
         if !motion::on() {
@@ -295,15 +346,14 @@ impl CollectionView {
         base.with_animation(SharedString::from(format!("idle-fade-{key}")), fade, draw).into_any_element()
     }
 
-    /// The clock (as the theme sets it) and the game shown, bottom left.
-    fn idle_clock(title: SharedString) -> Div {
-        div()
-            .absolute()
-            .left(u(64.))
-            .bottom(u(56.))
-            .flex()
-            .flex_col()
-            .gap(u(4.))
+    /// The clock (as the theme sets it) and the game on screen, in the
+    /// corner of its turn ([`clock_corner`]).
+    fn idle_clock(title: SharedString, shown: usize) -> Div {
+        let (top, right) = clock_corner(shown);
+        let block = div().absolute().flex().flex_col().gap(u(4.)).when(right, |d| d.items_end());
+        let block = if top { block.top(u(56.)) } else { block.bottom(u(56.)) };
+        let block = if right { block.right(u(64.)) } else { block.left(u(64.)) };
+        block
             .child(
                 div()
                     .font_family(kit::heading_font())
@@ -324,7 +374,7 @@ impl CollectionView {
 #[cfg(test)]
 mod tests {
     // Explicit imports: `use super::*` would bring in gpui's `test` macro and shadow `#[test]`.
-    use super::{caption, Art, Slides, MAX_SLIDES};
+    use super::{caption, clock_corner, shuffled, Art, Slides, MAX_SLIDES};
     use gpui_kit::{RenderImage, SharedString};
     use std::sync::Arc;
 
@@ -478,6 +528,48 @@ mod tests {
         assert_eq!(s.next_showcase_key(|_| true), None);
         s.advance();
         s.resolve(|_| panic!("retries an exhausted round"), title);
+    }
+
+    #[test]
+    fn classic_moves_with_the_committed_picture_even_for_one_game() {
+        let mut s = Slides { order: keys(1), ..Default::default() };
+        let image = pic();
+        s.resolve(|_| Art::Ready(image.clone()), title);
+        for (turn, corner) in [(false, false), (true, true), (false, true), (true, false), (false, false)].into_iter().enumerate() {
+            let current = s.cur.as_ref().unwrap();
+            assert_eq!(clock_corner(current.turn), corner);
+            assert!(s.prev.is_none() && Arc::ptr_eq(&current.image, &image));
+            s.advance();
+            s.resolve(|_| Art::Loading, title);
+            assert_eq!(s.cur.as_ref().unwrap().turn, turn, "hold the old corner until ready");
+            s.resolve(|_| Art::Ready(image.clone()), title);
+        }
+    }
+
+    #[test]
+    fn outgoing_zoom_and_caption_stay_together_until_the_new_picture_dominates() {
+        let mut s = Slides { order: keys(2), ..Default::default() };
+        s.resolve(|_| Art::Ready(pic()), title);
+        let drawn = s.cur.clone().unwrap();
+        drawn.zoom.set(0.87);
+        s.advance();
+        s.resolve(|_| Art::Ready(pic()), title);
+        let old = s.prev.as_ref().unwrap();
+        let new = s.cur.as_ref().unwrap();
+        assert_eq!((old.zoom.get(), new.zoom.get()), (0.87, 0.));
+        let at = |opacity| caption(Some((old.title.clone(), old.turn)), (new.title.clone(), new.turn), opacity);
+        assert_eq!(at(0.49), (drawn.title, 0));
+        assert_eq!(at(0.5), (new.title.clone(), 1));
+    }
+
+    #[test]
+    fn a_large_library_shuffles_a_bounded_unique_round() {
+        let games = keys(10_000);
+        let round = shuffled(games.clone(), 42);
+        assert_eq!(round.len(), MAX_SLIDES);
+        assert_eq!(round.iter().collect::<std::collections::HashSet<_>>().len(), MAX_SLIDES);
+        assert_ne!(round, shuffled(games, 44));
+        assert!(shuffled(Vec::new(), 0).is_empty());
     }
 
     fn keys(n: usize) -> Vec<SharedString> {

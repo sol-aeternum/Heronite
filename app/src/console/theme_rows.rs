@@ -16,9 +16,9 @@ use gpui_kit::SharedString;
 use heronite_data::categories::{Categories, UNCATEGORIZED};
 use heronite_data::console_theme::{
     parse_hex, presets, slug, AButton, AutoConsole, BackgroundMotion, BackgroundSource, Badges, Clock, ConfirmButton, ConsoleButton,
-    ConsoleFont, ConsolePrefs, ConsoleTheme, Corners, FactStyle, FocusStyle, GamePage, Glyphs, GridPanel, GridPanelArt, Headings,
-    HeroAlign, HeroTitle, Hints, Idle, LaunchScreen, LaunchShade, Layout, MenuStyle, Motion, OpenIn, ShelfSpec, Side, Size3, SoundStyle,
-    SpotActions, StartOn, TabBar, TabSpec, TileShape, TileSize, TileTitles, WheelItems, MAX_TABS, MENU_LOCKED,
+    ConsoleFont, ConsolePrefs, ConsoleTheme, Corners, DashboardArt, FactStyle, FocusStyle, GamePage, Glyphs, GridPanel, GridPanelArt,
+    Headings, HeroAlign, HeroTitle, Hints, Idle, LaunchScreen, LaunchShade, Layout, MenuStyle, Motion, OpenIn, ShelfSpec, Side, Size3,
+    SoundStyle, SpotActions, StartOn, TabBar, TabSpec, TileShape, TileSize, TileTitles, WheelItems, MAX_TABS, MENU_LOCKED,
 };
 use heronite_data::smart_groups::SmartGroups;
 use heronite_data::{CollectionGame, Library};
@@ -245,6 +245,13 @@ fn opt_row(o: &Opt, cx: &Ctx) -> Row {
     }
     if o.id == "layouts.grid_panel_art" {
         row = row.enabled(p.theme.layouts.grid_panel == GridPanel::Right);
+    }
+    if o.id == "startup.idle_after" {
+        row = row.enabled(p.idle != Idle::Off);
+    }
+    // Dimming shows no pictures.
+    if matches!(o.id, "startup.idle_games" | "startup.idle_slide") {
+        row = row.enabled(p.idle == Idle::Attract);
     }
     if !applies(o.id, &p.theme) {
         row = row.enabled(false).desc(tr!("No tab uses a layout this applies to."));

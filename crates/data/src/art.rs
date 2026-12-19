@@ -121,7 +121,30 @@ fn gamedb_original_fallback(game: &CollectionGame, field: &str, url: Option<&str
     Some(format!("{CDN}t_{variant}/{id}.jpg"))
 }
 
-/// Card / Focus cover chain (`collectionCoverSources`), in order:
+/// The key of a store game's overlay entry (`local_library/library.json`) that
+/// keeps the cover its extension's server gives: `url`, the `auth` secret's
+/// name, and `file` once Heronite fetched it.
+pub const EXT_COVER_KEY: &str = "extCover";
+
+/// The cover a store extension's server gave `game`, when Heronite fetched it
+/// and it is still the game's own (`art_square`: the user did not choose another).
+fn store_cover(game: &CollectionGame) -> Option<&str> {
+    let file = game.meta.as_deref()?.extra.get(EXT_COVER_KEY)?.get("file")?.as_str()?;
+    (game.game.art_square.as_deref() == Some(file)).then_some(file)
+}
+
+/// Whether the metadata's cover was chosen by hand (typed, or its field locked).
+fn cover_by_hand(game: &CollectionGame) -> bool {
+    game.metadata.as_deref().is_some_and(|m| {
+        m.field_sources.get("cover").is_some_and(|s| s == "manual")
+            || m.extra.get("lockedFields").and_then(|v| v.as_array()).is_some_and(|l| l.iter().any(|f| f.as_str() == Some("cover")))
+    })
+}
+
+/// Card / Focus cover chain (`collectionCoverSources`), in order: the cover
+/// set by hand (`art.json`), the metadata's, the store's... A cover a store
+/// extension's server gave ([`EXT_COVER_KEY`]) goes before a fetched metadata
+/// cover, never before one chosen by hand.
 pub fn card_cover(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
     let info = &game.game;
     let steam_cover = game.steam_app_id.as_deref().map(steam_library_cover);
@@ -138,8 +161,13 @@ pub fn card_cover(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> 
     let store_header = game.metadata.as_deref().and_then(|m| m.extra.get("headerUrl")).and_then(|v| v.as_str());
     let cover = game.metadata.as_deref().and_then(|m| m.cover_url.as_deref());
     let fallback = gamedb_original_fallback(game, "cover", cover, "cover_big_2x");
-    let candidates = [game.art.as_deref().and_then(|a| a.cover_url.as_deref()), cover, fallback.as_deref()]
+    let store = store_cover(game);
+    // Keep the smaller GameDB image beside its original, including when the
+    // user locked that field and it takes precedence over the store cover.
+    let ordered = if cover_by_hand(game) { [cover, fallback.as_deref(), store] } else { [store, cover, fallback.as_deref()] };
+    let candidates = [game.art.as_deref().and_then(|a| a.cover_url.as_deref())]
         .into_iter()
+        .chain(ordered)
         .chain(defaults.into_iter().filter(|v| v.is_some_and(|v| !v.is_empty() && !is_managed_art(v))))
         .chain([store_header]);
 
@@ -438,6 +466,71 @@ mod tests {
         });
         assert_eq!(card_cover(&ctx, &manual), vec![ImageRef::Url(format!("{cdn}t_original/co1.jpg")), ImageRef::Fallback]);
         assert_eq!(stage_art(&ctx, &manual), vec![ImageRef::Url(format!("{cdn}t_original/ar1.jpg"))]);
+    }
+
+    #[test]
+    fn a_store_s_fetched_cover_beats_a_fetched_metadata_cover_but_not_one_chosen_by_hand() {
+        let (_d, paths) = setup();
+        let store = paths.root.join("extensions/data/romm/covers/x-0123456789ab.png");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"x").unwrap();
+        fs::write(paths.art_dir().join("sideload_x/cover-1.png"), b"x").unwrap();
+        let ctx = ArtContext::new(&paths, None);
+        let file = store.to_string_lossy().into_owned();
+        let game = |own_art: bool, square: &str, source: Option<&str>, locked: bool| {
+            game_with("x", "sideload", |info, art, metadata, meta, _| {
+                info.art_square = Some(square.into());
+                metadata.cover_url = Some("https://images.igdb.com/c.jpg".into());
+                if let Some(source) = source {
+                    metadata.field_sources.insert("cover".into(), source.into());
+                }
+                if locked {
+                    metadata.extra.insert("lockedFields".into(), serde_json::json!(["cover"]));
+                }
+                if own_art {
+                    art.cover_url = Some("localart://art/sideload_x/cover-1.png".into());
+                }
+                meta.extra.insert(EXT_COVER_KEY.into(), serde_json::json!({ "url": "http://nas/c.png", "file": file }));
+            })
+        };
+        let first_two = |g: &CollectionGame| card_cover(&ctx, g).into_iter().take(2).collect::<Vec<_>>();
+        let igdb = ImageRef::Url("https://images.igdb.com/c.jpg".into());
+        let fetched = ImageRef::File(store.clone());
+        assert_eq!(first_two(&game(false, &file, Some("igdb"), false)), [fetched.clone(), igdb.clone()]);
+        assert_eq!(first_two(&game(false, &file, None, false)), [fetched.clone(), igdb.clone()]);
+        // Chosen by hand: typed in the metadata, its field locked, or a picture of the user's own.
+        assert_eq!(first_two(&game(false, &file, Some("manual"), false)), [igdb.clone(), fetched.clone()]);
+        assert_eq!(first_two(&game(false, &file, Some("igdb"), true)), [igdb.clone(), fetched.clone()]);
+        assert_eq!(first_two(&game(true, &file, Some("igdb"), false))[0], ImageRef::File(paths.art_dir().join("sideload_x/cover-1.png")));
+        // The game's square art is another one (the user's): the store's file is not promoted.
+        let other = game(false, "https://example.org/mine.png", Some("igdb"), false);
+        assert_eq!(first_two(&other), [igdb, ImageRef::Url("https://example.org/mine.png".into())]);
+    }
+
+    #[test]
+    fn gamedb_fallback_follows_the_original_on_either_side_of_a_store_cover() {
+        let (_d, paths) = setup();
+        let ctx = ArtContext::new(&paths, None);
+        let file = paths.root.join("store.png");
+        fs::write(&file, b"x").unwrap();
+        let cdn = "https://images.igdb.com/igdb/image/upload/";
+        let sources = |locked| {
+            let game = game_with("x", "sideload", |info, _, md, meta, _| {
+                info.art_square = Some(file.to_string_lossy().into_owned());
+                meta.extra.insert(EXT_COVER_KEY.into(), serde_json::json!({"file": file}));
+                md.cover_url = Some(format!("{cdn}t_original/co1.jpg"));
+                md.field_sources.insert("cover".into(), "gamedb".into());
+                if locked {
+                    md.extra.insert("lockedFields".into(), serde_json::json!(["cover"]));
+                }
+            });
+            card_cover(&ctx, &game)
+        };
+        let store = ImageRef::File(file.clone());
+        let original = ImageRef::Url(format!("{cdn}t_original/co1.jpg"));
+        let fallback = ImageRef::Url(format!("{cdn}t_cover_big_2x/co1.jpg"));
+        assert_eq!(sources(false), [store.clone(), original.clone(), fallback.clone(), ImageRef::Fallback]);
+        assert_eq!(sources(true), [original, fallback, store, ImageRef::Fallback]);
     }
 
     #[test]

@@ -82,7 +82,7 @@ label_fn!(hint_style_name, HintStyle { Bar => n_!("A bar along the bottom"), Pan
 label_fn!(carousel_style_name, CarouselStyle { Flat => n_!("Side by side"), Arc => n_!("On an arc") });
 label_fn!(spot_actions_name, SpotActions { Full => n_!("Play, status, favourite, more"), Play => n_!("Play and more") });
 label_fn!(headings_name, Headings { Normal => n_!("As written"), Spaced => n_!("Spaced capitals") });
-label_fn!(clock_name, Clock { H24 => n_!("24 h"), H12 => n_!("12 h"), Off => n_!("Hidden") });
+label_fn!(clock_name, Clock { On => n_!("Shown"), Off => n_!("Hidden") });
 label_fn!(motion_name, Motion { Full => n_!("Full"), Reduced => n_!("Reduced"), Off => n_!("Off") });
 label_fn!(glyphs_name, Glyphs {
     Auto => n_!("Automatic (the controller's)"),
@@ -104,6 +104,7 @@ label_fn!(menu_style_name, MenuStyle { Sidebar => n_!("Sidebar"), Grid => n_!("G
 label_fn!(side_name, Side { Left => n_!("Left"), Right => n_!("Right") });
 label_fn!(grid_panel_name, GridPanel { Title => n_!("Name above"), Right => n_!("Panel on the right") });
 label_fn!(grid_panel_art_name, GridPanelArt { Background => n_!("Background"), Wide => n_!("Wide cover") });
+label_fn!(dashboard_art_name, DashboardArt { Art => n_!("The game's art"), Square => n_!("Square covers"), Portrait => n_!("Portrait covers") });
 label_fn!(wheel_items_name, WheelItems { Name => n_!("Name"), Logo => n_!("Logo") });
 label_fn!(launch_screen_name, LaunchScreen { ArtLogo => n_!("Art and logo"), Logo => n_!("Logo on black"), Off => n_!("Off") });
 label_fn!(launch_shade_name, LaunchShade { None => n_!("None"), Soft => n_!("Soft"), Dark => n_!("Dark") });
@@ -116,5 +117,6 @@ label_fn!(console_button_name, ConsoleButton {
     Bumpers => n_!("Hold LB + RB"),
 });
 label_fn!(auto_console_name, AutoConsole { Off => n_!("Nothing"), Ask => n_!("Ask"), On => n_!("Enter console mode") });
-label_fn!(idle_name, Idle { Off => n_!("Nothing"), Attract => n_!("Show the games by themselves"), Dim => n_!("Dim the screen") });
+label_fn!(idle_name, Idle { Off => n_!("Off"), Attract => n_!("Slideshow of the games"), Dim => n_!("Dim the screen") });
+label_fn!(idle_games_name, IdleGames { All => n_!("All games"), Installed => n_!("Installed games"), Favourites => n_!("Favourites") });
 label_fn!(idle_layout_name, IdleLayout { Classic => n_!("Classic"), Showcase => n_!("Showcase") });

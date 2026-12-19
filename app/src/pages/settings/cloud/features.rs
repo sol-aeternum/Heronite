@@ -150,7 +150,10 @@ fn status_text(d: &SettingsPage, p: &SyncPrefs, line: Line, cx: &App) -> Option<
     }
     if let Some(at) = svc.and_then(|s| s.retry_at(upload)).filter(|at| *at > std::time::SystemTime::now()) {
         let at: chrono::DateTime<chrono::Local> = at.into();
-        return Some(tr!("The account is refusing requests for now: trying again at {time}.", time = at.format("%H:%M")));
+        return Some(tr!(
+            "The account is refusing requests for now: trying again at {time}.",
+            time = at.format(heronite_i18n::time_pattern())
+        ));
     }
     let last = p.uploads.get(upload.key());
     if let Some(error) = last.and_then(|l| l.error.clone()) {
@@ -294,7 +297,7 @@ pub(super) fn stays_note() -> Div {
         .mt(px(8.))
         .mx(px(6.))
         .child(div().flex_none().pt(px(1.)).child(icon(Icon::InfoOutlined, px(14.), theme::text_dim())))
-        .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).child(if heronite_platform::supported(heronite_platform::Feature::Wine) {
+        .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).child(if heronite_platform::supported(heronite_platform::Feature::Wine) {
             tr!("Automatic never sends during a game. Installed games, Wine prefixes, game settings and store sign-ins always stay on each PC.")
         } else {
             tr!("Automatic never sends during a game. Installed games, game settings and store sign-ins always stay on each PC.")

@@ -508,7 +508,7 @@ pub(super) fn theme_parts(
     wanted: impl Fn(&str) -> bool,
     bare: impl Fn(&str) -> bool,
 ) -> ThemeParts {
-    let look = theme::appearance().sections;
+    let look = crate::ui::hidden_parts::sections(theme::appearance().sections);
     let vm = p.vm;
     let overview = (wanted("game.overview") && look.shown(Section::Overview))
         .then(|| with_bare_panels(bare("game.overview"), || self::overview(vm, &p.html_images, p.overview_w).into_any_element()));
@@ -528,7 +528,7 @@ pub(super) fn theme_parts(
             details_section(panel, p.details_ui.titles, &actions.on_title).into_any_element()
         })
     });
-    let hltb = wanted("game.hltb")
+    let hltb = (wanted("game.hltb") && look.shown(Section::Hltb))
         .then(|| with_bare_panels(bare("game.hltb"), || hltb_section(vm, p.details_ui.titles, &actions.on_hltb, &actions.on_title)))
         .flatten()
         .map(IntoElement::into_any_element);
@@ -541,13 +541,14 @@ pub(super) fn theme_parts(
 }
 
 pub(super) fn theme_section_shown(id: &str) -> bool {
-    let look = theme::appearance().sections;
+    let look = crate::ui::hidden_parts::sections(theme::appearance().sections);
     let section = match id {
         "game.screenshots" => Section::Screenshots,
         "game.media" => Section::Media,
         "game.timeline" => Section::Timeline,
         "game.achievements" => Section::Achievements,
         "game.links" => Section::Links,
+        "game.hltb" => Section::Hltb,
         _ => return true,
     };
     look.shown(section)
@@ -602,7 +603,7 @@ fn overview(vm: &FocusVm, html_images: &CoverFor, column_w: f32) -> Div {
 
 fn body(lay: &Layout, s: Sections) -> Div {
     let Sections { screenshots, overview, timeline, related, achievements, media, links, ext_sections, details, hltb } = s;
-    let look = theme::appearance().sections;
+    let look = crate::ui::hidden_parts::sections(theme::appearance().sections);
     let mut main_parts = [
         (Section::Screenshots, screenshots),
         (Section::Media, media),
@@ -611,18 +612,18 @@ fn body(lay: &Layout, s: Sections) -> Div {
         (Section::Related, related.map(IntoElement::into_any_element)),
     ];
     let mut take = |section: Section| main_parts.iter_mut().find(|(s, _)| *s == section).and_then(|(_, el)| el.take());
-    let mut details = Some(
-        div().flex().flex_col().gap(px(14.4)).children(look.shown(Section::Details).then_some(details)).children(hltb).into_any_element(),
-    );
+    let mut details = look.shown(Section::Details).then(|| details.into_any_element());
+    let mut hltb = hltb.filter(|_| look.shown(Section::Hltb)).map(IntoElement::into_any_element);
     let mut achievements = achievements.filter(|_| look.shown(Section::Achievements));
     let mut links = links.filter(|_| look.shown(Section::Links));
     let mut side_part = |section: Section| match section {
         Section::Details => details.take(),
+        Section::Hltb => hltb.take(),
         Section::Achievements => achievements.take(),
         Section::Links => links.take(),
         _ => None,
     };
-    let is_side = |s: &Section| matches!(s, Section::Details | Section::Achievements | Section::Links);
+    let is_side = |s: &Section| matches!(s, Section::Details | Section::Hltb | Section::Achievements | Section::Links);
     // The extensions' sections among the page's own, in Settings' order;
     // each keeps to the column of the section it follows.
     let places = theme::ext_sections();

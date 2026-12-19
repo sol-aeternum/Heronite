@@ -100,14 +100,20 @@ pub fn score_steam_name(query: &str, name: &str) -> i32 {
     if wanted == got {
         return 100;
     }
-    if got.starts_with(&wanted) || wanted.starts_with(&got) {
+    // Whole words only: "Grand Theft Auto VI" is not "Grand Theft Auto: Vice City".
+    if starts_with_words(&got, &wanted) || starts_with_words(&wanted, &got) {
         let diff = (got.chars().count() as i32 - wanted.chars().count() as i32).abs();
         return 60.max(90 - diff);
     }
-    if got.contains(&wanted) {
+    if format!(" {got} ").contains(&format!(" {wanted} ")) {
         return 45;
     }
     0
+}
+
+/// Whether `text` begins with the words of `prefix` (both normalized titles).
+fn starts_with_words(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// Words a store adds after a game's name for another edition of the same game.
@@ -780,8 +786,14 @@ pub fn fetch_covers_for_game(http: &Http, api_key: Option<&str>, meta: &LocalGam
     Covers { art_cover: game.art_cover.clone(), art_square: game.art_square.clone() }
 }
 
+/// Whether a store extension's server gives the game its cover (`extCover`), which Heronite
+/// fetches after the sync: not looked for here, unless fetching it failed.
+fn store_cover_pending(meta: &LocalGameMeta) -> bool {
+    meta.extra.get(heronite_data::art::EXT_COVER_KEY).is_some_and(|c| c.get("failed").and_then(Value::as_bool) != Some(true))
+}
+
 /// `refreshMissingLocalCovers`: finds sideloaded games with an overlay entry but no
-/// `art_cover`/`art_square`.
+/// `art_cover`/`art_square` (and no store cover on its way).
 pub fn refresh_missing_local_covers(paths: &DataPaths, http: &Http) -> Result<usize> {
     static RUNNING: Mutex<bool> = Mutex::new(false);
     {
@@ -806,6 +818,7 @@ pub fn refresh_missing_local_covers(paths: &DataPaths, http: &Http) -> Result<us
         .iter()
         .filter(|g| g.art_cover.as_deref().unwrap_or("").is_empty() && g.art_square.as_deref().unwrap_or("").is_empty())
         .filter_map(|g| overlay.games.get(&g.app_name).map(|m| (g, m)))
+        .filter(|(_, m)| !store_cover_pending(m))
         .collect();
     if missing.is_empty() {
         return Ok(0);
@@ -855,6 +868,21 @@ mod tests {
 
     fn fixture(name: &str) -> Value {
         serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_store_game_whose_server_gives_its_cover_is_not_looked_for_unless_that_failed() {
+        let meta = |cover: Option<Value>| {
+            let mut m = LocalGameMeta::default();
+            if let Some(c) = cover {
+                m.extra.insert(heronite_data::art::EXT_COVER_KEY.into(), c);
+            }
+            m
+        };
+        assert!(!store_cover_pending(&meta(None)));
+        assert!(store_cover_pending(&meta(Some(serde_json::json!({ "url": "http://nas/c.png" })))));
+        assert!(store_cover_pending(&meta(Some(serde_json::json!({ "url": "http://nas/c.png", "file": "/c.png" })))));
+        assert!(!store_cover_pending(&meta(Some(serde_json::json!({ "url": "http://nas/c.png", "failed": true })))));
     }
 
     #[test]
@@ -922,6 +950,9 @@ mod tests {
         assert_eq!(score_steam_name("Portal Soundtrack", "Portal Soundtrack"), 100);
         assert_eq!(score_steam_name("Portal", "Portal 2"), 88);
         assert_eq!(score_steam_name("Portal", "The Portal Thing"), 45);
+        assert_eq!(score_steam_name("Grand Theft Auto VI", "Grand Theft Auto: Vice City - The Definitive Edition"), 0);
+        assert_eq!(score_steam_name("Port", "Portal 2"), 0);
+        assert_eq!(score_steam_name("Portal", "The Portals"), 0);
         assert_eq!(title_queries("A_B - C"), ["A B - C", "A B: C"]);
     }
 }

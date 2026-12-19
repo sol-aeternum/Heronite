@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "Adaptacyjne okładki",
+  "Adaptive cover shape": "Kształt adaptacyjnej okładki",
+  "Default cover shape": "Domyślny kształt okładki",
+  "Enable Adaptive Covers": "Włącz adaptacyjne okładki",
+  "Game settings can override the shape for individual games.": "Kształt okładki można zmienić w ustawieniach poszczególnych gier.",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "Łącz pionowe, kwadratowe i poziome grafiki w układach Siatka, Półki i Kino w trybie konsoli. Po wyłączeniu tej opcji okładki zachowują stałe kształty.",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "Dotyczy tylko trybu adaptacyjnych okładek. Użyj ustawienia systemowego lub globalnego albo wybierz kształt dla tej gry.",
+  "Original Aspect": "Oryginalne proporcje",
+  "System cover shapes": "Kształty okładek według systemu",
+  "Use global default": "Użyj globalnego ustawienia domyślnego",
+  "Use system or global default": "Użyj domyślnego ustawienia systemowego lub globalnego",
+  "Used unless a system or an individual game has its own preference.": "To ustawienie obowiązuje, jeśli nie wybrano innego dla danego systemu lub gry."
+}

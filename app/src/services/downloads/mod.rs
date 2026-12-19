@@ -4,6 +4,7 @@ mod connectivity;
 pub(crate) use connectivity::has_network;
 mod debug;
 mod eos;
+mod ext;
 mod gog_galaxy;
 mod gog_saves;
 mod launch_setup;
@@ -78,6 +79,12 @@ pub struct Downloads {
     itch: StoreState,
     /// The Amazon sign-in in progress (nile's verifier, needed to register).
     amazon_login: Option<heronite_amazon::user::LoginRequest>,
+    /// What the extensions were told of the queue last (`downloads.changed`).
+    ext_told: ext::Told,
+    /// The queue as the extensions see it, kept while one observes it.
+    ext_view: Option<heronite_ext::downloads::DownloadQueue>,
+    /// The extension whose pause holds the queue now.
+    ext_pause: ext::ExtPause,
     /// Games of the Amazon Games app are being brought in (`amazon_app`).
     amazon_app_importing: bool,
     /// GOG Galaxy's games are being looked for (`gog_galaxy`).
@@ -154,6 +161,9 @@ impl Downloads {
             amazon: StoreState::default(),
             itch: StoreState::default(),
             amazon_login: None,
+            ext_told: Default::default(),
+            ext_view: None,
+            ext_pause: Default::default(),
             amazon_app_importing: false,
             gog_galaxy_importing: false,
         };

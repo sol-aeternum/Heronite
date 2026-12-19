@@ -72,10 +72,12 @@ impl DownloadsPage {
 
 fn meta_line(el: &DmElement) -> String {
     let kind = if el.kind == ElementKind::Install { trc!("download kind", "Install") } else { trc!("download kind", "Update") };
+    let ext_store = crate::services::extensions::store_of(el);
     let store = match el.params.runner.as_str() {
         "gog" => "GOG",
         "nile" => "Amazon",
         "itch" => "itch.io",
+        crate::services::extensions::STORE_RUNNER => ext_store.as_deref().unwrap_or_default(),
         _ => "Epic",
     };
     let platform = match el.params.platform_to_install.as_str() {
@@ -99,12 +101,13 @@ fn failure_reason(error: &str) -> String {
 }
 
 fn date_text(ms: u64) -> String {
-    let format = match heronite_i18n::current() {
-        heronite_i18n::Lang::PtBr | heronite_i18n::Lang::Es | heronite_i18n::Lang::Fr => "%d/%m/%Y %H:%M",
-        heronite_i18n::Lang::De | heronite_i18n::Lang::Ru | heronite_i18n::Lang::Tr => "%d.%m.%Y %H:%M",
-        heronite_i18n::Lang::En | heronite_i18n::Lang::ZhCn => "%Y-%m-%d %H:%M",
+    let date = match heronite_i18n::current() {
+        heronite_i18n::Lang::PtBr | heronite_i18n::Lang::Es | heronite_i18n::Lang::Fr => "%d/%m/%Y",
+        heronite_i18n::Lang::De | heronite_i18n::Lang::Ru | heronite_i18n::Lang::Tr | heronite_i18n::Lang::Pl => "%d.%m.%Y",
+        heronite_i18n::Lang::En | heronite_i18n::Lang::ZhCn => "%Y-%m-%d",
     };
-    Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format(format).to_string()).unwrap_or_default()
+    let format = format!("{date} {}", heronite_i18n::time_pattern());
+    Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format(&format).to_string()).unwrap_or_default()
 }
 
 fn progress_text(p: &Progress) -> String {

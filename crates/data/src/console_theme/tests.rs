@@ -68,6 +68,36 @@ fn slideshow_layout_is_optional_and_round_trips_separately_from_idle() {
 }
 
 #[test]
+fn showcase_and_the_legacy_clock_survive_saving_the_new_screen_saver_options() {
+    use heronite_i18n::TimeFormat;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths { config: dir.path().join("config"), cache: dir.path().join("cache") };
+    json_store::write(
+        &paths.console_prefs(),
+        &json!({
+            "idle":"attract", "idleLayout":"showcase", "showPhysicalMediaLogos":true,
+            "theme":{"id":"custom", "interface":{"clock":"12h", "date":true}}
+        }),
+    )
+    .unwrap();
+    crate::time_format::carry_over_console_clock(&paths).unwrap();
+    let mut p = ConsolePrefs::load(&paths);
+    assert_eq!((p.idle_minutes, p.idle_games, p.idle_slide_secs), (5, IdleGames::All, 15));
+    p.idle_minutes = 2;
+    p.idle_games = IdleGames::Favourites;
+    p.idle_slide_secs = 20;
+    p.save(&paths).unwrap();
+    let saved = ConsolePrefs::load(&paths);
+    assert_eq!((saved.idle, saved.idle_layout, saved.show_physical_media_logos), (Idle::Attract, IdleLayout::Showcase, true));
+    assert_eq!(
+        (saved.idle_after(), saved.idle_games, saved.idle_slide()),
+        (Duration::from_secs(120), IdleGames::Favourites, Duration::from_secs(20))
+    );
+    assert_eq!((saved.theme.interface.clock, saved.theme.interface.date), (Clock::On, true));
+    assert_eq!(crate::time_format::load(&paths), TimeFormat::H12);
+}
+
+#[test]
 fn old_console_prefs_keep_plain_logos_until_opted_in() {
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths { config: dir.path().join("config"), cache: dir.path().join("cache") };
@@ -109,6 +139,24 @@ fn prefs_and_store_on_disk() {
     store::delete(&paths, &saved.id).unwrap();
     assert!(store::find(&paths, "meu-tema-cao").is_none());
     assert!(store::find(&paths, "pulse").is_some());
+}
+
+#[test]
+fn the_screen_saver_keeps_its_times_in_range() {
+    let p = ConsolePrefs::default();
+    assert_eq!((p.idle, p.idle_games), (Idle::Off, IdleGames::All));
+    assert_eq!((p.idle_after(), p.idle_slide()), (Duration::from_secs(5 * 60), Duration::from_secs(15)));
+    // Read from a file written before these options, and from one with times out of range.
+    let old: ConsolePrefs = lenient(json!({"idle": "attract"})).unwrap();
+    assert_eq!((old.idle, old.idle_after(), old.idle_games), (Idle::Attract, Duration::from_secs(5 * 60), IdleGames::All));
+    let wild: ConsolePrefs = lenient(json!({"idleMinutes": 0, "idleSlideSecs": 9000, "idleGames": "favourites"})).unwrap();
+    assert_eq!((wild.idle_after(), wild.idle_slide()), (Duration::from_secs(60), Duration::from_secs(120)));
+    assert_eq!(wild.idle_games, IdleGames::Favourites);
+    let out = serde_json::to_value(ConsolePrefs { idle_minutes: 10, idle_games: IdleGames::Installed, ..p }).unwrap();
+    assert_eq!(
+        (out["idleMinutes"].as_u64(), out["idleGames"].as_str(), out["idleSlideSecs"].as_u64()),
+        (Some(10), Some("installed"), Some(15))
+    );
 }
 
 #[test]
@@ -158,6 +206,11 @@ fn ext_refs_round_trip_and_old_themes_stay_compatible() {
     assert!(old.ext_widgets.is_empty());
     assert!(old.ext_tokens.is_empty());
     assert!(old.layouts.dashboard.week && !old.layouts.dashboard.downloads);
+    assert_eq!(old.layouts.dashboard.art, DashboardArt::Art, "a theme from before the choice keeps the game's art");
+    let square = ConsoleTheme::from_json(&json!({"format": 1, "layouts": {"dashboard": {"art": "square"}}}).to_string()).unwrap();
+    assert_eq!(square.layouts.dashboard.art, DashboardArt::Square);
+    let square_out: Value = serde_json::from_str(&square.to_json().unwrap()).unwrap();
+    assert_eq!(square_out["layouts"]["dashboard"]["art"], "square");
     assert!(!old.layouts.spotlight_sections.media && old.layouts.spotlight_sections.about);
     let old_out: Value = serde_json::from_str(&old.to_json().unwrap()).unwrap();
     assert!(old_out.get("extWidgets").is_none());

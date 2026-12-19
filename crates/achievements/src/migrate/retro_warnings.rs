@@ -607,10 +607,14 @@ mod tests {
         // The cache order is deliberately Steam first, but the Collection
         // prefers local game files when enabled.
         for (enabled, expected_order, expected) in [
-            (true, vec![Source::Local, Source::Steam], json!({"source":"local","total":2,"unlocked":1,"futureSummary":{"keep":true}})),
+            (
+                true,
+                vec![Source::Local, Source::Steam, Source::Extension],
+                json!({"source":"local","total":2,"unlocked":1,"futureSummary":{"keep":true}}),
+            ),
             (
                 false,
-                vec![Source::Steam],
+                vec![Source::Steam, Source::Extension],
                 json!({"source":"steam","total":3,"unlocked":2,"lastUnlockedAt":AT,"futureSummary":{"keep":true}}),
             ),
         ] {
@@ -632,6 +636,25 @@ mod tests {
             assert_eq!(json_store::read_value(&index_file).unwrap(), index);
             assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport::default());
         }
+    }
+
+    #[test]
+    fn a_warning_only_game_can_fall_back_to_an_extension_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("data"));
+        rom_collection(&paths, "imported", &dir.path().join("game.chd"));
+        let file = game_file(&paths, "sideload", "imported");
+        let imported = set("extension", json!([{"id":"bonus", "name":"Imported", "unlocked":true}]));
+        let mut doc = json!({"sets":[imported, set(RA,json!([warning()]))]});
+        json_store::write(&file, &doc).unwrap();
+        let index = paths.achievements_dir().join("index.json");
+        json_store::write(&index, &json!({"games":{"sideload_imported":index_line(RA,1,1,json!([0,0]),LATER)}})).unwrap();
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport { games_changed: 1, warnings_removed: 1, summaries_changed: 1 });
+        doc["sets"][1]["achievements"] = json!([]);
+        assert_eq!(json_store::read_value(&file).unwrap(), doc);
+        let summary = &read_index(&paths).games["sideload_imported"];
+        assert_eq!((summary.source, summary.total, summary.unlocked), (Source::Extension, 1, 1));
+        assert_eq!(retro_warnings(&paths).unwrap(), RetroWarningsReport::default());
     }
 
     #[test]

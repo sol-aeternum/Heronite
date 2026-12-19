@@ -2,6 +2,7 @@ pub mod presets;
 pub mod store;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -161,7 +162,9 @@ str_enum! {
     pub enum ConsoleFont { Heronite = "heronite", Cabin = "cabin", Rubik = "rubik", System = "system", Mono = "mono" } default Heronite
 }
 str_enum! {
-    pub enum Clock { H24 = "24h", H12 = "12h", Off = "off" } default H24
+    /// The clock in the top bar; how it writes the time is the app-wide
+    /// time format (`"24h"` and `"12h"` read as shown).
+    pub enum Clock { On = "on", Off = "off" } default On
 }
 str_enum! {
     /// Where the LB / RB tabs show.
@@ -235,6 +238,24 @@ str_enum! {
     pub enum GridPanelArt { Background = "background", Wide = "wide" } default Background
 }
 str_enum! {
+    /// The pictures of the Dashboard's game tiles: the game's art (the tiles
+    /// fill the screen, as before), or its square or portrait cover (the
+    /// tiles take that shape).
+    pub enum DashboardArt { Art = "art", Square = "square", Portrait = "portrait" } default Art
+}
+
+impl DashboardArt {
+    /// The shape of the covers it shows (`None`: the game's art).
+    pub fn shape(self) -> Option<TileShape> {
+        match self {
+            DashboardArt::Art => None,
+            DashboardArt::Square => Some(TileShape::Square),
+            DashboardArt::Portrait => Some(TileShape::Portrait),
+        }
+    }
+}
+
+str_enum! {
     /// Spotlight's buttons: Play, status, favourite and more, or only a wide
     /// Play and more.
     pub enum SpotActions { Full = "full", Play = "play" } default Full
@@ -282,12 +303,22 @@ str_enum! {
     pub enum OpenIn { Last = "last", Console = "console", Desktop = "desktop" } default Last
 }
 str_enum! {
+    /// The screen saver: off, a slideshow of the games' art, or the screen dimmed.
     pub enum Idle { Off = "off", Attract = "attract", Dim = "dim" } default Off
 }
 str_enum! {
     /// How the slideshow identifies the game and shows the clock.
     pub enum IdleLayout { Classic = "classic", Showcase = "showcase" } default Classic
 }
+str_enum! {
+    /// The games whose art the slideshow shows (as the console's sources name them).
+    pub enum IdleGames { All = "all", Installed = "installed", Favourites = "favourites" } default All
+}
+
+/// Minutes without a press before the screen saver starts.
+pub const IDLE_MINUTES: (u16, u16) = (1, 60);
+/// Seconds the slideshow shows each picture.
+pub const IDLE_SLIDE_SECS: (u16, u16) = (5, 120);
 
 /// One LB / RB tab: a layout showing a set of games.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -444,7 +475,7 @@ impl Default for InterfaceOptions {
             accent: "white".into(),
             font: ConsoleFont::Heronite,
             scale: 100,
-            clock: Clock::H24,
+            clock: Clock::On,
             date: false,
             label: String::new(),
             status_icons: true,
@@ -569,11 +600,12 @@ pub struct DashboardWidgets {
     pub random: bool,
     pub journal: bool,
     pub shortcuts: bool,
+    pub art: DashboardArt,
 }
 
 impl Default for DashboardWidgets {
     fn default() -> Self {
-        Self { week: true, downloads: true, random: true, journal: true, shortcuts: true }
+        Self { week: true, downloads: true, random: true, journal: true, shortcuts: true, art: DashboardArt::Art }
     }
 }
 
@@ -818,6 +850,11 @@ pub struct ConsolePrefs {
     pub show_physical_media_logos: bool,
     pub idle: Idle,
     pub idle_layout: IdleLayout,
+    /// See [`IDLE_MINUTES`] and [`ConsolePrefs::idle_after`].
+    pub idle_minutes: u16,
+    pub idle_games: IdleGames,
+    /// See [`IDLE_SLIDE_SECS`] and [`ConsolePrefs::idle_slide`].
+    pub idle_slide_secs: u16,
     /// The tab shown last (`nav.startOn: last`).
     pub last_tab: usize,
     /// The filter choices console mode starts with next time.
@@ -839,6 +876,9 @@ impl Default for ConsolePrefs {
             show_physical_media_logos: false,
             idle: Idle::Off,
             idle_layout: IdleLayout::Classic,
+            idle_minutes: 5,
+            idle_games: IdleGames::All,
+            idle_slide_secs: 15,
             last_tab: 0,
             kept_filters: KeptFilters::default(),
             controller: ControllerPrefs::default(),
@@ -879,6 +919,16 @@ impl Default for KeptFilters {
 }
 
 impl ConsolePrefs {
+    /// How long without a press before the screen saver starts.
+    pub fn idle_after(&self) -> Duration {
+        Duration::from_secs(u64::from(self.idle_minutes.clamp(IDLE_MINUTES.0, IDLE_MINUTES.1)) * 60)
+    }
+
+    /// How long the slideshow shows each picture.
+    pub fn idle_slide(&self) -> Duration {
+        Duration::from_secs(u64::from(self.idle_slide_secs.clamp(IDLE_SLIDE_SECS.0, IDLE_SLIDE_SECS.1)))
+    }
+
     /// A missing or unreadable file gives the defaults (the Minimal theme).
     pub fn load(paths: &AppPaths) -> Self {
         let value = json_store::read_value(&paths.console_prefs()).unwrap_or(Value::Null);

@@ -1,5 +1,7 @@
 //! A fresh read of a source folded into the local copy.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 
 use crate::model::{Achievement, AchievementSet};
@@ -9,9 +11,15 @@ use crate::model::{Achievement, AchievementSet};
 pub fn merge(old: Option<&AchievementSet>, mut fresh: AchievementSet, now: DateTime<Utc>) -> (AchievementSet, Vec<Achievement>) {
     fresh.remove_client_warnings();
     let Some(old) = old else { return (fresh, Vec::new()) };
+    // By id, the first of each: a set can hold thousands, and a game that
+    // runs is read again at every change of its files.
+    let mut by_id = HashMap::with_capacity(old.achievements.len());
+    for o in &old.achievements {
+        by_id.entry(o.id.as_str()).or_insert(o);
+    }
     let mut new_unlocks = Vec::new();
     for a in &mut fresh.achievements {
-        let before = old.achievements.iter().find(|o| o.id == a.id);
+        let before = by_id.get(a.id.as_str()).copied();
         if let Some(o) = before {
             for (key, value) in &o.unknown {
                 a.unknown.entry(key.clone()).or_insert_with(|| value.clone());
@@ -36,14 +44,15 @@ pub fn merge(old: Option<&AchievementSet>, mut fresh: AchievementSet, now: DateT
     }
     // Unlocked achievements the source no longer lists stay in the record,
     // but a warning was never an earned achievement.
+    let listed: HashSet<&str> = fresh.achievements.iter().map(|a| a.id.as_str()).collect();
     let gone: Vec<Achievement> = old
         .achievements
         .iter()
-        .filter(|o| o.unlocked && !old.source.is_client_warning(&o.id) && !fresh.achievements.iter().any(|a| a.id == o.id))
+        .filter(|o| o.unlocked && !old.source.is_client_warning(&o.id) && !listed.contains(o.id.as_str()))
         .cloned()
         .collect();
     fresh.achievements.extend(gone);
-    merge_groups(old, &mut fresh);
+    merge_groups(old, &by_id, &mut fresh);
     if fresh.title.is_none() {
         fresh.title.clone_from(&old.title);
     }
@@ -81,11 +90,11 @@ pub fn merge_live(
     (fresh, new)
 }
 
-fn merge_groups(old: &AchievementSet, fresh: &mut AchievementSet) {
+fn merge_groups(old: &AchievementSet, by_id: &HashMap<&str, &Achievement>, fresh: &mut AchievementSet) {
     if fresh.groups.is_empty() {
         fresh.groups.clone_from(&old.groups);
         for a in fresh.achievements.iter_mut().filter(|a| a.group.is_none()) {
-            a.group = old.achievements.iter().find(|o| o.id == a.id).and_then(|o| o.group.clone());
+            a.group = by_id.get(a.id.as_str()).and_then(|o| o.group.clone());
         }
         return;
     }

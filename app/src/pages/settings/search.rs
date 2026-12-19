@@ -12,8 +12,9 @@ const INDEX: &[(Section, &[&str])] = &[
     (
         Section::General,
         &[
-            "Language",
+            "Language and region",
             "Interface language",
+            "Time format",
             "Folders",
             "Default install folder",
             "Folder for new Wine prefixes",
@@ -102,6 +103,9 @@ const INDEX: &[(Section, &[&str])] = &[
             "Open console mode in fullscreen",
             "When a controller connects",
             "Button to enter console mode",
+            "Screen saver",
+            "Games in the slideshow",
+            "Time per picture",
         ],
     ),
     (
@@ -177,6 +181,8 @@ const INDEX: &[(Section, &[&str])] = &[
             "Check Steam games while they run",
             "GOG",
             "Unlock GOG achievements while you play",
+            "Epic Games",
+            "Check Epic games while they run",
             "How they show",
             "Show new achievements over the game",
             "Show the description",
@@ -216,6 +222,7 @@ const INDEX: &[(Section, &[&str])] = &[
         &[
             "Turn on the overlay",
             "Open it without a game too",
+            "Controller button",
             "Keyboard",
             "Open it with a keyboard shortcut",
             "Keyboard shortcut",
@@ -224,7 +231,7 @@ const INDEX: &[(Section, &[&str])] = &[
             labels::VOLUME,
             "Volume step",
             labels::MOMENT,
-            "Guide + X: save the replay",
+            labels::REPLAY,
             "Position",
             "Side of the screen",
             "Status",
@@ -493,7 +500,8 @@ fn settings_of(section: Section) -> Vec<Setting> {
         .iter()
         .filter(|(s, _)| *s == section)
         .flat_map(|(_, labels)| labels.iter().copied())
-        .filter(|label| *label != "Guide + X: save the replay" && *label != "Save the replay" || Section::Replay.available())
+        .filter(|label| *label != labels::REPLAY && *label != "Save the replay" || Section::Replay.available())
+        .filter(|label| *label != "Controller button" || super::overlay::pad_choosable())
         .map(|label| Setting { label, tab: None })
         .collect();
     if section == Section::Metadata {
@@ -518,9 +526,15 @@ fn section_score(tokens: &[&str], s: Section) -> Option<i32> {
     fuzzy::score_entry(tokens, &fuzzy::Haystack { title: &title, alt: &group, keywords: &keywords })
 }
 
+/// A setting's label as its row shows it: translated, with the overlay's
+/// controller button filled in.
+pub fn shown(label: &str) -> String {
+    labels::fill(tr(label))
+}
+
 /// How well a setting's label matches (the English one counts a bit less).
 fn setting_score(tokens: &[&str], label: &str) -> Option<i32> {
-    let title = fuzzy::fold(tr(label));
+    let title = fuzzy::fold(&shown(label));
     let english = fuzzy::fold(label);
     let alt = if english == title { "" } else { english.as_str() };
     fuzzy::score_entry(tokens, &fuzzy::Haystack { title: &title, alt, keywords: "" })
@@ -588,9 +602,9 @@ mod tests {
         assert_eq!(language[0].section, Section::General);
         assert_eq!(
             language[0].settings[..2],
-            [Setting { label: "Language", tab: None }, Setting { label: "Interface language", tab: None }]
+            [Setting { label: "Language and region", tab: None }, Setting { label: "Interface language", tab: None }]
         );
-        assert_eq!(language[0].pick(), Pick::Setting(Section::General, Setting { label: "Language", tab: None }));
+        assert_eq!(language[0].pick(), Pick::Setting(Section::General, Setting { label: "Language and region", tab: None }));
         assert_eq!(labels("language", Section::GameDefaults), ["Game language"]);
         let wayland = search("wayland");
         let defaults = wayland.iter().find(|h| h.section == Section::GameDefaults).unwrap();
