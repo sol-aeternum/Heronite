@@ -1,12 +1,15 @@
 //! Plans for emulated games (port of Heroic's `emulation/launch.ts`).
 
+use std::path::Path;
+
+use heronite_data::game_config::expand_tilde;
 use heronite_data::models::{GameInfo, LocalGameMeta};
 use heronite_i18n::tr;
 
 use super::{Command, LaunchOptions, LaunchPlan, PlanContext, ProcessPlan, StopSpec};
 use crate::emulators::{
-    emulator_definition, expand_argv, flatpak_run_args, node_basename, node_dirname, resolve_profile_template, vars_for_rom,
-    ProfileTemplate, UserEmulator,
+    emulator_definition, expand_argv, expand_template, flatpak_run_args, node_basename, node_dirname, resolve_profile_template,
+    vars_for_rom, ProfileTemplate, UserEmulator,
 };
 use crate::env::Env;
 use crate::host::{run_mode, Os, RunMode};
@@ -65,11 +68,23 @@ pub fn open_emulator_command(ctx: &PlanContext, probe: &dyn Probe, settings: &Ga
     if runs_under_wine(e.launch_kind == "wine", &e.executable) {
         return crate::wine_tools::run_exe_command(ctx, probe, settings, &e.executable, &[]).map(|t| t.command);
     }
-    Ok(Command { program: e.executable.clone(), args: vec![], env: Env::new(), cwd: Some(e.folder()) })
+    let cmd = Command { program: e.executable.clone(), args: vec![], env: Env::new(), cwd: Some(e.folder()) };
+    Ok(cmd.through(crate::nixos::game_runner(probe, settings, &e.executable)))
 }
 
 fn runs_under_wine(wine_kind: bool, executable: &str) -> bool {
     (wine_kind || executable.to_lowercase().ends_with(".exe")) && run_mode(Os::Windows) == RunMode::Wine
+}
+
+/// `core`, as RetroArch gets it, names a file that is not there. `start_dir` is the folder
+/// RetroArch starts in. A bare name (`snes9x`) or one in RetroArch's own folder (`:/cores/...`)
+/// is RetroArch's to find.
+fn core_is_missing(probe: &dyn Probe, core: &str, start_dir: &str) -> bool {
+    if !core.contains(std::path::is_separator) || core.starts_with(':') {
+        return false;
+    }
+    let path = Path::new(start_dir).join(expand_tilde(core, &probe.home()));
+    path.has_root() && !probe.exists(&path.to_string_lossy())
 }
 
 pub(super) fn emulator_plan(
@@ -77,7 +92,7 @@ pub(super) fn emulator_plan(
     probe: &dyn Probe,
     game: &GameInfo,
     meta: &LocalGameMeta,
-    _settings: &GameSettings,
+    settings: &GameSettings,
     opts: &LaunchOptions,
 ) -> EmulatorOutcome {
     let unavailable = |s: &str| EmulatorOutcome::Plan(LaunchPlan::Unavailable(s.to_string()));
@@ -110,6 +125,28 @@ pub(super) fn emulator_plan(
         .filter(|s| !s.is_empty())
         .or_else(|| meta.launcher_args.clone().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "{ImagePath}".to_string());
+    let under_wine = runs_under_wine(emulator.is_some_and(|e| e.launch_kind == "wine"), &executable);
+    if argv_template.contains("{CorePath}") {
+        let start_dir = match &rom_path {
+            Some(rom) if template.as_ref().is_some_and(ProfileTemplate::in_rom_dir) => node_dirname(rom),
+            _ => emulator_dir.clone(),
+        };
+        // Left unset, RetroArch gets `-L {CorePath}` and quits at once.
+        let profile = profile.map(|p| p.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| meta.title.clone());
+        match core_path.as_deref().filter(|c| !c.trim().is_empty()) {
+            None => {
+                return unavailable(&tr!(
+                    "No RetroArch core is set for the {profile} profile. Choose its core on the Emulators page.",
+                    profile
+                ))
+            }
+            // A Flatpak or Wine path may only exist inside the emulator's own view of the disk.
+            Some(core) if !is_flatpak && !under_wine && core_is_missing(probe, &expand_template("{CorePath}", &vars), &start_dir) => {
+                return unavailable(&tr!("The RetroArch core of the {profile} profile was not found: {core}", profile, core))
+            }
+            Some(_) => {}
+        }
+    }
     let mut argv = expand_argv(&argv_template, &vars);
     if let Some(rom) = &rom_path {
         for r in meta.roms.iter().flatten() {
@@ -131,7 +168,7 @@ pub(super) fn emulator_plan(
         argv.splice(0..0, opts.state_args.iter().cloned());
     }
 
-    if runs_under_wine(emulator.is_some_and(|e| e.launch_kind == "wine"), &executable) {
+    if under_wine {
         return EmulatorOutcome::Wine { executable, args: argv };
     }
 
@@ -166,9 +203,10 @@ pub(super) fn emulator_plan(
         }
     }
 
+    let run = crate::nixos::game_runner(probe, settings, &program);
     EmulatorOutcome::Plan(LaunchPlan::Emulator {
         process: ProcessPlan {
-            command: Command { program, args, env: Env::new(), cwd },
+            command: Command { program, args, env: Env::new(), cwd }.through(run),
             stop: StopSpec { kill_patterns, commands: vec![] },
             ..Default::default()
         },

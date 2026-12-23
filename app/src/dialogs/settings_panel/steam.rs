@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::services::steam_library::steam;
@@ -10,12 +10,13 @@ use heronite_launch::wine_tools::WineTool;
 use heronite_steam::{options, wrap, Access, Change, Snapshot, ToolGroup};
 use serde_json::Value;
 
-use super::advanced::{ENV, WRAPPERS};
-use super::logic::launcher_args_error;
-use super::parts::{column, danger_text, heading, help, hint, rows};
+use super::parts::{column, danger_text, field_help, help, hint, rows, Rows};
 use super::protondb::{best_ge, runs_well, ProtonDb, Recommendation};
 use super::{Notice, SettingsPanel};
-use crate::ui::fields::{choose_path, SelectOption};
+use crate::icons::Icon;
+use crate::theme;
+use crate::ui::fields::SelectOption;
+use crate::ui::icon;
 
 const CLIENT_WAIT: Duration = Duration::from_secs(20);
 
@@ -46,6 +47,8 @@ pub(super) struct SteamState {
     pub(super) line: String,
     /// `false`: the line uses shell syntax; only the text field edits it.
     pub(super) editable: bool,
+    /// Console mode: what it said to act on when it was last read.
+    pub(super) attention: bool,
     inputs_stale: bool,
     pending: Change,
     writing: bool,
@@ -67,6 +70,7 @@ impl SteamState {
             snapshot: None,
             line: String::new(),
             editable: true,
+            attention: false,
             inputs_stale: false,
             pending: Change::default(),
             writing: false,
@@ -123,6 +127,7 @@ impl SettingsPanel {
                     st.inputs_stale = true;
                 }
                 if read && !line_only {
+                    this.steam_programs();
                     this.apply_debug_settings(cx);
                     this.sync_steam_reshade(cx);
                     this.mako_follow_up(cx);
@@ -133,6 +138,38 @@ impl SettingsPanel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The home of Steam's Flatpak, when Steam is one.
+    pub(super) fn steam_sandbox(&self) -> Option<PathBuf> {
+        self.steam.as_ref()?.ready()?.sandbox.clone()
+    }
+
+    /// MangoHud and gamescope are there when Steam's games have them, not when the system does.
+    fn steam_programs(&mut self) {
+        let Some(snap) = self.steam.as_ref().and_then(SteamState::ready) else { return };
+        let (mangohud, gamescope) = (snap.mangohud, snap.gamescope);
+        if let Some(found) = mangohud.filter(|_| !crate::env::flag("HERONITE_DEBUG_NO_MANGOHUD")) {
+            self.mangohud_installed = found;
+        }
+        if let Some(found) = gamescope.filter(|_| !crate::env::flag("HERONITE_DEBUG_GAMESCOPE")) {
+            self.gamescope_installed = found;
+        }
+    }
+
+    /// Whether `path` is somewhere Steam's Flatpak has no access to.
+    pub(super) fn steam_cannot_see(&self, path: &str) -> bool {
+        let permissions = self.steam.as_ref().and_then(SteamState::ready).and_then(|s| s.permissions.as_ref());
+        !path.is_empty() && permissions.is_some_and(|p| !p.sees(Path::new(path), Path::new(&self.home)))
+    }
+
+    /// Why the script of the setting `key` does not run, when Steam's Flatpak cannot see it.
+    pub(super) fn steam_script_problem(&self, key: &str) -> Option<String> {
+        let folder = self.steam_sandbox().filter(|_| self.steam_cannot_see(&self.text(key)))?;
+        Some(tr!(
+            "Steam is a Flatpak and cannot see this script, so it will not run. Put it in {folder}, or give Steam access to its folder.",
+            folder = folder.display()
+        ))
     }
 
     /// Why nothing can be changed now, if so.
@@ -165,7 +202,7 @@ impl SettingsPanel {
         self.settings.insert(key.to_string(), value);
         self.steam_lsfg_dll();
         self.steam_mako_dir();
-        let line = options::build(&self.settings, &wrap::path(&self.paths).to_string_lossy());
+        let line = options::build(&self.settings, &wrap::path(&self.paths, self.steam_sandbox().as_deref()).to_string_lossy());
         self.steam_send_line(line, cx);
     }
 
@@ -218,7 +255,7 @@ impl SettingsPanel {
     }
 
     fn steam_flush(&mut self, cx: &mut Context<Self>) {
-        let paths = self.paths.clone();
+        let (paths, sandbox) = (self.paths.clone(), self.steam_sandbox());
         let st = self.steam_mut();
         if st.writing || st.pending == Change::default() {
             return;
@@ -230,8 +267,9 @@ impl SettingsPanel {
             let res = cx
                 .background_spawn(async move {
                     if change.launch_options.as_deref().is_some_and(|l| l.contains(options::WRAP_NAME)) {
-                        wrap::install(&paths)
-                            .map_err(|e| tr!("Could not write {path}: {error}", path = wrap::path(&paths).display(), error = e))?;
+                        let sandbox = sandbox.as_deref();
+                        wrap::install(&paths, sandbox)
+                            .map_err(|e| tr!("Could not write {path}: {error}", path = wrap::path(&paths, sandbox).display(), error = e))?;
                     }
                     steam(&paths).apply(&app_id, &change)
                 })
@@ -481,21 +519,42 @@ impl SettingsPanel {
         (text.to_string(), false)
     }
 
-    fn steam_banner(&self, cx: &mut Context<Self>) -> Div {
+    /// Where the settings go, in one quiet line with "read again"; a box of its
+    /// own when they cannot change, or Steam must restart.
+    pub(super) fn steam_banner(&self, cx: &mut Context<Self>) -> Div {
         let (text, error) = self.steam_status();
+        let ready = self.steam.as_ref().and_then(SteamState::ready);
         let loading = self.steam.as_ref().is_some_and(|s| s.snapshot.is_none());
-        let mut col = column().child(if error { danger_text(&text).px(px(6.)) } else { hint(&text) });
+        let reload = crate::ui::controls::icon_button("steam-reload", Icon::Refresh, 16., !loading)
+            .tooltip(crate::ui::tooltip(tr!("Read from Steam again")))
+            .when(!loading, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    this.load_steam(cx)
+                }))
+            });
         // Steam runs without the access Heronite needs: a restart opens it.
-        let read_only = self.steam.as_ref().and_then(SteamState::ready).is_some_and(|s| s.access == Access::ReadOnly);
+        let read_only = ready.is_some_and(|s| s.access == Access::ReadOnly);
+        let line = if error { danger_text(&text) } else { help(&text) };
+        let mut col = column().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(6.))
+                .child(icon(Icon::BrandSteam, px(15.), theme::text_dim()))
+                .child(line.flex_1().min_w_0())
+                .child(reload),
+        );
         if read_only {
             col = col.child(self.restart_buttons(cx));
         }
         if !self.steam.as_ref().is_some_and(|s| s.editable) && !loading {
             col = col.child(hint(tr!(
-                "These launch options use shell syntax (like ; $VAR or redirections) that the fields here cannot rebuild. Edit them as text in Advanced, or clear them there to use the fields."
+                "These launch options use shell syntax (like ; $VAR or redirections) that the fields here cannot rebuild. Edit them as text in Start → Steam launch options, or clear them there to use the fields."
             )));
         }
-        if self.steam.as_ref().and_then(SteamState::ready).is_some_and(|s| s.flatpak) {
+        if self.steam_sandbox().is_some() {
             col = col.child(
                 help(tr!(
                     "Steam is a Flatpak: programs it runs (gamescope, MangoHud, GameMode, scripts) must be visible inside its sandbox."
@@ -503,34 +562,20 @@ impl SettingsPanel {
                 .px(px(6.)),
             );
         }
-        if !loading {
-            col = col.child(div().flex().child(self.outline_button(
-                "steam-reload",
-                tr!("Read from Steam again"),
-                true,
-                cx,
-                |this, _, cx| {
-                    this.notice = None;
-                    this.load_steam(cx)
-                },
-            )));
+        if let Some(text) = self.steam_unseen_text() {
+            let restarting = self.steam.as_ref().is_some_and(|s| s.restart != Restart::Idle);
+            col = col.child(hint(&text));
+            // Read-only already offers the restart.
+            if !read_only || restarting {
+                col = col.child(self.restart_buttons(cx));
+            }
         }
         col
     }
 
-    pub(super) fn proton_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut col = column().child(self.steam_banner(cx));
+    /// Steam's compatibility tool and what ProtonDB suggests.
+    pub(super) fn proton_tool_rows(&self, cx: &mut Context<Self>) -> Rows {
         let locked = self.steam_locked().is_some();
-        if let Some(text) = self.steam_unseen_text() {
-            let restarting = self.steam.as_ref().is_some_and(|s| s.restart != Restart::Idle);
-            let read_only = self.steam.as_ref().and_then(SteamState::ready).is_some_and(|s| s.access == Access::ReadOnly);
-            // The banner already offers the restart when Steam is read-only.
-            let mut box_ = column().child(hint(&text));
-            if !read_only || restarting {
-                box_ = box_.child(self.restart_buttons(cx));
-            }
-            col = col.child(box_);
-        }
         let options = self.steam_tool_options();
         let current = self.steam_current_tool();
         let shown = options.iter().find(|o| o.name == current).map(|o| o.label.clone()).unwrap_or(current.clone());
@@ -554,66 +599,13 @@ impl SettingsPanel {
         if let Some(row) = self.protondb_row(rec.filter(|_| !locked), cx, |this, i, cx| this.pick_steam_tool(i, cx)) {
             card = card.child(row);
         }
-        col = col.child(heading("Proton")).child(card.card());
-        if self.steam.as_ref().is_some_and(|s| s.editable) {
-            let off = !self.steam_fields_editable();
-            let sync = rows().field_help(
-                self.sync_select(off, cx),
-                vec![help(tr!("Less CPU overhead in busy games. Fsync is the fastest where the kernel has it."))],
-            );
-            col = col
-                .child(heading(tr!("Graphics and libraries")))
-                .child(self.proton_graphics(off, cx).card())
-                .child(self.marked_heading(tr!("Sync"), "sync", cx))
-                .child(sync.card())
-                .child(heading(tr!("Experimental")))
-                .child(self.proton_experimental(off, cx).card());
-        }
-        col.child(heading(tr!("Prefix"))).child(self.steam_prefix_card(cx))
+        card
     }
 
-    fn proton_graphics(&self, off: bool, cx: &mut Context<Self>) -> super::parts::Rows {
-        rows()
-            .child(self.toggle_row("p-nvapi", options::KEY_NVAPI, false, "NVAPI", Some(tr!("DLSS and other NVIDIA features")), off, cx))
-            .child(self.toggle_row(
-                "p-wined3d",
-                options::KEY_WINED3D,
-                false,
-                "WineD3D",
-                Some(tr!("OpenGL instead of DXVK and VKD3D: slower, but can help games that misbehave on Vulkan")),
-                off,
-                cx,
-            ))
-    }
-
-    fn proton_experimental(&self, off: bool, cx: &mut Context<Self>) -> super::parts::Rows {
-        let mut r = rows().child(self.toggle_row(
-            "p-wayland",
-            "enableWineWayland",
-            false,
-            tr!("Wayland driver"),
-            Some(tr!("Proton 10 or newer, or GE-Proton")),
-            off,
-            cx,
-        ));
-        if self.flag("enableWineWayland", false) || self.flag("enableHDR", false) {
-            r = r.child(self.toggle_row("p-hdr", "enableHDR", false, "HDR", Some(tr!("The screen and the game must support it")), off, cx));
-        }
-        r.child(self.toggle_row(
-            "p-wow64",
-            "enableWoW64",
-            false,
-            "WoW64",
-            Some(tr!("32-bit games on 64-bit Wine; can break older games")),
-            off,
-            cx,
-        ))
-    }
-
-    fn steam_prefix_card(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn steam_prefix_rows(&mut self, cx: &mut Context<Self>) -> Rows {
         let prefix = self.steam.as_ref().and_then(SteamState::ready).and_then(|s| s.prefix.clone());
         let Some(prefix) = prefix else {
-            return rows().child(help(tr!("Steam creates the prefix the first time it runs the game through Proton.")).py(px(12.))).card();
+            return rows().child(help(tr!("Steam creates the prefix the first time it runs the game through Proton.")).py(px(12.)));
         };
         let idle = self.tool_busy.is_none();
         let can_run = idle && prefix.proton.is_some();
@@ -639,91 +631,22 @@ impl SettingsPanel {
             .child(self.outline_button("steam-winetricks", &label("winetricks", "Winetricks"), can_run, cx, |this, window, cx| {
                 this.open_winetricks(window, cx)
             }))
-            .child(self.outline_button("steam-runexe", &label("runexe", tr!("Run .exe in prefix")), can_run, cx, |_, window, cx| {
-                choose_path(window, cx, false, tr!("Choose the .exe to run"), |this: &mut Self, path, _, cx| {
-                    this.run_tool("runexe", WineTool::RunExe(path), cx)
-                });
-            }))
+            .child(self.run_exe_button("steam-runexe", &label("runexe", tr!("Run .exe in prefix")), can_run, cx))
             .child(self.outline_button("steam-openpfx", tr!("Open prefix folder"), true, cx, |this, _, cx| this.open_steam_prefix(cx)));
         let mut col = div().flex().flex_col().gap(px(6.)).py(px(12.)).child(buttons);
         for n in notes {
             col = col.child(n);
         }
-        rows().child(col).card()
+        rows().child(col)
     }
 
-    pub(super) fn steam_perf_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut col = column().child(self.steam_banner(cx));
-        // The replay is the app's, not Steam's: always there.
-        if !self.steam.as_ref().is_some_and(|s| s.editable) {
-            return self.replay_section(col, cx);
-        }
-        let off = !self.steam_fields_editable();
-        col = col.child(heading(tr!("On screen"))).child(self.overlay_rows(off, cx).card());
-        col = self.replay_section(col, cx);
-        col = col.child(self.fps_section(off, cx)).child(self.frame_gen_section(off, cx));
-        if self.reshade_applies() {
-            col = col.child(self.reshade_section(cx));
-        }
-        col = col.child(self.gamescope_section(rows(), off, cx));
-        col.child(heading(tr!("System"))).child(self.game_system_rows(off, cx).card())
-    }
-
-    pub(super) fn steam_gpu_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let col = column().child(self.steam_banner(cx));
-        if !self.steam.as_ref().is_some_and(|s| s.editable) {
-            return col;
-        }
-        let off = !self.steam_fields_editable();
-        col.child(self.gpu_tab(off, cx))
-    }
-
-    /// Steam's launch options as text, for a game Steam starts as it is
-    /// (Windows): where they go, and the line.
-    pub(super) fn steam_line_section(&mut self, cx: &mut Context<Self>) -> Div {
-        let line = rows().field_help(
-            self.text_row("steamLine", Some(tr!("Steam launch options")), None, cx),
-            vec![help(tr!(
-                "What Steam adds to the game's command, however the game starts (Properties \u{2192} General in Steam), like -novid or -dx11."
-            ))],
-        );
-        column().child(heading("Steam")).child(self.steam_banner(cx)).child(line.card())
-    }
-
-    pub(super) fn steam_launch_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut col = column().child(self.steam_banner(cx));
-        if self.steam.as_ref().is_some_and(|s| s.editable) {
-            let off = !self.steam_fields_editable();
-            let args = self.input_text("launcherArgs", cx);
-            let err = launcher_args_error(&args);
-            let mut notes = Vec::new();
-            if !err.is_empty() {
-                notes.push(danger_text(err));
-            }
-            notes.push(help(tr!("Added after the game's command, like -nolauncher")));
-            let launch = rows().field_help(self.text_row("launcherArgs", Some(tr!("Game arguments")), None, cx), notes);
-            col = col.child(heading(tr!("Starting"))).child(launch.card());
-            col = col.child(self.scripts_section(true, cx));
-            let logs = rows().child(self.toggle_row(
-                "p-log",
-                "verboseLogs",
-                false,
-                tr!("Proton logs"),
-                Some(tr!("Writes steam-<app id>.log in your home folder")),
-                off,
-                cx,
-            ));
-            col = col
-                .child(heading(tr!("Advanced")))
-                .child(logs.card())
-                .child(self.presets_section(off, cx))
-                .child(self.pair_table(WRAPPERS, cx))
-                .child(self.pair_table(ENV, cx));
-        }
-        let line = rows().field_help(
-            self.text_row("steamLine", Some(tr!("Steam launch options")), None, cx),
-            vec![help(tr!("What these tabs write in Steam (Properties → General). You can edit it here too."))],
-        );
-        col.child(heading("Steam")).child(line.card())
+    /// Steam's launch options as text.
+    pub(super) fn steam_line_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let about = if self.steam_line_only() {
+            tr!("What Steam adds to the game's command, however the game starts (Properties \u{2192} General in Steam), like -novid or -dx11.")
+        } else {
+            tr!("What these settings write in Steam (Properties → General). You can edit it here too.")
+        };
+        field_help(self.text_row("steamLine", Some(tr!("Steam launch options")), None, cx), vec![help(about)])
     }
 }

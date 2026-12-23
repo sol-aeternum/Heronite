@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use heronite_data::steam_roots;
 use heronite_launch::steam::{read_manifests, SteamLocator};
 use heronite_launch::vdf::Vdf;
 
@@ -98,8 +99,40 @@ pub fn read_compat_tool(root: &Path, app_id: &str) -> String {
 }
 
 pub fn write_launch_options(root: &Path, user: &str, app_id: &str, line: &str) -> Result<(), String> {
-    let path = [&LOCAL_ROOT[..], &[app_id, "LaunchOptions"]].concat();
-    edit_file(&localconfig_vdf(root, user), |text| vdf_edit::set(text, &path, line))
+    write_many_launch_options(root, user, &[(app_id.to_string(), line.to_string())])
+}
+
+/// The launch options of each of `app_ids` (`""` for a game without any), from one read of the file.
+pub fn read_many_launch_options(root: &Path, user: &str, app_ids: &[&str]) -> Result<Vec<String>, String> {
+    let file = localconfig_vdf(root, user);
+    let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let lines = vdf_edit::get_each(&text, &LOCAL_ROOT, app_ids, "LaunchOptions").map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(lines.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+/// Sets several games' launch options (app id, line) with one write of the file.
+pub fn write_many_launch_options(root: &Path, user: &str, lines: &[(String, String)]) -> Result<(), String> {
+    change_launch_options(root, user, &[], |_| lines.to_vec())
+}
+
+/// Changes launch options with one read and one write of the file: `change` gets the lines of
+/// `app_ids` as the file has them (`""` for none) and gives the new ones (app id, line).
+pub fn change_launch_options(
+    root: &Path,
+    user: &str,
+    app_ids: &[&str],
+    change: impl FnOnce(&[String]) -> Vec<(String, String)>,
+) -> Result<(), String> {
+    edit_file(&localconfig_vdf(root, user), |text| {
+        let now = vdf_edit::get_each(text, &LOCAL_ROOT, app_ids, "LaunchOptions")?;
+        let now: Vec<String> = now.into_iter().map(Option::unwrap_or_default).collect();
+        let lines = change(&now);
+        let items: Vec<(&str, &str)> = lines.iter().map(|(id, line)| (id.as_str(), line.as_str())).collect();
+        if items.is_empty() {
+            return Ok(text.to_string());
+        }
+        vdf_edit::set_each(text, &LOCAL_ROOT, &items, "LaunchOptions")
+    })
 }
 
 /// `""` goes back to Steam's default (it drops the mapping, as Steam does).
@@ -122,6 +155,9 @@ pub fn write_compat_tool(root: &Path, app_id: &str, tool: &str) -> Result<(), St
 
 /// Rewrites `file` through `edit`, keeping its permissions and the previous version next to it (`<name>.heronite.bak`).
 fn edit_file(file: &Path, edit: impl FnOnce(&str) -> Result<String, vdf_edit::EditError>) -> Result<(), String> {
+    // One change at a time: each one reads what the last one wrote.
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = EDITING.lock().unwrap_or_else(|e| e.into_inner());
     let shown = file.display();
     let text = fs::read_to_string(file).map_err(|e| format!("{shown}: {e}"))?;
     let out = edit(&text).map_err(|e| format!("{shown}: {e}"))?;
@@ -164,12 +200,15 @@ pub fn compat_tools(locator: &SteamLocator) -> Vec<CompatTool> {
 
 /// Where Steam looks for custom tools.
 fn compat_tool_dirs(locator: &SteamLocator) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        locator.steam_path.join("compatibilitytools.d"),
-        locator.home.join(".steam/root/compatibilitytools.d"),
-        PathBuf::from("/usr/share/steam/compatibilitytools.d"),
-        PathBuf::from("/usr/local/share/steam/compatibilitytools.d"),
-    ];
+    let mut dirs = vec![locator.steam_path.join("compatibilitytools.d")];
+    // A Flatpak's Steam sees neither the native one's folder nor the system's.
+    if steam_roots::kind_of_root(&locator.steam_path) != steam_roots::SteamKind::Flatpak {
+        dirs.extend([
+            locator.home.join(".steam/root/compatibilitytools.d"),
+            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+            PathBuf::from("/usr/local/share/steam/compatibilitytools.d"),
+        ]);
+    }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| d.is_dir() && seen.insert(fs::canonicalize(d).unwrap_or_else(|_| d.clone())));
     dirs
@@ -354,6 +393,25 @@ mod tests {
             write_launch_options(&root, user, "620", "").unwrap();
             assert_eq!(read_launch_options(&root, user, "620").unwrap(), "");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_steam_does_not_get_the_native_ones_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (native, flatpak) = (home.join(".steam/root"), steam_roots::flatpak_steam_root(&home));
+        for (steam, name) in [(&native, "GE-Native"), (&flatpak, "GE-Flatpak")] {
+            let vdf = format!("\"compatibilitytools\" {{ \"compat_tools\" {{ \"{name}\" {{ \"install_path\" \".\" }} }} }}");
+            write(&steam.join(format!("compatibilitytools.d/{name}/compatibilitytool.vdf")), &vdf);
+        }
+        let tools = |steam: &Path| -> Vec<String> {
+            let locator =
+                SteamLocator { home: home.clone(), steam_path: steam.to_path_buf(), system_roots: vec![], platform_roots: vec![] };
+            compat_tools(&locator).into_iter().map(|t| t.name).filter(|n| n.starts_with("GE-")).collect()
+        };
+        assert_eq!(tools(&flatpak), ["GE-Flatpak"]);
+        assert!(tools(&home.join(".local/share/Steam")).contains(&"GE-Native".to_string()));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub(super) enum Menu {
     Metadata,
     /// The active view mode's options (`view_mode.rs`); opens on click only.
     Display,
+    /// The Software tab's tools (`nav_tabs.rs`); opens on click only.
+    Software,
     /// Space-dependent Collection shortcuts (`toolbar`).
     Quick(super::toolbar::QuickMenu),
     /// Overflow menu for `shell.header.actions` beyond the 2 visible buttons.
@@ -92,10 +94,11 @@ impl CollectionView {
         if self.open_menu != Some(menu) {
             self.open_menu = Some(menu);
             self.menu_parts = PART_BUTTON;
-            self.nav_addons = 0;
-            self.nav_addons_close = None;
+            self.nav_flyout_parts = 0;
+            self.nav_flyout_close = None;
+            self.nav_flyout_pending = None;
             // A menu closed under the pointer saw no hover end.
-            self.pages.collection_hovered = false;
+            self.pages.nav_hovered = None;
         }
         self.menu_open = None;
         self.menu_close = None;
@@ -263,7 +266,7 @@ impl CollectionView {
         Some(match id {
             "nav.menu_button" => self.nav_dropdown(cx).into_any_element(),
             // The theme's layout gives the tabs their room.
-            "nav.tabs" => self.nav_tabs_strip(&super::nav_tabs::current(), w, window, cx)?.el,
+            "nav.tabs" => self.nav_tabs_strip(&self.nav_tabs(), w, window, cx)?.el,
             "search.box" => div().flex().flex_none().w(px(w.clamp(180., 360.))).child(self.search_box(window, cx)).into_any_element(),
             "view.filter_button" => self.view_dropdown(cx).into_any_element(),
             "view.quick_toolbar" => {
@@ -336,7 +339,7 @@ impl CollectionView {
         // the list's own; the tabs (`nav_tabs`), when there are any, come
         // between the ☰ button and the search and widen it by their own.
         let left_w = (list_w - 24.).max(300.);
-        let tabs = super::nav_tabs::current();
+        let tabs = self.nav_tabs();
         let strip = self.header_tabs(&tabs, left_w, window, cx);
         let strip_w = strip.as_ref().map_or(0., |s| s.width + 6.);
         let strip = strip.map(|s| s.el);
@@ -659,7 +662,9 @@ impl CollectionView {
     pub(super) fn offer_settings_data(&self, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.as_ref() else { return };
         let chain = self.selected.as_ref().map(|k| self.art.stage(k)).unwrap_or_default();
-        crate::pages::settings::offer(lib.settings.clone(), chain, self.library_offer(), cx);
+        // The view options may have saved some since the library was loaded.
+        let settings = self.settings_now().unwrap_or(&lib.settings).clone();
+        crate::pages::settings::offer(settings, chain, self.library_offer(), cx);
     }
 
     /// The library and its art, for the Settings page's Storage section.

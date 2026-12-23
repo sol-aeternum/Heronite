@@ -11,6 +11,7 @@ use super::CollectionView;
 use crate::dialogs::launch_state::{LaunchStateDialog, StateRow, ThumbRaw};
 use crate::dialogs::pick_rom::PickRomDialog;
 use crate::dialogs::scan_roms::{ScanInitial, ScanRomsDialog};
+use crate::services::software::SoftwareEvent;
 use crate::services::steam_library::SteamLibraryEvent;
 use crate::services::xbox_library::XboxLibraryEvent;
 use heronite_i18n::{tr, trn};
@@ -277,6 +278,7 @@ impl CollectionView {
         self.watch_steam_installs(cx);
         let steam = crate::services::steam_library(cx);
         cx.subscribe(&steam, |this, _, ev: &SteamLibraryEvent, cx| {
+            this.on_steam_dlc(ev, cx);
             let SteamLibraryEvent::Imported(report) = ev else { return };
             // One toast: a second would replace the first.
             let mut said: Vec<String> = Vec::new();
@@ -328,6 +330,12 @@ impl CollectionView {
                 shown = now;
                 cx.notify();
             }
+        })
+        .detach();
+        let software = crate::services::software(cx);
+        cx.subscribe(&software, |this, _, ev: &SoftwareEvent, cx| match ev {
+            SoftwareEvent::LibraryChanged => this.reload(cx),
+            SoftwareEvent::Toast(text, error) => this.show_toast(text.clone(), *error, cx),
         })
         .detach();
         if heronite_platform::supported(heronite_platform::Feature::XboxStore) {

@@ -12,6 +12,7 @@ mod protondb;
 mod review;
 mod rom_series_sample;
 mod sources;
+mod steam_capsules;
 mod steam_link;
 mod steam_tags;
 mod steamgriddb;

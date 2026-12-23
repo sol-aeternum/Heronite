@@ -1,13 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use heronite_i18n::tr;
 
 use crate::categories::Categories;
 use crate::collection::{group_by_status, FacetKind, Game, SortMode};
 use crate::library::CollectionGame;
 use crate::models::CompletionStatus;
+use crate::ratings;
 use crate::text::{facet_key, locale_cmp, parse_calendar_date};
 
 /// The field the Collection's list is split into sections by.
@@ -31,10 +32,15 @@ pub enum GroupBy {
     Playtime,
     InstallSize,
     Installed,
+    /// The month of the latest activity ([`last_activity`]) in the current
+    /// year, its year before.
+    Activity,
+    /// The user's own rating, in the sections of the scale it is given in.
+    Rating,
 }
 
 impl GroupBy {
-    pub const ALL: [GroupBy; 14] = [
+    pub const ALL: [GroupBy; 16] = [
         GroupBy::None,
         GroupBy::Status,
         GroupBy::Category,
@@ -47,6 +53,8 @@ impl GroupBy {
         GroupBy::Series,
         GroupBy::GameMode,
         GroupBy::Year,
+        GroupBy::Rating,
+        GroupBy::Activity,
         GroupBy::Playtime,
         GroupBy::InstallSize,
     ];
@@ -67,6 +75,8 @@ impl GroupBy {
             Self::Playtime => "playtime",
             Self::InstallSize => "installSize",
             Self::Installed => "installed",
+            Self::Activity => "activity",
+            Self::Rating => "rating",
         }
     }
 
@@ -96,6 +106,7 @@ pub struct GameExtras {
 #[derive(Clone, Copy, Default)]
 pub struct Organize<'a> {
     pub extras: Option<&'a GameExtras>,
+    /// The user's ratings, `1..=100` ([`crate::ratings`]).
     pub ratings: Option<&'a HashMap<String, u8>>,
     pub categories: Option<&'a Categories>,
     pub statuses: &'a [CompletionStatus],
@@ -140,6 +151,29 @@ impl Organize<'_> {
             None | Some("unavailable") if g.runner == "sideload" && installed.is_none() => None,
             _ => Some(self.platform(g)),
         }
+    }
+
+    /// The emulated system's name, `None` for any other game and for a ROM of an unknown system.
+    pub fn system<'g>(&'g self, g: &CollectionGame) -> Option<&'g str> {
+        let extras = self.extras?;
+        let name = extras.systems.get(&g.key).map(String::as_str).filter(|s| !s.is_empty())?;
+        // "other" is also the id of a system the user named, which keeps its name.
+        let unknown = name == "Other" && extras.system_ids.get(&g.key).is_none_or(|id| id == "other");
+        (!unknown).then_some(name)
+    }
+
+    /// Where a game comes from, in a word: the emulated system, else the store
+    /// (the store of every ROM is "Emulator", which says little).
+    pub fn origin<'g>(&'g self, g: &'g CollectionGame) -> &'g str {
+        self.system(g).unwrap_or(g.source_label)
+    }
+
+    /// The emulated systems among `games`, by name.
+    pub fn systems_of<'g>(&'g self, games: &[&CollectionGame]) -> Vec<&'g str> {
+        let mut names: Vec<&str> = games.iter().filter_map(|g| self.system(g)).collect();
+        names.sort_by(|a, b| locale_cmp(a, b));
+        names.dedup();
+        names
     }
 
     /// The emulated system, else Linux / Mac for a native game, else PC.
@@ -192,6 +226,27 @@ pub fn release_year(g: &CollectionGame) -> Option<i32> {
     g.release_date().and_then(release_ymd).map(|(y, _, _)| y)
 }
 
+/// When the player last did something with the game: its last play, or the
+/// day it was added (bought, for the stores that tell it) when that is later.
+/// Local time; a day alone counts from its start.
+pub fn last_activity(g: &CollectionGame, o: &Organize) -> Option<NaiveDateTime> {
+    let played = g.last_played.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok());
+    let played = played.map(|t| t.with_timezone(&Local).naive_local());
+    let added = o.added(g).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| d.and_time(NaiveTime::MIN));
+    played.max(added)
+}
+
+/// The [`GroupBy::Activity`] section of a time: its month in `this_year`, its
+/// year before (`(key, label)`; the keys sort newest first).
+fn activity_section(at: NaiveDateTime, this_year: i32) -> (String, String) {
+    if at.year() >= this_year {
+        let month = at.month();
+        (format!("{:04}-{month:02}", at.year()), heronite_i18n::month_name(month).to_owned())
+    } else {
+        (at.year().to_string(), at.year().to_string())
+    }
+}
+
 /// A key the sort compares; games without one go last.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SortValue {
@@ -215,6 +270,7 @@ pub fn sort_value(g: &CollectionGame, sort: SortMode, o: &Organize) -> Option<So
         }
         SortMode::Rating => o.rating(g).map(|r| Num(i64::from(r))),
         SortMode::CriticScore => g.critic_score().filter(|s| *s > 0.).map(|s| Num((s * 100.).round() as i64)),
+        SortMode::RecentActivity => last_activity(g, o).map(|t| Num(t.and_utc().timestamp())),
     }
 }
 
@@ -356,6 +412,7 @@ fn values_of(g: &CollectionGame, by: GroupBy, o: &Organize) -> Vec<(String, Stri
             .map(|e| vec![(facet_key(e), e.clone())])
             .unwrap_or_default(),
         GroupBy::Year => release_year(g).map(|y| vec![(y.to_string(), y.to_string())]).unwrap_or_default(),
+        GroupBy::Activity => last_activity(g, o).map(|at| vec![activity_section(at, Local::now().year())]).unwrap_or_default(),
         GroupBy::Playtime => {
             let (id, label, _) = playtime_ranges().into_iter().find(|(_, _, least)| g.playtime_minutes >= *least).expect("0 matches");
             vec![(id.into(), label.into())]
@@ -374,6 +431,7 @@ fn values_of(g: &CollectionGame, by: GroupBy, o: &Organize) -> Vec<(String, Stri
         }
         GroupBy::Installed if g.installed => vec![("yes".into(), tr!("Installed").into())],
         GroupBy::Installed => vec![("no".into(), tr!("Not installed").into())],
+        GroupBy::Rating => o.rating(g).map(|r| vec![ratings::scale().section(r)]).unwrap_or_default(),
     }
 }
 
@@ -387,6 +445,8 @@ fn empty_label(by: GroupBy) -> &'static str {
         GroupBy::Emulator => tr!("Not emulated"),
         GroupBy::GameMode => tr!("No game mode"),
         GroupBy::Year => tr!("Unknown year"),
+        GroupBy::Activity => tr!("No activity"),
+        GroupBy::Rating => tr!("Not rated"),
         _ => tr!("Other"),
     }
 }
@@ -433,7 +493,7 @@ pub fn group_games(filtered: &[Game], by: GroupBy, o: &Organize) -> Vec<GameGrou
         ids.iter().position(|id| *id == key).unwrap_or(usize::MAX)
     };
     sections.sort_by(|a, b| match by {
-        GroupBy::Year => b.0.cmp(&a.0),
+        GroupBy::Year | GroupBy::Activity | GroupBy::Rating => b.0.cmp(&a.0),
         GroupBy::Playtime | GroupBy::InstallSize | GroupBy::Installed => rank(&a.0).cmp(&rank(&b.0)),
         _ => locale_cmp(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)),
     });
@@ -660,6 +720,41 @@ mod tests {
     }
 
     #[test]
+    fn a_rom_comes_from_its_system_and_other_games_from_their_store() {
+        let rom = |key: &str| game(key, key, |_| {});
+        let games = [rom("snes"), rom("mega"), rom("mega2"), rom("unknown"), rom("named"), rom("pc")];
+        let of = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (games_key(&games, k), v.to_string())).collect();
+        let extras = GameExtras {
+            systems: of(&[
+                ("snes", "Super Nintendo"),
+                ("mega", "Mega Drive"),
+                ("mega2", "Mega Drive"),
+                ("unknown", "Other"),
+                ("named", "My Arcade"),
+            ]),
+            system_ids: of(&[
+                ("snes", "nintendo_super_nes"),
+                ("mega", "sega_genesis"),
+                ("mega2", "sega_genesis"),
+                ("unknown", "other"),
+                ("named", "other"),
+            ]),
+            ..Default::default()
+        };
+        let o = Organize { extras: Some(&extras), ..Default::default() };
+        let store = games[0].source_label;
+        let origins: Vec<_> = games.iter().map(|g| o.origin(g)).collect();
+        assert_eq!(origins, ["Super Nintendo", "Mega Drive", "Mega Drive", store, "My Arcade", store]);
+        let all: Vec<&CollectionGame> = games.iter().map(|g| g.as_ref()).collect();
+        assert_eq!(o.systems_of(&all), ["Mega Drive", "My Arcade", "Super Nintendo"]);
+        assert!(Organize::default().system(&games[0]).is_none());
+    }
+
+    fn games_key(games: &[Game], title: &str) -> String {
+        games.iter().find(|g| g.title == title).unwrap().key.clone()
+    }
+
+    #[test]
     fn groups_by_genre_year_and_ranges() {
         let games = vec![
             game("a", "Alpha", |s| {
@@ -685,5 +780,66 @@ mod tests {
         assert_eq!(size[0].id, "installSize:none");
         let all = group_games(&games, GroupBy::None, &o);
         assert_eq!(all[0].games.len(), 3);
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: u32) -> String {
+        let local = NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap().and_local_timezone(Local).unwrap();
+        local.to_rfc3339()
+    }
+
+    #[test]
+    fn recent_activity_takes_the_later_of_the_last_play_and_the_day_added() {
+        let year = Local::now().year();
+        let games = vec![
+            game("played", "Played", |s| s.last_played = Some(at(year, 1, 10, 20))),
+            game("bought", "Bought", |_| {}),
+            game("both", "Both", |s| s.last_played = Some(at(year - 3, 5, 1, 20))),
+            game("old", "Old", |s| s.last_played = Some(at(year - 1, 12, 31, 23))),
+            game("none", "None", |_| {}),
+        ];
+        let added = [("sideload_bought", format!("{year}-01-11")), ("sideload_both", format!("{}-02-01", year - 2))];
+        let extras = GameExtras { added: added.into_iter().map(|(k, d)| (k.to_owned(), d)).collect(), ..Default::default() };
+        let o = Organize { extras: Some(&extras), ..Default::default() };
+        let mut order: Vec<_> = games.iter().filter_map(|g| last_activity(g, &o).map(|t| (t, g.title.as_str()))).collect();
+        order.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let titles: Vec<_> = order.iter().map(|(_, t)| *t).collect();
+        assert_eq!(titles, ["Bought", "Played", "Old", "Both"], "an added day counts from its start, after a play the day before");
+        assert_eq!(sort_value(&games[4], SortMode::RecentActivity, &o), None);
+
+        let groups = group_games(&games, GroupBy::Activity, &o);
+        let summary: Vec<_> = groups.iter().map(|g| (g.id.clone(), g.name.clone(), g.games.len())).collect();
+        let (last, two) = ((year - 1).to_string(), (year - 2).to_string());
+        assert_eq!(
+            summary,
+            [
+                (format!("activity:{year}-01"), "January".to_string(), 2),
+                (format!("activity:{last}"), last.clone(), 1),
+                (format!("activity:{two}"), two.clone(), 1),
+                ("activity:".to_string(), "No activity".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn activity_sections_are_months_this_year_and_years_before() {
+        let day = |y, m| NaiveDate::from_ymd_opt(y, m, 15).unwrap().and_time(NaiveTime::MIN);
+        assert_eq!(activity_section(day(2026, 12), 2026), ("2026-12".into(), "December".into()));
+        assert_eq!(activity_section(day(2026, 3), 2026), ("2026-03".into(), "March".into()));
+        assert_eq!(activity_section(day(2025, 12), 2026), ("2025".into(), "2025".into()));
+        let mut keys = vec!["2025", "2026-03", "2026-12", "2019"];
+        keys.sort_by_key(|k| std::cmp::Reverse(*k));
+        assert_eq!(keys, ["2026-12", "2026-03", "2025", "2019"]);
+    }
+
+    #[test]
+    fn ratings_sort_and_split_the_list() {
+        let games = ["a", "b", "c", "d"].map(|k| game(k, k, |_| {}));
+        let ratings: HashMap<String, u8> = [("sideload_a", 100), ("sideload_b", 87), ("sideload_c", 80)].map(|(k, r)| (k.into(), r)).into();
+        let o = Organize { ratings: Some(&ratings), ..Default::default() };
+        let split: Vec<_> = group_games(&games, GroupBy::Rating, &o).iter().map(|g| (g.name.clone(), g.games.len())).collect();
+        assert_eq!(split, [("5 \u{2605}", 1), ("4\u{2013}4.5 \u{2605}", 2), ("Not rated", 1)].map(|(n, c)| (n.to_owned(), c)));
+        let mut order: Vec<_> = games.iter().map(|g| (sort_value(g, SortMode::Rating, &o), g.title.as_str())).collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0));
+        assert_eq!(order.iter().map(|(_, t)| *t).collect::<String>(), "abcd", "87 comes before 80, though both show in one section");
     }
 }

@@ -1,5 +1,6 @@
 //! A Steam game's launch options (`LaunchOptions` in `localconfig.vdf`) as the game settings the panel edits, and back.
 
+use heronite_data::game_config::NTSYNC_VARS;
 use heronite_launch::env::{gamescope_args, DXVK_FRAME_RATE};
 use heronite_launch::fps_limit::{self, FpsLimit, Hud, Method, Tools};
 use heronite_launch::gpu;
@@ -31,7 +32,8 @@ const SWITCHES: [(&str, &str); 7] = [
     (heronite_launch::env::KEY_PREFER_SDL, "PROTON_PREFER_SDL"),
 ];
 /// Switches that are on unless `VAR=1`.
-const INVERTED: [(&str, &str); 2] = [("enableEsync", "PROTON_NO_ESYNC"), ("enableFsync", "PROTON_NO_FSYNC")];
+const INVERTED: [(&str, &str); 3] =
+    [("enableEsync", "PROTON_NO_ESYNC"), ("enableFsync", "PROTON_NO_FSYNC"), ("enableNtsync", "PROTON_NO_NTSYNC")];
 /// What "use the dedicated GPU" sets (`setupEnvVars` with `nvidiaPrime`).
 const PRIME: [(&str, &str); 3] = gpu::PRIME;
 const DXVK_HUD: &str = "DXVK_HUD";
@@ -111,6 +113,11 @@ fn assignment(token: &str) -> Option<(String, String)> {
         .then(|| (key.to_string(), value.to_string()))
 }
 
+/// The path of [`crate::wrap`]'s script as `line` has it, when it runs the script.
+pub(crate) fn wrap_in(line: &str) -> Option<String> {
+    shlex::split(line)?.into_iter().find(|word| base_name(word) == WRAP_NAME)
+}
+
 fn base_name(token: &str) -> &str {
     token.rsplit('/').next().unwrap_or(token)
 }
@@ -181,12 +188,21 @@ fn read_env(mut env: Vec<(String, String)>, gamescope_on: bool, mako_launcher: O
     frame_gen::read(&mut env, mako_launcher, s);
     gpu::read_launch_options(&mut env, s);
     let has = |k: &str, v: &str| env.iter().any(|(key, value)| key == k && value == v);
+    // Older Esync and Off lines had no NTSync switch. Only an explicit zero, or a variable that
+    // turns NTSync on, opts back in.
+    let ntsync = has("PROTON_NO_NTSYNC", "0") || NTSYNC_VARS.iter().any(|var| has(var, "1"));
+    if !ntsync && (has("PROTON_NO_FSYNC", "1") || has("PROTON_NO_ESYNC", "1")) {
+        s.insert("enableNtsync".into(), Value::Bool(false));
+    }
     let prime = PRIME.iter().all(|(k, v)| has(k, v));
     let mangohud_on = s.get("showMangohud") == Some(&Value::Bool(true));
     // `DXVK_FRAME_RATE` and `VKD3D_FRAME_RATE` with the same value are one limit.
     let mut dxvk: Option<String> = None;
     let mut rest: Vec<Value> = Vec::new();
     for (key, value) in env {
+        if key == "PROTON_NO_NTSYNC" && value == "0" {
+            continue;
+        }
         let one = value == "1";
         if let Some((name, _)) = SWITCHES.iter().find(|(_, var)| *var == key).filter(|_| one) {
             s.insert((*name).into(), Value::Bool(true));
@@ -368,6 +384,9 @@ pub fn build_with(settings: &Settings, wrap: &str, probe: &dyn heronite_launch::
             set(var, "1");
         }
     }
+    if flag("enableNtsync") && (!flag("enableFsync") || !flag("enableEsync")) {
+        set("PROTON_NO_NTSYNC", "0");
+    }
     for (key, var) in SWITCHES {
         if flag(key) {
             set(var, "1");
@@ -515,6 +534,41 @@ mod tests {
 
     fn env(p: &Parsed) -> Vec<(String, String)> {
         heronite_launch::settings::GameSettings::from_map(&p.settings, "").env_options
+    }
+
+    #[test]
+    fn ntsync_disable_roundtrips_as_a_sync_setting() {
+        let line = "PROTON_NO_NTSYNC=1 %command%";
+        let p = parse(line);
+        assert_eq!(p.settings["enableNtsync"], false);
+        assert!(env(&p).is_empty());
+        assert_eq!(roundtrip(line), line);
+        assert_eq!(parse("").settings["enableNtsync"], true);
+    }
+
+    #[test]
+    fn legacy_sync_lines_are_distinct_from_explicit_ntsync() {
+        for old in ["PROTON_NO_FSYNC=1", "PROTON_NO_ESYNC=1", "PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1"] {
+            let line = format!("{old} %command%");
+            assert_eq!(parse(&line).settings["enableNtsync"], false);
+            assert_eq!(roundtrip(&line), format!("{old} PROTON_NO_NTSYNC=1 %command%"));
+        }
+        let nt = "PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 PROTON_NO_NTSYNC=0 %command%";
+        assert_eq!(parse(nt).settings["enableNtsync"], true);
+        assert_eq!(roundtrip(nt), nt);
+    }
+
+    #[test]
+    fn a_variable_that_turns_ntsync_on_is_kept_unless_the_line_turns_it_off() {
+        for var in ["PROTON_USE_NTSYNC=1", "WINENTSYNC=1"] {
+            let p = parse(&format!("PROTON_NO_FSYNC=1 {var} %command%"));
+            assert_eq!(p.settings["enableNtsync"], true);
+            assert_eq!(build(&p.settings, WRAP), format!("PROTON_NO_FSYNC=1 PROTON_NO_NTSYNC=0 {var} %command%"));
+            let off = format!("PROTON_NO_FSYNC=1 PROTON_NO_NTSYNC=1 {var} %command%");
+            assert_eq!(parse(&off).settings["enableNtsync"], false);
+            assert_eq!(roundtrip(&off), off);
+        }
+        assert_eq!(parse("PROTON_NO_FSYNC=1 PROTON_USE_NTSYNC=0 %command%").settings["enableNtsync"], false);
     }
 
     #[test]

@@ -119,6 +119,8 @@ impl CollectionView {
         let system = self.organize().copy_system(target);
         let mut vm = data::focus_vm(lib, &self.wiki, game, system.as_deref(), self.playing.contains_key(&target.app_name));
         vm.installed = target.installed;
+        vm.system = self.organize().system(game).map(|s| s.to_owned().into());
+        vm.emulator = self.game_extras.emulators.get(&game.key).map(|e| e.clone().into());
         vm
     }
 
@@ -376,6 +378,15 @@ impl CollectionView {
         let Some(g) = self.lib.as_ref().and_then(|l| l.get(key)) else { return };
         let Some(store) = g.facets[FacetKind::Store.index()].first().map(|i| i.value.to_string()) else { return };
         self.ui.facet_filters.store = vec![store];
+        self.save_ui();
+        self.refresh_groups();
+        cx.notify();
+    }
+
+    pub(super) fn filter_by_system_of(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(g) = self.lib.as_ref().and_then(|l| l.get(key)) else { return };
+        let Some(system) = self.organize().system(g).map(str::to_owned) else { return };
+        self.ui.systems = vec![system];
         self.save_ui();
         self.refresh_groups();
         cx.notify();

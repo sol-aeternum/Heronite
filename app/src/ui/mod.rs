@@ -3,9 +3,11 @@ pub(crate) mod adaptive_covers;
 pub mod colour_picker;
 pub mod controls;
 pub mod dialog;
+pub mod dlc;
 pub mod dropdown;
 pub mod fields;
 pub mod find;
+pub mod flip;
 pub mod game_actions;
 pub mod glass;
 pub mod hidden_parts;
@@ -19,7 +21,7 @@ pub mod video;
 mod window_area;
 pub mod window_controls;
 
-pub use scrollbar::{scrollbar_draggable, NoDragView};
+pub use scrollbar::{scroll_of, scrollbar_draggable, with_scrollbar, NoDragView, SHEET_BAR_INSET};
 pub use window_area::{content_bounds, content_size};
 
 use gpui_kit::prelude::*;
@@ -160,6 +162,20 @@ impl Render for TitledTip {
     }
 }
 
+/// `path` with the home folder written `~` (not on Windows, where `~` means nothing).
+pub fn tilde(path: &std::path::Path, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if !cfg!(windows) && !home.is_empty() && home != "/" => {
+            if rest.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", rest.to_string_lossy())
+            }
+        }
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
 struct Tip(SharedString);
 
 impl Render for Tip {
@@ -172,5 +188,22 @@ impl Render for Tip {
             .line_height(px(17.))
             .text_color(theme::text_primary())
             .child(self.0.clone())
+    }
+}
+
+// Windows writes no `~`: the test has nothing to say there.
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use std::path::Path;
+
+    use super::tilde;
+
+    #[test]
+    fn the_home_folder_is_written_tilde() {
+        assert_eq!(tilde(Path::new("/home/u/Applications"), "/home/u"), "~/Applications");
+        assert_eq!(tilde(Path::new("/home/u"), "/home/u"), "~");
+        assert_eq!(tilde(Path::new("/home/user2/x"), "/home/u"), "/home/user2/x");
+        assert_eq!(tilde(Path::new("/mnt/games"), ""), "/mnt/games");
+        assert_eq!(tilde(Path::new("/mnt/games"), "/"), "/mnt/games");
     }
 }

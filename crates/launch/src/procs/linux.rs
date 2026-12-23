@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use heronite_data::steam_roots::{self, SteamKind};
+
 use super::{program_matches, same_prefix, Procs, Sig, WinProgram, WINE_SERVICES};
 
 fn under(path: &std::path::Path, folder: &str) -> bool {
@@ -118,6 +120,10 @@ impl Procs for SystemProcs {
         // live native, Flatpak, or Snap Steam client in `/proc`.
         std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("gamescope")
             || crate::steam_launcher::has_running_steam(&crate::steam_launcher::steam_processes())
+    }
+
+    fn steam_kind_running(&self, kind: SteamKind) -> bool {
+        crate::steam_launcher::has_running_kind(&crate::steam_launcher::steam_processes(), kind)
     }
 
     fn is_alive(&self, pid: u32) -> bool {
@@ -238,6 +244,14 @@ impl Procs for SystemProcs {
         reaper_app(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
     }
 
+    fn flatpak_steam_app(&self, pid: u32) -> Option<String> {
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        if steam_roots::kind_of_cgroup(&cgroup) != steam_roots::SteamKind::Flatpak {
+            return None;
+        }
+        self.env_var(pid, "SteamAppId")
+    }
+
     fn boot_id(&self) -> Option<String> {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
@@ -304,6 +318,56 @@ impl Procs for SystemProcs {
         let value = env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(name.as_bytes())?.strip_prefix(b"="))?;
         Some(String::from_utf8_lossy(value).into_owned())
     }
+
+    fn sandboxed_steam_pids(&self) -> HashMap<u32, u32> {
+        flatpak_steam_client().map(namespace_pids).unwrap_or_default()
+    }
+}
+
+/// The pids of a process in each pid namespace it is in, ours first and its own last (the `NSpid`
+/// line of `/proc/<pid>/status`).
+fn parse_ns_pids(status: &str) -> Vec<u32> {
+    let Some(line) = status.lines().find_map(|l| l.strip_prefix("NSpid:")) else { return Vec::new() };
+    line.split_whitespace().map_while(|n| n.parse().ok()).collect()
+}
+
+fn pid_namespace(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()
+}
+
+/// This user's Flatpak Steam client process (`steam` in the Flatpak's cgroup).
+fn flatpak_steam_client() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let rd = std::fs::read_dir("/proc").ok()?;
+    rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()).find(|pid| {
+        std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == me)
+            && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "steam")
+            && std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| steam_roots::kind_of_cgroup(&c) == SteamKind::Flatpak)
+    })
+}
+
+/// Every process in the pid namespace of `member`, by its pid there, mapped to its pid here. Empty
+/// when `member` is in ours, or gone.
+fn namespace_pids(member: u32) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    let Some(theirs) = pid_namespace(member) else { return out };
+    if pid_namespace(std::process::id()).as_ref() == Some(&theirs) {
+        return out;
+    }
+    let Ok(rd) = std::fs::read_dir("/proc") else { return out };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+        let ids = parse_ns_pids(&status);
+        if let [_, .., inside] = ids[..] {
+            if pid_namespace(pid).as_ref() == Some(&theirs) {
+                out.insert(inside, pid);
+            }
+        }
+    }
+    out
 }
 
 fn in_wine_prefix(pid: u32, prefix: &str) -> bool {
@@ -324,6 +388,49 @@ mod tests {
         assert_eq!(windows_file_name("C:"), None);
         assert!(same_prefix("/p/game/pfx/", "/p/game") && same_prefix("/p/game", "/p/game/"));
         assert!(!same_prefix("/p/game2", "/p/game") && !same_prefix("/p/game/other", "/p/game") && !same_prefix("/x", ""));
+    }
+
+    #[test]
+    fn reads_the_pids_of_each_namespace() {
+        let status = "Name:\tsteam\nPid:\t81234\nNSpid:\t81234\t57\nNSpgid:\t81200\t3\n";
+        assert_eq!(parse_ns_pids(status), vec![81234, 57]);
+        assert_eq!(parse_ns_pids("Name:\tbash\nNSpid:\t4242\n"), vec![4242]);
+        assert_eq!(parse_ns_pids("Name:\told kernel\n"), Vec::<u32>::new());
+    }
+
+    /// A real pid namespace (`unshare`, when this system lets a user make one): its processes are
+    /// found by the pids they have in it.
+    #[test]
+    fn processes_of_another_pid_namespace_are_found_by_their_pid_there() {
+        let spawned = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "sh", "-c", "sleep 30 & wait"])
+            .spawn();
+        let Ok(mut unshare) = spawned else { return };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let inside = loop {
+            let shell = SystemProcs.children(unshare.id()).first().copied();
+            if let Some(shell) = shell {
+                if let Some(sleep) = SystemProcs.children(shell).first().copied() {
+                    break Some((shell, sleep));
+                }
+            }
+            if std::time::Instant::now() >= deadline || unshare.try_wait().ok().flatten().is_some() {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let found = inside.map(|(shell, _)| namespace_pids(shell));
+        // The namespace ends with its first process.
+        match inside {
+            Some((shell, _)) => SystemProcs.signal(shell, Sig::Kill),
+            None => {
+                let _ = unshare.kill();
+            }
+        }
+        let _ = unshare.wait();
+        let (Some((shell, sleep)), Some(found)) = (inside, found) else { return };
+        assert_eq!(found, HashMap::from([(1, shell), (2, sleep)]));
+        assert!(namespace_pids(std::process::id()).is_empty(), "our own namespace needs no lookup");
     }
 
     #[test]

@@ -264,6 +264,123 @@ fn steam_games_are_found_through_the_log_and_followed_until_exit() {
     assert!(ts["steam_400"]["firstPlayed"].is_string());
 }
 
+/// A Flatpak Steam's log names the game by its pid in the sandbox, and Flatpak's portal starts the
+/// game, in a sandbox beside Steam's: Stop closes it though it is no child of the process named.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_closes_a_game_a_flatpak_steam_runs_in_a_sandbox_beside_its_own() {
+    use heronite_launch::runtime::StopOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path().join("heroic"));
+    let home = dir.path().join("home");
+    let root = heronite_data::steam_roots::flatpak_steam_root(&home);
+    let log = root.join("logs/console_log.txt");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "").unwrap();
+    let steam = SteamLocator { home, steam_path: root.clone(), system_roots: vec![], platform_roots: vec![root] };
+    let (tx, rx) = channel();
+    let procs = Arc::new(FakeProcs::new());
+    let launcher = Launcher::new(paths, steam, Arc::new(FakeSpawner::new()), procs.clone(), fast_cfg(), tx);
+    // (pid here, pid in the sandbox, name, parent, the app in its environment)
+    for (pid, inside, comm, parent, app) in [
+        (81000, 12, "steam", None, None),
+        (81234, 57, "reaper", Some(81000), None),
+        (82000, 60, "pv-adverb", None, Some("400")),
+        (82001, 61, "game", Some(82000), Some("400")),
+        (83000, 70, "other-game", None, Some("4000")),
+    ] {
+        procs.start(pid, comm, parent);
+        procs.set_sandboxed_steam_pid(inside, pid);
+        if let Some(app) = app {
+            procs.set_env_var(pid, "SteamAppId", app);
+        }
+    }
+    let plan = LaunchPlan::SteamUri { app_id: "400".into(), uri: "steam://rungameid/400".into(), extras: Default::default() };
+    launcher.launch(request("steam_400", plan)).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"Game process added : AppID 400 \"x\" ProcID 57\n").unwrap();
+    let LaunchEvent::Running { pid, .. } = next(&rx) else { panic!() };
+    assert_eq!(pid, 81234);
+
+    launcher.stop_with("steam_400", StopOptions { kill_steam_processes: true });
+    let told: std::collections::BTreeSet<u32> = procs.signals().into_iter().map(|(pid, _)| pid).collect();
+    assert_eq!(told, [81234, 82000, 82001].into(), "the game, not Steam nor another game");
+}
+
+/// A game of the Flatpak Steam, with a native Steam installed too and running: the Flatpak gets the
+/// link, and is the one closed after the game.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_two_steams_the_one_with_the_game_is_asked_and_closed() {
+    use heronite_data::steam_roots::{flatpak_steam_root, SteamKind};
+    use heronite_launch::probe::FakeProbe;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths::at(dir.path().join("heroic"));
+    fs::create_dir_all(dir.path().join("heroic")).unwrap();
+    let config = r#"{"defaultSettings":{"heroniteCloseSteamAfterGame":true,"heroniteStartSteamSilent":false}}"#;
+    fs::write(paths.global_config(), config).unwrap();
+    let home = dir.path().join("home");
+    let (native, flatpak) = (home.join(".local/share/Steam"), flatpak_steam_root(&home));
+    for folder in [native.join("config"), flatpak.join("config"), flatpak.join("steamapps"), flatpak.join("logs")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(flatpak.join("steamapps/appmanifest_400.acf"), r#""AppState" { "appid" "400" "StateFlags" "4" }"#).unwrap();
+    let log = flatpak.join("logs/console_log.txt");
+    fs::write(&log, "").unwrap();
+    let steam = SteamLocator {
+        home: home.clone(),
+        steam_path: native.clone(),
+        system_roots: vec![],
+        platform_roots: vec![native, flatpak.clone()],
+    };
+    let (tx, rx) = channel();
+    let (spawner, procs) = (Arc::new(FakeSpawner::new()), Arc::new(FakeProcs::new()));
+    let launcher = Launcher::new(paths, steam, spawner.clone(), procs.clone(), fast_cfg(), tx);
+    let probe =
+        FakeProbe::new(home.to_str().unwrap()).with_bin("steam", "/usr/bin/steam").with_bin("com.valvesoftware.Steam", "/exports/steam");
+    launcher.set_prep_services(PrepServices { probe: Arc::new(probe), ..Default::default() });
+    procs.set_running_steams(&[SteamKind::Native]);
+
+    let plan = LaunchPlan::SteamUri { app_id: "400".into(), uri: "steam://rungameid/400".into(), extras: Default::default() };
+    launcher.launch(request("steam_400", plan)).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    wait_until("uri opened", || spawner.uris() == ["steam://rungameid/400"]);
+    procs.set_running_steams(&[SteamKind::Native, SteamKind::Flatpak]);
+    procs.start(7777, "game", None);
+    procs.set_sandboxed_steam_pid(57, 7777);
+    fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"Game process added : AppID 400 x ProcID 57\n").unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    procs.exit(7777);
+    assert!(matches!(next(&rx), LaunchEvent::Exited { .. }));
+    wait_until("Steam closed", || spawner.uris().last().is_some_and(|u| u == "steam://exit"));
+    assert_eq!(spawner.steam_installs(), [Some(flatpak.clone()), Some(flatpak)]);
+}
+
+/// A software tool listed with the games opens and is over at once: nothing is tracked, played or
+/// written down.
+#[test]
+fn software_opens_and_leaves_no_history() {
+    use heronite_data::models::LocalGameMeta;
+    use heronite_data::software::{Launch, LAUNCH_KEY, LAUNCH_KIND, SOURCE};
+    let r = rig();
+    let launch = Launch { target: "obs".into(), ..Default::default() };
+    let game = heronite_data::models::GameInfo { runner: "sideload".into(), app_name: "software_1".into(), ..Default::default() };
+    let mut meta = LocalGameMeta { source: SOURCE.into(), launch_kind: LAUNCH_KIND.into(), ..Default::default() };
+    let ctx = heronite_launch::plan::PlanContext::load(&r.paths);
+    let probe = heronite_launch::probe::FakeProbe::new("/h");
+    let plan = |meta: &LocalGameMeta| heronite_launch::plan::build_plan(&ctx, &probe, &game, Some(meta), &Default::default());
+    assert!(matches!(plan(&meta), LaunchPlan::Unavailable(_)));
+    meta.extra.insert(LAUNCH_KEY.into(), serde_json::to_value(&launch).unwrap());
+
+    r.launcher.launch(request("software_1", plan(&meta))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    let LaunchEvent::Exited { record, elapsed, .. } = next(&r.rx) else { panic!() };
+    assert!(record.is_none() && elapsed.is_zero());
+    assert_eq!(r.spawner.software(), [launch]);
+    assert!(!r.launcher.is_running("software_1"));
+    assert!(!r.paths.timestamps().exists() && !r.paths.sessions().exists());
+}
+
 #[test]
 fn steam_extras_run_around_the_game_steam_starts() {
     let dir = tempfile::tempdir().unwrap();

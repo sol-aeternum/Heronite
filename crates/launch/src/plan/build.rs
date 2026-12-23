@@ -29,6 +29,10 @@ pub fn build_plan_with_settings(
     settings: &GameSettings,
     opts: &LaunchOptions,
 ) -> LaunchPlan {
+    // A software tool listed with the games: nothing of a game's launch is for it.
+    if let Some(m) = meta.filter(|m| game.runner == "sideload" && m.launch_kind == heronite_data::software::LAUNCH_KIND) {
+        return crate::software::plan(m);
+    }
     // A store client starts these games, with the client's settings (its
     // sandbox and Wine) under what the game sets of the client's start
     // (`client_game`). Their umu id stays `umu-0`.
@@ -107,6 +111,12 @@ fn build_browser(game: &GameInfo) -> LaunchPlan {
 fn build_itch(ctx: &PlanContext, probe: &dyn Probe, game: &GameInfo, settings: &GameSettings, opts: &LaunchOptions) -> LaunchPlan {
     if !game.is_installed {
         return LaunchPlan::Unavailable(tr!("This itch.io game is not installed").into());
+    }
+    // A program picked in the game settings is of one of the game's installed files: another one starts its own.
+    let picked = std::path::Path::new(&settings.target_exe);
+    if game.other_installs().iter().any(|folder| picked.starts_with(folder)) {
+        let own = GameSettings { target_exe: String::new(), ..settings.clone() };
+        return executable_plan(ctx, probe, game, None, &own, opts);
     }
     executable_plan(ctx, probe, game, None, settings, opts)
 }
@@ -330,6 +340,9 @@ fn command_plan(
     }
     notes.extend(fg.notes.into_iter().chain(wp.notes));
     let mut parts = wp.wrappers;
+    if umu.is_none() {
+        parts.extend(program_file.as_deref().and_then(|p| crate::nixos::game_runner(probe, settings, p)));
+    }
     parts.extend(["/bin/sh".to_string(), "-c".to_string(), format!("{command} \"$@\""), "sh".to_string()]);
     parts.extend(extra);
     let program = parts.remove(0);
@@ -405,6 +418,9 @@ pub(crate) fn native_plan(
     notes.extend(fg.notes.into_iter().chain(wp.notes));
 
     let mut parts = wp.wrappers;
+    if umu.is_none() {
+        parts.extend(crate::nixos::game_runner(probe, settings, executable));
+    }
     parts.push(executable.to_string());
     parts.extend(extra);
     let program = parts.remove(0);

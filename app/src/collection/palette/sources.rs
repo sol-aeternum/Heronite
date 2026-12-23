@@ -41,6 +41,8 @@ pub(crate) enum Act {
     ManageStatuses,
     /// The library fields manager (genres, companies...).
     ManageFields,
+    /// "Group ROM versions".
+    MergeVersions,
     /// "Update metadata" (the selection's games, else the games on screen).
     UpdateMetadata,
     /// "Review matches" on every game waiting for review.
@@ -236,10 +238,11 @@ fn section_help(s: Section) -> &'static str {
         Section::Appearance => tr!("Page background, blur, covers"),
         Section::QuickLauncher => tr!("Shortcut that opens the launcher from anywhere"),
         Section::ConsoleMode => tr!("Themes, tabs, covers and controls of the TV mode"),
+        Section::Hooks => tr!("Your scripts when Heronite or a game opens or closes"),
         Section::Advanced => tr!("Folders, cache, copy settings"),
         Section::GameDefaults => tr!("Values new games start with"),
         Section::Downloads => tr!("Store downloads and updates"),
-        Section::Library => tr!("Hidden games, favourites, recent games"),
+        Section::Library => tr!("Hidden games, ratings, favourites, recent games"),
         Section::Launchers if cfg!(windows) => tr!("Bring in games from Heroic and Playnite"),
         Section::Launchers => tr!("Bring in games from Heroic, Lutris, Bottles and Faugus"),
         Section::Integrations => tr!("Sunshine or Apollo, so Moonlight can start your games"),
@@ -251,6 +254,7 @@ fn section_help(s: Section) -> &'static str {
         Section::Controls => tr!("What every controller button does, and changing them"),
         Section::Overlay => crate::overlay::labels::palette_help(),
         Section::Replay => tr!("Last seconds of a game, saved with Guide + X"),
+        Section::MangoHud => tr!("What the HUD shows over games and how it looks"),
         Section::Metadata => tr!("Sources of details and pictures, their order and keys"),
         Section::Extensions => tr!("Installed extensions, permissions and settings"),
         Section::Achievements => tr!("RetroAchievements account, Steam key, notifications"),
@@ -280,6 +284,7 @@ fn page_name_en(p: Page) -> &'static str {
         Page::Ubisoft => "ubisoft connect",
         Page::Rockstar => "rockstar games",
         Page::Emulators => "emulators",
+        Page::Software => "software tools",
         Page::Statistics => "statistics",
         Page::Settings => "settings",
         Page::Ext(_) => "extension",
@@ -332,6 +337,12 @@ pub(super) fn static_entries() -> Vec<Entry> {
     v.push(page(Page::Ubisoft, ubisoft, "", "ubisoft connect uplay loja"));
     v.push(page(Page::Rockstar, rockstar, "", "rockstar social club gta red dead loja"));
     v.push(page(Page::Emulators, tr!("Emulators and ROM folders"), "Ctrl 5", "emulator rom retro console emulador emuladores"));
+    v.push(page(
+        Page::Software,
+        tr!("Programs you use beside your games"),
+        "",
+        "software tools apps programs obs ferramentas programas aplicativos herramientas",
+    ));
     v.push(page(
         Page::Statistics,
         tr!("Play time and habits"),
@@ -462,6 +473,14 @@ pub(super) fn static_entries() -> Vec<Entry> {
         "fields names duplicates merge rename genres companies developers publishers series themes features platforms clean campos nomes duplicados mesclar renomear generos empresas plataformas limpar",
     ));
     v.push(action(
+        Act::MergeVersions,
+        "merge-versions",
+        tr!("Group ROM versions…"),
+        tr!("One card for a game's regions, hacks and translations"),
+        Icon::SportsEsports,
+        "merge rom versions regions revisions hacks translations duplicates copies group retro mesclar juntar versoes regioes traducoes duplicados copias agrupar",
+    ));
+    v.push(action(
         Act::UpdateMetadata,
         "update-metadata",
         tr!("Update metadata\u{2026}"),
@@ -544,6 +563,7 @@ pub(super) fn view_entries(ui: &UiState, facets: &FacetOptions, categories: &Cat
     for (mode, id, title) in [
         (SortMode::Title, "title", tr!("Sort by title")),
         (SortMode::LastPlayed, "last-played", tr!("Sort by last played")),
+        (SortMode::RecentActivity, "recent-activity", tr!("Sort by recent activity")),
         (SortMode::Playtime, "playtime", tr!("Sort by playtime")),
         (SortMode::DateAdded, "date-added", tr!("Sort by date added")),
         (SortMode::TimesPlayed, "times-played", tr!("Sort by times played")),
@@ -685,9 +705,11 @@ pub(super) fn view_entries(ui: &UiState, facets: &FacetOptions, categories: &Cat
         (GroupBy::Series, tr!("Group by series")),
         (GroupBy::GameMode, tr!("Group by game mode")),
         (GroupBy::Year, tr!("Group by release year")),
+        (GroupBy::Activity, tr!("Group by recent activity")),
         (GroupBy::Playtime, tr!("Group by playtime")),
         (GroupBy::InstallSize, tr!("Group by install size")),
         (GroupBy::Installed, tr!("Group by installation")),
+        (GroupBy::Rating, tr!("Group by your rating")),
         (GroupBy::None, tr!("Stop grouping")),
     ] {
         let mut e = cmd(
@@ -1016,6 +1038,14 @@ pub(super) fn action_entries(key: &str, game_title: &str, items: &[GameActionIte
 /// A status entry of a game's action list.
 pub(super) fn is_status(e: &Entry) -> bool {
     matches!(e.act, Act::Game(_, GameAction::Status(_)))
+}
+
+pub(super) fn is_rating(e: &Entry) -> bool {
+    matches!(e.act, Act::Game(_, GameAction::Rate(_)))
+}
+
+pub(super) fn clears_rating(e: &Entry) -> bool {
+    matches!(e.act, Act::Game(_, GameAction::Rate(None)))
 }
 
 #[cfg(test)]

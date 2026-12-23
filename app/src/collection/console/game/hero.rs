@@ -125,6 +125,8 @@ pub(super) fn detail_facts(f: &FocusVm) -> Vec<(SharedString, String)> {
         f.status.as_ref().map(|s| (SharedString::from(tr!("Status")), s.name.to_string())),
         f.score.map(|s| (SharedString::from(tr!("Score")), format!("{s:.0}"))),
         Some((SharedString::from(tr!("Library")), f.library.to_string())),
+        f.system.as_ref().map(|s| (SharedString::from(tr!("System")), s.to_string())),
+        f.emulator.as_ref().map(|e| (SharedString::from(tr!("Emulator")), e.to_string())),
     ];
     head.into_iter().flatten().chain(f.details.iter().map(|d| (d.label.clone(), detail_text(&d.value)))).collect()
 }
@@ -232,7 +234,7 @@ impl CollectionView {
             .border_3()
             .border_color(if focused { theme::console_focus().into() } else { transparent_black() })
             .when(focused, |d| d.shadow(kit::shadow(0.5, 8., 24.)))
-            .children(src.map(|s| img(s).size_full().object_fit(ObjectFit::Cover)))
+            .children(src.map(|s| img(s).size_full().rounded(u(9.)).object_fit(ObjectFit::Cover)))
     }
 
     /// Opens screenshot `i` full screen.
@@ -342,7 +344,7 @@ impl CollectionView {
 
         let name = self.console_name(&g, HeroSize { title: 58., logo: (520., 128.), ..HeroSize::default() }, window);
         // No status pill: the Status button shows it.
-        let facts = div().text_size(u(16.)).text_color(theme::text_muted()).child(Self::console_facts(&g));
+        let facts = div().text_size(u(16.)).text_color(theme::text_muted()).child(self.console_facts(&g));
         let buttons_row = div().flex().gap(u(12.)).mt(u(8.)).children(btns.iter().enumerate().map(|(i, b)| {
             // A click: up from the screenshots, ← → to the button, A.
             let mut pads = if in_content { vec![Pad::Up] } else { Vec::new() };
@@ -454,7 +456,7 @@ impl CollectionView {
                     .rounded(u(12.))
                     .overflow_hidden()
                     .bg(kit::ink(0.08))
-                    .children(cover.map(|c| img(c).size_full().object_fit(ObjectFit::Cover))),
+                    .children(cover.map(|c| img(c).size_full().rounded(u(12.)).object_fit(ObjectFit::Cover))),
             )
             .child(
                 div()

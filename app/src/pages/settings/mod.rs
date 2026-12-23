@@ -10,11 +10,14 @@ mod cloud;
 mod console;
 mod console_mode;
 mod controls;
+mod defaults;
 pub(crate) mod extensions;
+mod hooks;
 mod integrations;
 mod launchers;
 mod library;
 pub mod logs;
+mod mangohud;
 mod metadata;
 mod mods;
 mod nav_keys;
@@ -50,13 +53,14 @@ use heronite_images::ImageRef;
 use heronite_sync::cloud::Upload;
 
 use super::{Page, PageCtx, PageEvent};
-use crate::dialogs::settings_panel::logic::{Section as HSection, DEFAULT_SECTIONS};
-use crate::dialogs::settings_panel::{GlobalView, SettingsPanel, Target};
+use crate::dialogs::settings_panel::logic::Section as HSection;
+use crate::dialogs::settings_panel::{GlobalView, SettingsPanel};
 use crate::icons::Icon;
 use crate::theme;
-use crate::ui::controls::{close_button, help_text, icon_button, kbd, nav_pill, page_heading, tabs};
+use crate::ui::controls::{close_button, help_text, icon_button, kbd, nav_pill, page_heading};
 use crate::ui::fields::search_box_with;
 use crate::ui::glass::glass_panel;
+use crate::ui::{with_scrollbar, SHEET_BAR_INSET};
 
 const FIND_FRAMES: u8 = 30;
 
@@ -139,12 +143,17 @@ pub struct SettingsPage {
     section: Section,
     global: Option<Entity<SettingsPanel>>,
     defaults: Option<Entity<SettingsPanel>>,
+    /// The section list shows the categories under Game defaults.
+    defaults_open: bool,
+    /// The window is narrow: the list is a column of icons.
+    compact: bool,
     defaults_section: HSection,
     library: library::State,
     launchers: launchers::State,
     integrations: integrations::State,
     overlay: overlay::State,
     replay: replay::State,
+    mangohud: mangohud::State,
     quick_launch: quick_launch::State,
     extensions: extensions::State,
     mods: mods::State,
@@ -163,7 +172,9 @@ pub struct SettingsPage {
     nav_query: String,
     nav_lang: heronite_i18n::Lang,
     nav_focus: FocusHandle,
-    nav_cursor: Option<usize>,
+    /// The list's item the keyboard is on (not its number: the lines under
+    /// Game defaults come and go above the rest).
+    nav_cursor: Option<search::Pick>,
     nav_bounds: nav_keys::ItemBounds,
     content_scroll: ScrollHandle,
     find_frames: u8,
@@ -182,10 +193,10 @@ impl SettingsPage {
             .filter(|s| s.available())
             .unwrap_or(Section::General);
         let defaults_section = match parts.next() {
-            Some("performance" | "other" | "gamescope") => HSection::Performance,
-            Some("launch" | "advanced") => HSection::Launch,
-            Some("gpu") => HSection::Gpu,
-            _ => DEFAULT_SECTIONS[0],
+            Some("start") => HSection::Start,
+            Some("graphics") => HSection::Graphics,
+            Some("performance") => HSection::Performance,
+            _ => HSection::Compatibility,
         };
         let (settings, chain, library) = match cx.has_global::<Offer>().then(|| cx.remove_global::<Offer>()) {
             Some(o) => (o.settings, o.chain, o.library),
@@ -241,6 +252,7 @@ impl SettingsPage {
             integrations: integrations::State::new(window, cx),
             overlay: overlay::State::new(&ctx, cx),
             replay: replay::State::new(&ctx, cx),
+            mangohud: mangohud::State::new(window, cx),
             quick_launch: quick_launch::State::new(cx),
             extensions: Default::default(),
             mods: mods::State::new(window, cx),
@@ -267,6 +279,8 @@ impl SettingsPage {
             section,
             global: None,
             defaults: None,
+            defaults_open: true,
+            compact: false,
             defaults_section,
         };
         this.on_section_shown(window, cx);
@@ -342,10 +356,11 @@ impl SettingsPage {
                 console_mode::library_changed(self);
             }
         }
+        // Before the section shows: Library then has no first read to do.
+        self.library.reload(&self.ctx, cx);
         if let Some(section) = take_requested_section(cx) {
             self.select(section, window, cx);
         }
-        self.library.reload(&self.ctx, cx);
         self.logs.refresh(cx);
         let data_paths = self.ctx.data_paths.clone();
         cx.spawn(async move |this, cx| {
@@ -414,6 +429,7 @@ impl SettingsPage {
             return;
         }
         self.section = section;
+        self.content_scroll.set_offset(Point::default());
         self.error = None;
         self.dismiss_confirms();
         if let (Some(view), Some(panel)) = (section.global_view(), self.global.clone()) {
@@ -435,14 +451,17 @@ impl SettingsPage {
             console_mode::hidden(self, window);
         }
         match self.section {
+            Section::Library => self.library.shown(&self.ctx, cx),
             Section::Advanced => self.advanced.measure(&self.ctx, cx),
             Section::About => self.about.load(&self.ctx, cx),
+            Section::Hooks => hooks::shown(cx),
             Section::Screenshots => self.screenshots.shown(cx),
             Section::Achievements => achievements::shown(self, cx),
             Section::Controls => controls::shown(self, cx),
             Section::Overlay => overlay::shown(cx),
             Section::Launchers => launchers::shown(self, cx),
             Section::Replay => replay::shown(self, cx),
+            Section::MangoHud => mangohud::shown(self, window, cx),
             Section::Saves => saves::State::shown(self, window, cx),
             Section::Storage => storage::State::shown(self, cx),
             Section::Mods => mods::shown(cx),
@@ -463,30 +482,6 @@ impl SettingsPage {
             self.global = Some(panel);
         }
         self.global.clone().expect("created above")
-    }
-
-    fn defaults_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let section = self.defaults_section;
-        if self.defaults.is_none() {
-            let data_paths = self.ctx.data_paths.clone();
-            let panel = cx.new(|cx| SettingsPanel::new(data_paths, Target::Defaults, section, window, cx));
-            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
-            self.defaults = Some(panel);
-        }
-        let panel = self.defaults.clone().expect("created above");
-        let items: Vec<(HSection, &'static str)> = DEFAULT_SECTIONS.iter().map(|s| (*s, s.label())).collect();
-        let entity = cx.entity().downgrade();
-        let sub = panel.clone();
-        let bar = tabs("gdef", &items, section, move |s, window, cx| {
-            sub.update(cx, |p, cx| p.set_section(s, window, cx));
-            entity
-                .update(cx, |this, cx| {
-                    this.defaults_section = s;
-                    cx.notify();
-                })
-                .ok();
-        });
-        div().flex().flex_col().gap(px(16.)).child(bar).child(panel).into_any_element()
     }
 
     /// `body` above the row saying whether it goes to the cloud account
@@ -526,11 +521,18 @@ impl SettingsPage {
             ix - 1
         };
         let layer = |ix: usize, radius: f32| nav_keys::item_layer(&self.nav_bounds, ix, cursor == Some(ix), px(radius));
+        let listed = self.nav_query.is_empty() && self.defaults_listed();
         let pill = |s: Section, ix: usize, cx: &mut Context<Self>| {
-            nav_pill(SharedString::from(format!("settings-nav-{s:?}")), nav_icon(s), s.label(), self.section == s)
+            // Open over its categories, the one shown has the tint.
+            let active = self.section == s && !(s == Section::GameDefaults && listed);
+            nav_pill(SharedString::from(format!("settings-nav-{s:?}")), nav_icon(s), s.label(), active)
                 .relative()
                 .child(layer(ix, 999.))
-                .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(ix, search::Pick::Section(s), window, cx)))
+                .when(s == Section::GameDefaults && self.section == s && self.nav_query.is_empty(), |d| {
+                    let mark = if listed { Icon::ExpandLess } else { Icon::ExpandMore };
+                    d.child(div().flex_1()).child(crate::ui::icon(mark, px(16.), theme::text_muted()))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(search::Pick::Section(s), window, cx)))
         };
         if self.nav_query.is_empty() {
             for (group, sections) in Section::GROUPS {
@@ -541,6 +543,10 @@ impl SettingsPage {
                     col.child(div().px(px(12.)).pt(px(12.)).pb(px(5.)).text_size(px(12.)).text_color(theme::text_muted()).child(tr(group)));
                 for s in sections.iter().copied().filter(|s| s.available()) {
                     col = col.child(pill(s, next(), cx));
+                    if s == Section::GameDefaults && listed {
+                        let lines = self.defaults_lines(|| layer(next(), 999.), cx);
+                        col = col.child(lines);
+                    }
                 }
             }
         } else {
@@ -586,42 +592,14 @@ impl SettingsPage {
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::ink_a(0.05)).text_color(theme::text_bright()))
                         .child(div().flex_1().min_w_0().child(search::shown(setting.label)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(ix, pick, window, cx)));
+                        .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(pick, window, cx)));
                     sub = sub.child(hint(row, enter(ix, pick), false));
                 }
                 col = col.child(sub);
             }
         }
-        // The list's size is known only after it is laid out: draw once more
-        // so the scrollbar shows from the start.
-        if self.nav_scroll.bounds().size.height <= px(0.) {
-            let view = cx.entity_id();
-            cx.defer(move |cx| cx.notify(view));
-        }
-        let scroll = self.nav_scroll.clone();
-        let scrollbar = crate::ui::scrollbar_draggable(
-            "settings-nav-scrollbar",
-            scroll.offset().y,
-            scroll.max_offset().y,
-            scroll.bounds().size.height,
-            {
-                let (scroll, weak) = (scroll.clone(), cx.entity().downgrade());
-                move |distance, _, cx| {
-                    scroll.set_offset(point(px(0.), px(-distance)));
-                    weak.update(cx, |_, cx| cx.notify()).ok();
-                }
-            },
-            None,
-        );
-        div()
-            .relative()
-            .flex_none()
-            .w(px(NAV_W))
-            .h_full()
-            .border_r_1()
-            .border_color(theme::row_separator())
-            .child(col)
-            .children(scrollbar.map(|b| b.right(px(2.))))
+        let list = div().flex_none().w(px(NAV_W)).h_full().border_r_1().border_color(theme::row_separator()).child(col);
+        with_scrollbar(list, "settings-nav-scrollbar", &self.nav_scroll, 2., 0.)
     }
 
     /// The section list of a narrow window: the search's button, then an
@@ -687,11 +665,12 @@ impl SettingsPage {
                         .tooltip(crate::ui::tooltip(s.label()))
                         .child(crate::ui::icon(nav_icon(s), px(18.), if active { theme::accent() } else { theme::nav_text() }))
                         .when(!self.nav_open, |d| d.child(nav_keys::item_layer(&self.nav_bounds, at, cursor == Some(at), px(12.))))
-                        .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(at, search::Pick::Section(s), window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.nav_clicked(search::Pick::Section(s), window, cx))),
                 );
             }
         }
-        div().relative().flex_none().w(px(RAIL_W)).h_full().border_r_1().border_color(theme::row_separator()).child(col)
+        let list = div().flex_none().w(px(RAIL_W)).h_full().border_r_1().border_color(theme::row_separator()).child(col);
+        with_scrollbar(list, "settings-rail-scrollbar", &self.rail_scroll, 0., 0.)
     }
 
     /// The whole section list over the page of a narrow window, while the
@@ -733,7 +712,15 @@ impl SettingsPage {
     /// Game defaults tab, scrolled to it, flashing for a moment).
     fn pick(&mut self, pick: search::Pick, window: &mut Window, cx: &mut Context<Self>) {
         let (section, setting) = match pick {
+            // Again on Game defaults: its lines fold or open.
+            search::Pick::Section(Section::GameDefaults) if self.section == Section::GameDefaults && self.nav_query.is_empty() => {
+                return self.toggle_defaults_list(cx);
+            }
             search::Pick::Section(section) => (section, None),
+            search::Pick::Defaults(tab) => {
+                self.show_defaults(tab, window, cx);
+                (Section::GameDefaults, None)
+            }
             search::Pick::Setting(section, setting) => (section, Some(setting)),
         };
         if self.nav_open {
@@ -747,10 +734,8 @@ impl SettingsPage {
             return;
         };
         if let Some(tab) = setting.tab {
-            self.defaults_section = tab;
-            if let Some(panel) = self.defaults.clone() {
-                panel.update(cx, |p, cx| p.set_section(tab, window, cx));
-            }
+            self.show_defaults(tab, window, cx);
+            self.defaults_panel(window, cx).update(cx, |p, _| p.uncover(setting.label));
         }
         if section == Section::Cloud {
             cloud::reveal(self, setting.label);
@@ -760,6 +745,9 @@ impl SettingsPage {
         }
         if section == Section::Replay {
             replay::reveal(self, setting.label);
+        }
+        if section == Section::MangoHud {
+            mangohud::reveal(self, setting.label);
         }
         if section == Section::Metadata {
             metadata::reveal(self, setting.label);
@@ -857,6 +845,7 @@ impl SettingsPage {
             Section::Launchers => launchers::render(self, cx),
             Section::Integrations => integrations::render(self, window, cx),
             Section::Replay => replay::render(self, window, cx),
+            Section::MangoHud => mangohud::render(self, window, cx),
             Section::QuickLauncher => quick_launch::render(self, window, cx),
             Section::Extensions => extensions::render(self, window, cx),
             Section::Appearance => Self::collection_section(appearance::render(self, window, cx), self.error.clone()),
@@ -885,6 +874,7 @@ impl SettingsPage {
             }
             Section::Cloud => cloud::render(self, window, cx),
             Section::ConsoleMode => console_mode::render(self, window, cx),
+            Section::Hooks => hooks::render(cx),
             Section::Logs => self.logs_section(cx),
             Section::About => self.about_section(cx).into_any_element(),
         }
@@ -903,6 +893,7 @@ impl Render for SettingsPage {
             self.nav_search.update(cx, |s, cx| s.set_placeholder(tr!("Search settings"), window, cx));
         }
         let section = self.section;
+        self.compact = compact(window);
         // The console theme editor fills the height and scrolls its parts itself.
         let studio = section == Section::ConsoleMode && console_mode::is_studio(self);
         let body = self.render_body(window, cx);
@@ -911,7 +902,10 @@ impl Render for SettingsPage {
             .flex_col()
             .gap(px(4.))
             .pr(px(48.))
-            .child(page_heading(section.label()))
+            .child(match section {
+                Section::GameDefaults => self.defaults_title(window, cx),
+                _ => page_heading(section.label()),
+            })
             .when(!studio, |d| d.child(help_text(section.blurb())));
         // The log viewer and the theme editor want the width; the forms read better narrow.
         let max_w = match section {
@@ -925,7 +919,6 @@ impl Render for SettingsPage {
         let column = div().flex().flex_col().w_full().max_w(max_w).mx_auto().gap(px(14.)).child(title).child(body);
         let content = if studio {
             div()
-                .id("page-settings")
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -936,17 +929,16 @@ impl Render for SettingsPage {
                 .pb(px(18.))
                 .child(column.flex_1().min_h_0())
         } else {
-            div()
+            let page = div()
                 .id("page-settings")
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.content_scroll)
                 .px(px(pad_x(window)))
                 .pt(px(26.))
                 .pb(px(32.))
-                .child(column)
+                .child(column);
+            with_scrollbar(div().flex_1().min_w_0().h_full().child(page), "settings-scrollbar", &self.content_scroll, 4., SHEET_BAR_INSET)
         };
         let close = close_button("settings-close")
             .absolute()

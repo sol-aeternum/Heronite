@@ -1,9 +1,11 @@
 //! What differs between operating systems.
 
+pub mod desktop_entry;
 pub mod dirs;
 pub mod disks;
 pub mod features;
 pub mod flatpak;
+pub mod flatpak_app;
 pub mod fs;
 pub mod locale;
 pub mod net;
@@ -13,7 +15,10 @@ pub mod sandbox;
 pub mod scoop;
 pub mod secret;
 pub mod shell;
+pub mod system_status;
 
+#[cfg(windows)]
+pub mod apps_folder;
 #[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]
@@ -26,6 +31,8 @@ pub mod gamepad;
 pub mod gpu_adapters;
 #[cfg(windows)]
 pub mod hid;
+#[cfg(windows)]
+pub mod known_folders;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]

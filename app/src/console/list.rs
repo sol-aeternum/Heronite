@@ -10,6 +10,16 @@ use crate::icons::Icon;
 use crate::theme;
 use crate::ui::icon;
 
+/// A picture of a row's own (a program's icon). Two are equal when they are the same one.
+#[derive(Clone, Debug)]
+pub struct Picture(pub std::sync::Arc<RenderImage>);
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// Plain action ("›" on the right).
@@ -49,6 +59,8 @@ pub struct Row {
     pub compact: bool,
     /// A picture drawn in place of the value (a capture's preview).
     pub image: Option<std::path::PathBuf>,
+    /// An icon in colours at the start of a card.
+    pub picture: Option<Picture>,
     /// What A does on an action row, written at its end in card lists ("Open", "Refresh"); without it a card shows a chevron.
     pub verb: Option<SharedString>,
     /// The row this one is a sub-setting of: the rows of a group come right after their parent, show only while it is open and draw inside its card ([`Row::child_of`]).
@@ -72,6 +84,7 @@ impl Row {
             changed: false,
             compact: false,
             image: None,
+            picture: None,
             verb: None,
             parent: None,
             summary: None,
@@ -132,6 +145,10 @@ impl Row {
     }
     pub fn image(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.image = path;
+        self
+    }
+    pub fn picture(mut self, picture: Option<std::sync::Arc<RenderImage>>) -> Self {
+        self.picture = picture.map(Picture);
         self
     }
     /// A row that only gathers the sub-settings after it (A opens it).
@@ -298,6 +315,17 @@ impl ListNav {
     /// Brings the focused row into view on the next render (the list got the focus back).
     pub fn reveal_focus(&mut self) {
         self.reveal = true;
+    }
+
+    /// Whether rows are left above and under what shows, as of the last layout.
+    pub fn more(&self) -> (bool, bool) {
+        let (at, max) = (-f32::from(self.glide.handle().offset().y), f32::from(self.glide.handle().max_offset().y));
+        (at > 1., max - at > 12.)
+    }
+
+    /// The place of the focused row.
+    pub fn at(&self) -> usize {
+        self.focus
     }
 
     /// Makes `id` the focused row when the list has it (a search result picked), opening its group; the next render brings it into view.
@@ -623,7 +651,10 @@ impl ListNav {
             let summary = (place.group == Some(false)).then(|| group_summary(rows, i));
             match style {
                 RowStyle::Pill => render_row_in(r, focused, arrows, place, summary, chevrons[i].clone()).into_any_element(),
-                RowStyle::Card => render_card_in(r, focused, arrows, place, summary, chevrons[i].clone()).into_any_element(),
+                RowStyle::Card => render_card_in(r, focused, arrows, place, summary, chevrons[i].clone())
+                    // The first caption is under the page's title already.
+                    .when(i == 0 && r.value == Value::Header, |d| d.pt(u(2.)))
+                    .into_any_element(),
             }
         })
     }
@@ -651,7 +682,9 @@ impl ListNav {
         mut draw: impl FnMut(usize, &Row, bool) -> AnyElement,
     ) -> Stateful<Div> {
         // A little of the rows around the focus stays in sight.
-        let goal = Goal::Reveal { ix: self.focus, margin: 34. };
+        let first = !(0..self.focus.min(rows.len())).any(|i| self.can_focus(rows, i));
+        // The first row brings back what is above it (a caption).
+        let goal = if first { Goal::Offset(0.) } else { Goal::Reveal { ix: self.focus, margin: 34. } };
         if self.reveal && active {
             self.reveal = false;
             self.settle = 3;
@@ -822,17 +855,17 @@ fn render_row_full(
     } else {
         theme::text_primary().into()
     };
+    let min_w = if r.compact { 84. } else { 150. };
     let value: AnyElement = match &r.value {
         Value::Action => icon(Icon::ChevronRight, u(18.), if focused { label_color } else { theme::text_dim().into() }).into_any_element(),
         Value::Toggle(on) => kit::toggle_pill(*on, focused).into_any_element(),
         Value::Choice { options, index } => {
             let text = options.get(*index).cloned().unwrap_or_default();
-            let min_w = if r.compact { 84. } else { 150. };
             kit::choice_clickable(text, focused, *index > 0, index + 1 < options.len(), min_w, arrow(Pad::Left), arrow(Pad::Right))
                 .into_any_element()
         }
         Value::Number { value, min, max, suffix, .. } => {
-            kit::choice_clickable(format!("{value}{suffix}"), focused, value > min, value < max, 150., arrow(Pad::Left), arrow(Pad::Right))
+            kit::choice_clickable(format!("{value}{suffix}"), focused, value > min, value < max, min_w, arrow(Pad::Left), arrow(Pad::Right))
                 .into_any_element()
         }
         Value::Text(t) | Value::Info(t) => div()
@@ -852,7 +885,7 @@ fn render_row_full(
             .rounded(u(8.))
             .overflow_hidden()
             .bg(kit::ink(0.06))
-            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+            .child(img(path.clone()).size_full().rounded(u(8.)).object_fit(ObjectFit::Cover))
             .into_any_element(),
         None => value,
     };
@@ -943,7 +976,7 @@ fn card_value(r: &Row, route: Option<&[Pad]>, usable: bool) -> AnyElement {
             .rounded(u(8.))
             .overflow_hidden()
             .bg(kit::ink(0.06))
-            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+            .child(img(path.clone()).size_full().rounded(u(8.)).object_fit(ObjectFit::Cover))
             .into_any_element(),
         None => value,
     }
@@ -979,7 +1012,8 @@ pub fn render_card_in(
     chevron_pads: Vec<Pad>,
 ) -> Div {
     if r.value == Value::Header {
-        return kit::card_heading(r.label.clone());
+        // No label: the space between two blocks.
+        return if r.label.is_empty() { div().h(u(10.)) } else { kit::card_heading(r.label.clone()) };
     }
     let usable = r.enabled && !place.off;
     let label_color: Hsla = if r.danger { theme::danger_text().into() } else { theme::text_primary().into() };
@@ -1034,6 +1068,10 @@ pub fn render_card_in(
     let fade = if r.enabled { 1. } else { 0.45 };
     kit::card_base(focused)
         .when(place.body, |d| d.rounded_bl(px(0.)).rounded_br(px(0.)))
+        .children(r.picture.as_ref().map(|p| {
+            let picture = img(ImageSource::Render(p.0.clone())).size(u(36.)).object_fit(ObjectFit::Contain);
+            div().flex_none().mr(u(14.)).opacity(fade).child(picture)
+        }))
         .child(text.opacity(fade))
         .child(div().flex().flex_none().max_w(relative(0.55)).justify_end().opacity(fade).child(value))
         .children(place.group.map(|open| chevron(&r.id, open, false, chevron_pads)))

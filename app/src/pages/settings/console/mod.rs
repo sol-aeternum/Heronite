@@ -8,15 +8,15 @@ use gpui_kit::*;
 use heronite_i18n::{n_, tr};
 
 use super::{
-    about, advanced, backup, console_mode, extensions, launchers, library, logs, metadata, mods, overlay, replay, saves, screenshots,
-    storage, Section, SettingsPage,
+    about, advanced, backup, console_mode, extensions, hooks, launchers, library, logs, metadata, mods, overlay, replay, saves,
+    screenshots, storage, Section, SettingsPage,
 };
 use crate::console::kit::{self, u};
 use crate::console::list::{Outcome, Row, RowStyle};
 use crate::console::motion::{Axis, Glide};
 use crate::console::{hint, Btn, Hint, Pad, PadTarget};
 use crate::dialogs::settings_panel::logic::Section as HSection;
-use crate::dialogs::settings_panel::{GlobalView, SettingsPanel, Target};
+use crate::dialogs::settings_panel::{GlobalView, SettingsPanel};
 use crate::icons::Icon;
 use crate::theme;
 
@@ -34,10 +34,10 @@ const GROUPS: [(&str, &[CSec]); 7] = [
     (
         n_!("Game defaults"),
         &[
+            CSec::Defaults(HSection::Start),
             CSec::Defaults(HSection::Compatibility),
+            CSec::Defaults(HSection::Graphics),
             CSec::Defaults(HSection::Performance),
-            CSec::Defaults(HSection::Gpu),
-            CSec::Defaults(HSection::Launch),
         ],
     ),
     (n_!("Collection"), &[CSec::Rows(Section::Library), CSec::Rows(Section::Metadata)]),
@@ -49,6 +49,7 @@ const GROUPS: [(&str, &[CSec]); 7] = [
             CSec::Panel(Section::Advanced),
             CSec::Extras,
             CSec::Rows(Section::Extensions),
+            CSec::Rows(Section::Hooks),
             CSec::Rows(Section::Logs),
             CSec::Rows(Section::About),
         ],
@@ -75,10 +76,7 @@ impl CSec {
     fn icon(self) -> Icon {
         match self {
             CSec::Panel(s) | CSec::Rows(s) => s.icon(),
-            CSec::Defaults(HSection::Compatibility) => Icon::WineBar,
-            CSec::Defaults(HSection::Performance) => Icon::BarChart,
-            CSec::Defaults(HSection::Gpu) => Icon::Memory,
-            CSec::Defaults(_) => Icon::PlayArrow,
+            CSec::Defaults(h) => h.icon(),
             CSec::Extras => Icon::Folder,
         }
     }
@@ -186,24 +184,12 @@ impl SettingsPage {
         panel
     }
 
-    /// The Game defaults panel (made on first use, on tab `h`).
-    fn defaults_panel(&mut self, h: HSection, window: &mut Window, cx: &mut Context<Self>) -> Entity<SettingsPanel> {
-        if let Some(p) = &self.defaults {
-            return p.clone();
-        }
-        let data_paths = self.ctx.data_paths.clone();
-        let panel = cx.new(|cx| SettingsPanel::new(data_paths, Target::Defaults, h, window, cx));
-        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
-        self.defaults = Some(panel.clone());
-        panel
-    }
-
     /// The panel shown by `sec`, set to the right view / tab.
     fn console_panel(&mut self, sec: CSec, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SettingsPanel>> {
         match sec {
             CSec::Panel(s) => Some(self.global_panel(s.global_view().unwrap_or(GlobalView::General), window, cx)),
             CSec::Defaults(h) => {
-                let panel = self.defaults_panel(h, window, cx);
+                let panel = self.defaults_panel(window, cx);
                 panel.update(cx, |p, cx| p.set_section(h, window, cx));
                 self.defaults_section = h;
                 Some(panel)
@@ -229,6 +215,7 @@ impl SettingsPage {
             CSec::Rows(Section::Saves) => saves::console_rows(self, cx),
             CSec::Rows(Section::Backups) => backup::console_rows(self, cx),
             CSec::Rows(Section::Extensions) => extensions::console_rows(cx),
+            CSec::Rows(Section::Hooks) => hooks::console_rows(cx),
             _ => Vec::new(),
         }
     }
@@ -237,6 +224,7 @@ impl SettingsPage {
         match sec {
             CSec::Extras => advanced::console_apply(self, outcome, cx),
             CSec::Rows(Section::Extensions) => extensions::console_apply(outcome, cx),
+            CSec::Rows(Section::Hooks) => hooks::console_apply(self, outcome, window, cx),
             CSec::Rows(Section::Library) => library::console_apply(self, outcome, cx),
             CSec::Rows(Section::Launchers) => launchers::console_apply(self, outcome, cx),
             CSec::Rows(Section::Storage) => storage::console_apply(self, outcome, cx),

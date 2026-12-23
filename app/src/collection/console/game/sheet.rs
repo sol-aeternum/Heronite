@@ -32,10 +32,11 @@ const MARGIN: f32 = 18.;
 const RADIUS: f32 = 26.;
 
 fn sheet_rows(all: Vec<Row>, shots: usize) -> Vec<Row> {
-    let mut rows: Vec<Row> = ["primary", "copy-default", "status", "favourite", "settings", "x:pictures", "adaptive.cover", "achievements"]
-        .into_iter()
-        .filter_map(|id| all.iter().find(|r| r.id.as_ref() == id).cloned())
-        .collect();
+    let mut rows: Vec<Row> =
+        ["primary", "copy-default", "status", "rating", "favourite", "settings", "x:pictures", "adaptive.cover", "achievements"]
+            .into_iter()
+            .filter_map(|id| all.iter().find(|r| r.id.as_ref() == id).cloned())
+            .collect();
     if shots > 0 {
         rows.push(Row::action("shots", tr!("Screenshots")).icon(Icon::PhotoCamera).desc(trn!(shots, "{n} screenshot", "{n} screenshots")));
     }
@@ -152,7 +153,7 @@ impl CollectionView {
                     .overflow_hidden()
                     .bg(kit::ink(0.08))
                     .shadow(kit::shadow(0.5, 10., 26.))
-                    .children(cover.map(|c| img(c).size_full().object_fit(ObjectFit::Cover))),
+                    .children(cover.map(|c| img(c).size_full().rounded(u(12.)).object_fit(ObjectFit::Cover))),
             )
             .child(
                 div()
@@ -161,7 +162,7 @@ impl CollectionView {
                     .gap(u(6.))
                     .min_w_0()
                     .child(name)
-                    .child(div().text_size(u(13.5)).text_color(theme::text_muted()).child(Self::console_facts(&g)))
+                    .child(div().text_size(u(13.5)).text_color(theme::text_muted()).child(self.console_facts(&g)))
                     .children(self.console_status_badge(&g).map(|b| div().flex().child(b))),
             );
         let body = div()
@@ -225,9 +226,10 @@ mod tests {
         let all = vec![
             Row::action("primary", "Install"),
             Row::action("x:pictures", "Change pictures"),
+            Row::action("rating", "Your rating"),
             Row::choice("adaptive.cover", "Adaptive cover shape", crate::ui::adaptive_covers::game_choices(), 0),
         ];
         let ids: Vec<_> = sheet_rows(all, 0).iter().map(|r| r.id.to_string()).collect();
-        assert_eq!(ids, ["primary", "x:pictures", "adaptive.cover", "full"]);
+        assert_eq!(ids, ["primary", "rating", "x:pictures", "adaptive.cover", "full"]);
     }
 }

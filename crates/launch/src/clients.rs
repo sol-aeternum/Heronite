@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use heronite_data::clients::{ea_version_key, machine_drive, prefix_of, Client, EA_DESKTOP, EA_PROGRAMS};
+use heronite_data::game_config::{has_saved_ntsync, ntsync_by_variable};
 use heronite_data::models::{GameInfo, LocalGameMeta};
 use heronite_i18n::tr;
 
@@ -136,6 +137,10 @@ fn wine_plan(
         None => crate::client_game::own(&heronite_data::game_config::game_overrides(&ctx.paths, &game.app_name), &map),
     };
     let mark = crate::client_game::mark(&own);
+    // The Sync the client's older settings imply gives way to a variable of the game.
+    if ntsync_by_variable(&own) && !has_saved_ntsync(&ctx.paths, client.config_app()) {
+        map.insert("enableNtsync".into(), true.into());
+    }
     map.extend(own);
     let mut settings = GameSettings::from_map(&map, &probe.home());
     crate::shared_folders::add_store_folder(&mut settings, &ctx.global.defaults, client.id(), &probe.home(), &|f| probe.exists(f));
@@ -191,6 +196,7 @@ fn wine_plan(
         process.command.env.insert(crate::client_game::MARK_VAR.into(), mark);
     }
     process.handoff = Some(handoff);
+    process.prep.first_launch = crate::client_fixes::first_launch(&game.app_name, game.install.install_path.as_deref().unwrap_or_default());
     LaunchPlan::Wine { process, runtime, prefix }
 }
 
@@ -400,6 +406,7 @@ mod tests {
         assert_eq!(process.stop, StopSpec::default(), "stopping the game never touches the client or its prefix");
         assert!(!process.sandboxed);
         assert_eq!(process.prep.wine.as_ref().unwrap().wine_prefix, "/pfx/bnet");
+        assert_eq!(process.prep.first_launch, None, "World of Warcraft needs no fix");
 
         let h = process.handoff.unwrap();
         assert_eq!((h.prefix.as_deref(), h.folder.as_deref()), (Some("/pfx/bnet"), Some("/games/wow")));
@@ -448,6 +455,40 @@ mod tests {
         let LaunchPlan::Wine { process, .. } = build_as(&r.ctx, &r.probe(), &game, &meta, Some(&shown), RunMode::Wine) else { panic!() };
         assert_eq!(process.command.env["FROM"], "client");
         assert_ne!(process.command.env[MARK_VAR], env[MARK_VAR]);
+    }
+
+    #[test]
+    fn a_games_ntsync_variable_wins_over_the_sync_its_clients_older_settings_imply() {
+        for (saved, disabled) in [(None, false), (Some(false), true)] {
+            let mut client = set_up();
+            client["enableFsync"] = json!(false);
+            if let Some(on) = saved {
+                client["enableNtsync"] = json!(on);
+            }
+            let r = rig(client);
+            let own = json!({
+                "enviromentOptions": [{"key": "PROTON_USE_NTSYNC", "value": "1"}],
+                crate::client_game::KEY: ["enviromentOptions"],
+            });
+            std::fs::write(r.ctx.paths.game_config("battlenet_wow"), json!({ "battlenet_wow": own }).to_string()).unwrap();
+            let LaunchPlan::Wine { process, .. } = plan_of(&r, &r.probe(), &game_settings(json!({}))) else { panic!() };
+            assert_eq!(process.command.env.contains_key("PROTON_NO_NTSYNC"), disabled, "saved: {saved:?}");
+        }
+    }
+
+    #[test]
+    fn starcraft_ii_gets_its_fixes_in_the_clients_prefix_the_first_time_it_starts() {
+        let r = rig(set_up());
+        let (mut game, mut meta) = wow();
+        game.app_name = "battlenet_s2".into();
+        meta.app_name = "battlenet_s2".into();
+        meta.launcher_args = Some(r#"--exec="launch S2""#.into());
+        let plan = plan_as(RunMode::Wine, &r.ctx, &r.probe(), &game, &meta, &game_settings(json!({})));
+        let LaunchPlan::Wine { process, .. } = plan else { panic!("{plan:?}") };
+        let fl = process.prep.first_launch.unwrap();
+        assert_eq!((fl.runner.as_str(), fl.app_name.as_str()), ("client", "battlenet_s2"));
+        assert!(fl.winetricks.contains(&"d3dcompiler_47".to_string()) && !fl.stale_files.is_empty());
+        assert_eq!(process.prep.wine.unwrap().wine_prefix, "/pfx/bnet", "the fixes go into the client's prefix");
     }
 
     #[test]

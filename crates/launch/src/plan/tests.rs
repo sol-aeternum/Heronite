@@ -82,6 +82,57 @@ fn linux_script_runs_native_with_wrappers_and_env() {
 
 #[cfg(unix)]
 #[test]
+fn on_nixos_prebuilt_programs_start_through_the_packages_runner() {
+    const RUN: &str = "/nix/store/x-heronite-native-run/bin/heronite-native-run";
+    let words = |c: &Command| std::iter::once(&c.program).chain(&c.args).cloned().collect::<Vec<_>>();
+    let plan = |probe: &FakeProbe, game: &GameInfo, s: serde_json::Value| {
+        build_plan_with_settings(&ctx(json!({})), probe, game, Some(&meta("executable")), &settings(s), &Default::default())
+    };
+    let elsewhere = FakeProbe::new("/home/u")
+        .with_file("/g/run.sh", b"#!/bin/bash\n")
+        .with_file("/g/game.exe", b"MZ")
+        .with_file("/w/wine", b"\x7fELF\x02\x01\0/lib64/ld-linux-x86-64.so.2\0")
+        .with_path("/w/wineserver")
+        .with_file("/p/GE/proton", b"#!/usr/bin/env python3\n")
+        .with_path(UMU)
+        .with_bin("gamemoderun", "/bin/gamemoderun")
+        .with_env("HERONITE_NATIVE_RUN", RUN)
+        .with_path(RUN);
+    let nixos = elsewhere.clone().with_path("/etc/NIXOS");
+
+    let native = sideload("g", "/g/run.sh", "linux");
+    for (probe, run) in [(&nixos, vec![RUN]), (&elsewhere, vec![])] {
+        let p = plan(probe, &native, json!({"useGameMode": true}));
+        assert_eq!(words(&p.process().unwrap().command), [vec!["/bin/gamemoderun"], run, vec!["/g/run.sh"]].concat());
+    }
+
+    let windows = sideload("g", "/g/game.exe", "Windows");
+    let wine = json!({"wineVersion": {"bin": "/w/wine", "name": "W", "type": "wine"}, "winePrefix": "/pfx"});
+    for (probe, run) in [(&nixos, vec![RUN]), (&elsewhere, vec![])] {
+        let p = plan(probe, &windows, wine.clone());
+        let p = p.process().unwrap();
+        let with = |rest: &[&'static str]| [run.clone(), rest.to_vec()].concat();
+        assert_eq!(words(&p.command), with(&["/w/wine", "/g/game.exe"]));
+        assert_eq!(
+            p.pre_commands.iter().map(words).collect::<Vec<_>>(),
+            [with(&["/w/wine", "wineboot", "--init"]), with(&["/w/wineserver", "--wait"])]
+        );
+        assert_eq!(words(p.wait_after_exit.as_ref().unwrap()), with(&["/w/wineserver", "--wait"]));
+        assert_eq!(words(&p.stop.commands[0]), with(&["/w/wineserver", "-k"]));
+    }
+
+    // umu brings an environment of its own; Proton without it does not.
+    let proton = json!({"wineVersion": {"bin": "/p/GE/proton", "name": "P", "type": "proton"}, "winePrefix": "/pfx"});
+    let p = plan(&nixos, &windows, proton.clone());
+    assert_eq!(words(&p.process().unwrap().command), [UMU, "/g/game.exe"]);
+    let mut direct = proton;
+    direct["disableUMU"] = json!(true);
+    let p = plan(&nixos, &windows, direct);
+    assert_eq!(words(&p.process().unwrap().command), [RUN, "/p/GE/proton", "waitforexitandrun", "/g/game.exe"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn native_missing_executable_and_missing_tool_are_unavailable() {
     let game = sideload("g", "/g/run.sh", "linux");
     let m = LocalGameMeta { run_as: Some("linux".into()), ..meta("executable") };
@@ -308,6 +359,110 @@ fn native_emulator_gets_its_rom_and_stop_pattern() {
     assert_eq!(process.stop.kill_patterns, ["pcsx2.AppImage"]);
 }
 
+// Issue #667: a RetroArch profile without its core started `retroarch -L {CorePath}`.
+#[test]
+fn a_retroarch_profile_needs_its_core_to_launch() {
+    let retroarch = |core: Option<&str>| UserEmulator {
+        id: "e1".into(),
+        definition_id: "retroarch".into(),
+        name: "RetroArch".into(),
+        executable: "/emu/retroarch".into(),
+        launch_kind: "native".into(),
+        profiles: vec![UserEmulatorProfile {
+            name: "PlayStation".into(),
+            core_path: core.map(Into::into),
+            ..profile("ps1", "-L {CorePath} {ImagePath}")
+        }],
+        ..Default::default()
+    };
+    let probe = FakeProbe::new("/h").with_path("/emu/retroarch").with_path("/roms/x5.bin").with_path("/emu/cores/swanstation_libretro.so");
+    let m = LocalGameMeta { emulator_profile_id: Some("ps1".into()), ..emu_meta(&["/roms/x5.bin"]) };
+    let game = sideload("g", "/emu/retroarch", "linux");
+    let plan_with = |core: Option<&str>| {
+        build_plan_with_settings(&emu_ctx(retroarch(core)), &probe, &game, Some(&m), &settings(json!({})), &Default::default())
+    };
+    let no_core =
+        LaunchPlan::Unavailable("No RetroArch core is set for the PlayStation profile. Choose its core on the Emulators page.".into());
+    assert_eq!(plan_with(None), no_core);
+    assert_eq!(plan_with(Some(" ")), no_core);
+    assert_eq!(
+        plan_with(Some("/emu/cores/gone_libretro.so")),
+        LaunchPlan::Unavailable("The RetroArch core of the PlayStation profile was not found: /emu/cores/gone_libretro.so".into())
+    );
+    let plan = plan_with(Some("/emu/cores/swanstation_libretro.so"));
+    let LaunchPlan::Emulator { process, .. } = plan else { panic!("{plan:?}") };
+    assert_eq!(process.command.args, ["-L", "/emu/cores/swanstation_libretro.so", "/roms/x5.bin"]);
+    // A profile without `{CorePath}` (a core-less custom command) still starts.
+    let custom = UserEmulator { profiles: vec![profile("ps1", "{ImagePath}")], ..retroarch(None) };
+    let plan = build_plan_with_settings(&emu_ctx(custom), &probe, &game, Some(&m), &settings(json!({})), &Default::default());
+    let LaunchPlan::Emulator { process, .. } = plan else { panic!("{plan:?}") };
+    assert_eq!(process.command.args, ["/roms/x5.bin"]);
+}
+
+// RetroArch gets the core as it is written: only a file that is certainly not there stops the launch.
+#[test]
+fn a_retroarch_core_is_looked_for_where_retroarch_would() {
+    let in_folder = std::path::Path::new("/emu").join("cores/snes9x.so").to_string_lossy().into_owned();
+    let probe = FakeProbe::new("/h")
+        .with_path("/emu/retroarch")
+        .with_path("/roms/x5.bin")
+        .with_path(&in_folder)
+        .with_path("/emu/cores/snes9x.so")
+        .with_path("/h/cores/snes9x.so");
+    let m = LocalGameMeta { emulator_profile_id: Some("ps1".into()), ..emu_meta(&["/roms/x5.bin"]) };
+    let game = sideload("g", "/emu/retroarch", "linux");
+    let plan_with = |core: &str| {
+        let emu = UserEmulator {
+            id: "e1".into(),
+            definition_id: "retroarch".into(),
+            executable: "/emu/retroarch".into(),
+            launch_kind: "native".into(),
+            profiles: vec![UserEmulatorProfile { core_path: Some(core.into()), ..profile("ps1", "-L {CorePath} {ImagePath}") }],
+            ..Default::default()
+        };
+        build_plan_with_settings(&emu_ctx(emu), &probe, &game, Some(&m), &settings(json!({})), &Default::default())
+    };
+    for (core, passed) in [
+        ("cores/snes9x.so", "cores/snes9x.so"),
+        ("{InstallDir}/cores/snes9x.so", "/emu/cores/snes9x.so"),
+        ("~/cores/snes9x.so", "~/cores/snes9x.so"),
+        ("snes9x_libretro", "snes9x_libretro"),
+        (":/cores/snes9x.so", ":/cores/snes9x.so"),
+    ] {
+        let plan = plan_with(core);
+        let LaunchPlan::Emulator { process, .. } = plan else { panic!("{core}: {plan:?}") };
+        assert_eq!(process.command.args, ["-L", passed, "/roms/x5.bin"]);
+    }
+    for gone in ["cores/gone.so", "{InstallDir}/cores/gone.so", "~/cores/gone.so", "/emu/cores/gone.so"] {
+        let plan = plan_with(gone);
+        assert!(matches!(&plan, LaunchPlan::Unavailable(why) if why.contains(gone)), "{gone}: {plan:?}");
+    }
+}
+
+// A Flatpak RetroArch's core path may be one only its sandbox sees.
+#[cfg(unix)]
+#[test]
+fn a_flatpak_retroarch_core_is_not_looked_for_on_the_host() {
+    let emu = UserEmulator {
+        id: "e1".into(),
+        definition_id: "retroarch".into(),
+        executable: "flatpak".into(),
+        launch_kind: "flatpak".into(),
+        flatpak_id: Some("org.libretro.RetroArch".into()),
+        profiles: vec![UserEmulatorProfile {
+            core_path: Some("/app/lib/libretro/swanstation_libretro.so".into()),
+            ..profile("ps1", "-L {CorePath} {ImagePath}")
+        }],
+        ..Default::default()
+    };
+    let probe = FakeProbe::new("/h").with_path("/roms/x5.bin");
+    let m = LocalGameMeta { emulator_profile_id: Some("ps1".into()), ..emu_meta(&["/roms/x5.bin"]) };
+    let game = sideload("g", "flatpak", "linux");
+    let plan = build_plan_with_settings(&emu_ctx(emu), &probe, &game, Some(&m), &settings(json!({})), &Default::default());
+    let LaunchPlan::Emulator { process, .. } = plan else { panic!("{plan:?}") };
+    assert_eq!(process.command.args, ["run", "org.libretro.RetroArch", "-L", "/app/lib/libretro/swanstation_libretro.so", "/roms/x5.bin"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn exe_emulators_run_through_wine() {
@@ -421,6 +576,24 @@ fn store_game(runner: &str, app: &str, path: &str, platform: &str) -> GameInfo {
         install: InstallInfo { install_path: Some(path.into()), platform: Some(platform.into()), ..Default::default() },
         ..Default::default()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_picked_for_an_itch_file_does_not_start_in_place_of_another_one() {
+    let probe = FakeProbe::new("/h").with_path("/games/tic80/tic80").with_path("/games/tic80 2/tic80").with_path("/games/tic80 2/other");
+    let mut game = store_game("itch", "10", "/games/tic80", "linux");
+    game.install.executable = Some("/games/tic80/tic80".into());
+    let started = |game: &GameInfo, target: &str| {
+        let plan =
+            build_plan_with_settings(&ctx(json!({})), &probe, game, None, &settings(json!({ "targetExe": target })), &Default::default());
+        let process = plan.process().unwrap_or_else(|| panic!("{plan:?}")).command.clone();
+        std::iter::once(process.program).chain(process.args).find(|a| a.starts_with("/games")).unwrap()
+    };
+    assert_eq!(started(&game, "/games/tic80 2/other"), "/games/tic80 2/other");
+    game.rest.insert(heronite_data::models::OTHER_INSTALLS.into(), json!(["/games/tic80 2"]));
+    assert_eq!(started(&game, "/games/tic80 2/other"), "/games/tic80/tic80", "that one is of the game's other file");
+    assert_eq!(started(&game, "/games/tic80/tic80"), "/games/tic80/tic80");
 }
 
 #[cfg(unix)]

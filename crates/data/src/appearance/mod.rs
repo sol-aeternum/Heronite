@@ -214,7 +214,11 @@ pub struct Appearance {
     pub auto_view: AutoView,
     /// Show Collection shortcuts when the header has room (off by default).
     pub quick_toolbar_controls: bool,
+    /// How the header's tabs look.
+    pub tab_style: TabStyle,
     pub sections: Sections,
+    /// How the "DLC" section shows, when it does.
+    pub dlc_view: DlcView,
 }
 
 /// Seconds between two screenshots of the background slideshow.
@@ -259,7 +263,9 @@ impl Appearance {
         open_with_game: true,
         auto_view: AutoView::DEFAULT,
         quick_toolbar_controls: false,
+        tab_style: TabStyle::DEFAULT,
         sections: Sections::DEFAULT,
+        dlc_view: DlcView::DEFAULT,
     };
 }
 
@@ -312,6 +318,7 @@ impl Appearance {
             auto_view: other.auto_view,
             interface_scale: other.interface_scale,
             quick_toolbar_controls: other.quick_toolbar_controls,
+            tab_style: other.tab_style,
             theme: other.theme,
             custom: other.custom,
             ..self
@@ -366,7 +373,9 @@ impl Appearance {
             open_with_game: flag("openWithGame", d.open_with_game),
             auto_view: AutoView { on: flag("autoView", d.auto_view.on), width: num("autoViewWidth", d.auto_view.width) },
             quick_toolbar_controls: flag("quickToolbarControls", d.quick_toolbar_controls),
+            tab_style: name("tabStyle").and_then(TabStyle::parse).unwrap_or_default(),
             sections: Sections::from_names(names("sections"), names("hiddenSections")),
+            dlc_view: name("dlcView").and_then(DlcView::parse).unwrap_or_default(),
         }
         .normalized()
     }
@@ -410,8 +419,10 @@ impl Appearance {
             "autoView": self.auto_view.on,
             "autoViewWidth": self.auto_view.width,
             "quickToolbarControls": self.quick_toolbar_controls,
+            "tabStyle": self.tab_style.as_str(),
             "sections": self.sections.order().iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "hiddenSections": self.sections.hidden_names(),
+            "dlcView": self.dlc_view.as_str(),
         })
     }
 
@@ -514,7 +525,9 @@ mod tests {
             open_with_game: false,
             auto_view: AutoView { on: true, width: 1600. },
             quick_toolbar_controls: true,
+            tab_style: TabStyle::Icons,
             sections: Sections::DEFAULT.moved(Section::Related, -10).toggled(Section::Timeline).toggled(Section::Media),
+            dlc_view: DlcView::Card,
         };
         a.save(&p).unwrap();
         assert_eq!(Appearance::load(&p), a);
@@ -528,6 +541,7 @@ mod tests {
         assert_eq!(on_disk["theme"], "system");
         assert_eq!(on_disk["customPalette"]["accent"], "#010203");
         assert_eq!(on_disk["homeBackground"], "random-screenshot");
+        assert_eq!(on_disk["tabStyle"], "icons");
         assert_eq!(on_disk["openWithGame"], false);
         assert_eq!(on_disk["interfaceSolidColour"], "#280a14");
         assert_eq!(on_disk["interfaceSolidColourLight"], Value::Null);
@@ -541,6 +555,7 @@ mod tests {
         assert_eq!(on_disk["coverStoresHideGrouped"], true);
         assert_eq!(on_disk["sections"][0], "related");
         assert_eq!(on_disk["hiddenSections"], json!(["timeline", "links"]));
+        assert_eq!(on_disk["dlcView"], "card");
         assert_eq!(on_disk["autoView"], true);
         assert_eq!(on_disk["autoViewWidth"], 1600.0);
         assert_eq!(on_disk["quickToolbarControls"], true);
@@ -555,6 +570,7 @@ mod tests {
         assert_eq!(a.solid_tint_light, SolidTint::Paper);
         assert_eq!(a.cover_corners.radius(), 6.);
         assert_eq!(a.sections, Sections::DEFAULT);
+        assert_eq!(a.dlc_view, DlcView::Line);
         assert_eq!(a.motion, Motion::Full);
     }
 }

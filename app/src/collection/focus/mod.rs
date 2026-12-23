@@ -1,7 +1,9 @@
+mod arrangement;
 mod description;
 mod panels;
 mod section_title;
 
+pub(super) use arrangement::{block_key, Arrangement};
 pub(super) use section_title::{section_title, MenuEntry, OnTitle, TitleAction, TitleMenu, TitleState};
 
 pub use description::html_image_size;
@@ -29,11 +31,11 @@ pub(in crate::collection) fn bare_panels() -> bool {
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use heronite_data::appearance::{Block, Section};
+use heronite_data::appearance::{Block, ExtSections, Section};
 
 use self::description::render_html;
 use self::panels::{details_panel, hltb_missing_panel, hltb_panel, related_panel};
-use super::vm::{DetailRow, FocusVm};
+use super::vm::{DetailField, DetailRow, DetailValue, FocusVm};
 use crate::icons::Icon;
 use crate::theme;
 use heronite_i18n::tr;
@@ -48,6 +50,7 @@ pub(super) struct DetailsUi {
     /// Labels of the chip rows showing every value (their "+N" was clicked).
     pub open: Vec<SharedString>,
     pub measure: MeasureChip,
+    pub on_field: crate::ui::hui::OnGameField,
     /// The section pointed at and the open title menu.
     pub titles: TitleState,
     /// Keys of the rows the user turned off (`UiState::detail_rows_hidden`).
@@ -129,11 +132,14 @@ pub(super) struct FocusProps {
 pub(super) struct FocusExtras {
     /// The "Achievements" section.
     pub achievements: Option<AnyElement>,
+    /// "DLC" as a section of its own.
+    pub dlc: Option<AnyElement>,
     /// "Store media": the store's trailers and screenshots.
     pub media: Option<AnyElement>,
     /// "Links": the store pages and sites, as icons.
     pub links: Option<AnyElement>,
     pub ext_sections: Vec<(String, AnyElement)>,
+    pub arrangement: Arrangement,
 }
 
 pub(super) struct FocusActions {
@@ -144,6 +150,8 @@ pub(super) struct FocusActions {
     pub on_open_folder: Rc<dyn Fn(SharedString, &mut Window, &mut App)>,
     /// Shows every value of a chip row of Details (by its label).
     pub on_expand_detail: Rc<dyn Fn(SharedString, &mut Window, &mut App)>,
+    /// The DLC row of Details: opens the drawer with all of them.
+    pub on_dlc: Rc<dyn Fn(&mut Window, &mut App)>,
     /// Picks the group of "Related games".
     pub on_related: Rc<dyn Fn(RelatedUi, &mut Window, &mut App)>,
     /// The items of "How Long To Beat"'s menu.
@@ -206,9 +214,24 @@ pub(super) fn hover_section(id: &'static str, menu: TitleMenu, on_title: &OnTitl
     div().id(id).flex().flex_col().on_hover(move |hovered: &bool, window, cx| on(TitleAction::Hovered(menu, *hovered), window, cx))
 }
 
-/// The Details rows the user did not turn off.
-fn shown_rows(rows: &[DetailRow], hidden: &BTreeSet<String>) -> Vec<DetailRow> {
+impl DetailsUi {
+    fn rows(&self, vm: &FocusVm) -> Vec<DetailRow> {
+        let extra = crate::ui::hui::game_fields(&vm.key, heronite_ext::manifest::GameFieldTarget::Details);
+        let extra = extra.into_iter().map(|f| (f.label.clone(), DetailValue::Extension(Box::new(f))));
+        shown_rows(&vm.details, &self.hidden, extra)
+    }
+}
+
+/// The visible native rows followed by one group of published fields.
+fn shown_rows(
+    rows: &[DetailRow],
+    hidden: &BTreeSet<String>,
+    extra: impl IntoIterator<Item = (SharedString, DetailValue)>,
+) -> Vec<DetailRow> {
     let mut shown: Vec<DetailRow> = rows.iter().filter(|r| !hidden.contains(r.field.key())).cloned().collect();
+    for (i, (label, value)) in extra.into_iter().enumerate() {
+        shown.push(DetailRow { field: DetailField::Extension, label, value, split: i == 0 });
+    }
     if let Some(first) = shown.first_mut() {
         first.split = false;
     }
@@ -333,16 +356,16 @@ pub(super) fn focus_panel(props: FocusProps, actions: FocusActions) -> AnyElemen
 
     let header = header(&vm, title_size);
     let details_w = if lay.stacked { lay.main_w } else { lay.side_w };
-    let rows = shown_rows(&vm.details, &details_ui.hidden);
+    let rows = details_ui.rows(&vm);
     let details = details_panel(
         &rows,
         &active_facets,
         details_w,
-        &details_ui.open,
-        &details_ui.measure,
+        &details_ui,
         actions.on_facet,
         actions.on_open_folder,
         actions.on_expand_detail,
+        actions.on_dlc,
     );
     let sections = Sections {
         screenshots,
@@ -351,9 +374,11 @@ pub(super) fn focus_panel(props: FocusProps, actions: FocusActions) -> AnyElemen
         related: (!vm.related.is_empty())
             .then(|| related_panel(&vm.related, related_ui, &cover_for, actions.on_select, actions.on_related)),
         achievements: extras.achievements,
+        dlc: extras.dlc,
         media: extras.media,
         links: extras.links,
         ext_sections: extras.ext_sections,
+        arrangement: extras.arrangement,
         details: details_section(details, details_ui.titles, &actions.on_title),
         hltb: hltb_section(&vm, details_ui.titles, &actions.on_hltb, &actions.on_title),
     };
@@ -450,16 +475,16 @@ pub(super) struct StackedProps {
 pub(super) fn stacked_details(props: StackedProps, actions: FocusActions) -> Div {
     let StackedProps { vm, cover_for, html_images, width, active_facets, screenshots, timeline, extras, related_ui, details_ui } = props;
     let lay = Layout { narrow: true, left_w: 0., stacked: true, main_w: width, side_w: width, offset: 0. };
-    let rows = shown_rows(&vm.details, &details_ui.hidden);
+    let rows = details_ui.rows(&vm);
     let details = details_panel(
         &rows,
         &active_facets,
         width,
-        &details_ui.open,
-        &details_ui.measure,
+        &details_ui,
         actions.on_facet,
         actions.on_open_folder,
         actions.on_expand_detail,
+        actions.on_dlc,
     );
     body(
         &lay,
@@ -470,9 +495,11 @@ pub(super) fn stacked_details(props: StackedProps, actions: FocusActions) -> Div
             related: (!vm.related.is_empty())
                 .then(|| related_panel(&vm.related, related_ui, &cover_for, actions.on_select, actions.on_related)),
             achievements: extras.achievements,
+            dlc: extras.dlc,
             media: extras.media,
             links: extras.links,
             ext_sections: extras.ext_sections,
+            arrangement: extras.arrangement,
             details: details_section(details, details_ui.titles, &actions.on_title),
             hltb: hltb_section(&vm, details_ui.titles, &actions.on_hltb, &actions.on_title),
         },
@@ -514,16 +541,16 @@ pub(super) fn theme_parts(
         .then(|| with_bare_panels(bare("game.overview"), || self::overview(vm, &p.html_images, p.overview_w).into_any_element()));
     let details = (wanted("game.details") && look.shown(Section::Details)).then(|| {
         with_bare_panels(bare("game.details"), || {
-            let rows = shown_rows(&vm.details, &p.details_ui.hidden);
+            let rows = p.details_ui.rows(vm);
             let panel = details_panel(
                 &rows,
                 &p.active_facets,
                 p.details_w,
-                &p.details_ui.open,
-                &p.details_ui.measure,
+                &p.details_ui,
                 actions.on_facet.clone(),
                 actions.on_open_folder.clone(),
                 actions.on_expand_detail.clone(),
+                actions.on_dlc.clone(),
             );
             details_section(panel, p.details_ui.titles, &actions.on_title).into_any_element()
         })
@@ -549,6 +576,7 @@ pub(super) fn theme_section_shown(id: &str) -> bool {
         "game.achievements" => Section::Achievements,
         "game.links" => Section::Links,
         "game.hltb" => Section::Hltb,
+        "game.dlc" => Section::Dlc,
         _ => return true,
     };
     look.shown(section)
@@ -581,9 +609,11 @@ struct Sections {
     timeline: Option<AnyElement>,
     related: Option<Div>,
     achievements: Option<AnyElement>,
+    dlc: Option<AnyElement>,
     media: Option<AnyElement>,
     links: Option<AnyElement>,
     ext_sections: Vec<(String, AnyElement)>,
+    arrangement: Arrangement,
     details: Div,
     hltb: Option<Div>,
 }
@@ -601,8 +631,23 @@ fn overview(vm: &FocusVm, html_images: &CoverFor, column_w: f32) -> Div {
     })
 }
 
+/// The page's own sections of the side column.
+fn is_side(s: Section) -> bool {
+    matches!(s, Section::Details | Section::Dlc | Section::Hltb | Section::Achievements | Section::Links)
+}
+
+/// Whether `block` goes to the side column when the page has two: an
+/// extension's section keeps to the column of the section it follows.
+pub(super) fn in_side_column(block: &Block, places: &ExtSections) -> bool {
+    match block {
+        Block::Own(s) => is_side(*s),
+        Block::Ext(id) => places.after(id).is_some_and(is_side),
+    }
+}
+
 fn body(lay: &Layout, s: Sections) -> Div {
-    let Sections { screenshots, overview, timeline, related, achievements, media, links, ext_sections, details, hltb } = s;
+    let Sections { screenshots, overview, timeline, related, achievements, dlc, media, links, ext_sections, arrangement, details, hltb } =
+        s;
     let look = crate::ui::hidden_parts::sections(theme::appearance().sections);
     let mut main_parts = [
         (Section::Screenshots, screenshots),
@@ -615,43 +660,48 @@ fn body(lay: &Layout, s: Sections) -> Div {
     let mut details = look.shown(Section::Details).then(|| details.into_any_element());
     let mut hltb = hltb.filter(|_| look.shown(Section::Hltb)).map(IntoElement::into_any_element);
     let mut achievements = achievements.filter(|_| look.shown(Section::Achievements));
+    let mut dlc = dlc.filter(|_| look.shown(Section::Dlc));
     let mut links = links.filter(|_| look.shown(Section::Links));
     let mut side_part = |section: Section| match section {
         Section::Details => details.take(),
         Section::Hltb => hltb.take(),
         Section::Achievements => achievements.take(),
+        Section::Dlc => dlc.take(),
         Section::Links => links.take(),
         _ => None,
     };
-    let is_side = |s: &Section| matches!(s, Section::Details | Section::Hltb | Section::Achievements | Section::Links);
-    // The extensions' sections among the page's own, in Settings' order;
-    // each keeps to the column of the section it follows.
+    // The extensions' sections among the page's own, in Settings' order.
     let places = theme::ext_sections();
     let ids: Vec<String> = ext_sections.iter().map(|(id, _)| id.clone()).collect();
     let blocks = places.blocks(&look, &ids);
     let mut ext: std::collections::HashMap<String, AnyElement> = ext_sections.into_iter().filter(|(id, _)| !places.hidden(id)).collect();
-    let in_side = |id: &str| places.after(id).is_some_and(|s| is_side(&s));
     if lay.stacked {
         let mut col = div().flex().flex_col().gap(px(24.)).min_w_0();
         for block in &blocks {
-            col = match block {
-                Block::Own(section) if is_side(section) => col.children(side_part(*section)),
-                Block::Own(section) if look.shown(*section) => col.children(take(*section)),
-                Block::Own(_) => col,
-                Block::Ext(id) => col.children(ext.remove(id)),
+            let el = match block {
+                Block::Own(section) if is_side(*section) => side_part(*section),
+                Block::Own(section) if look.shown(*section) => take(*section),
+                Block::Own(_) => None,
+                Block::Ext(id) => ext.remove(id),
             };
+            col = col.children(el.map(|el| arrangement.place(block, el)));
         }
         return col;
     }
     let mut main = div().flex().flex_col().gap(px(24.)).min_w_0();
     let mut side = div().flex().flex_col().gap(px(24.)).min_w_0();
     for block in &blocks {
-        match block {
-            Block::Own(section) if is_side(section) => side = side.children(side_part(*section)),
-            Block::Own(section) if look.shown(*section) => main = main.children(take(*section)),
-            Block::Own(_) => {}
-            Block::Ext(id) if in_side(id) => side = side.children(ext.remove(id)),
-            Block::Ext(id) => main = main.children(ext.remove(id)),
+        let el = match block {
+            Block::Own(section) if is_side(*section) => side_part(*section),
+            Block::Own(section) if look.shown(*section) => take(*section),
+            Block::Own(_) => None,
+            Block::Ext(id) => ext.remove(id),
+        };
+        let el = el.map(|el| arrangement.place(block, el));
+        if in_side_column(block, &places) {
+            side = side.children(el);
+        } else {
+            main = main.children(el);
         }
     }
     // Both columns in px: a column left to stretch has everything in it
@@ -661,8 +711,25 @@ fn body(lay: &Layout, s: Sections) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, MAIN_MIN_W, SIDE_MAX_W};
+    use super::{layout, shown_rows, MAIN_MIN_W, SIDE_MAX_W};
+    use crate::collection::vm::{DetailField, DetailRow, DetailValue};
     use crate::theme;
+
+    #[test]
+    fn game_fields_split_details_only_between_visible_groups() {
+        let native = [DetailRow { field: DetailField::Notes, label: "Notes".into(), value: DetailValue::Text("abc".into()), split: true }];
+        let extra = || [("Time".into(), DetailValue::Text("0".into())), ("Studio".into(), DetailValue::Text("North".into()))];
+        let hidden = ["notes".to_string()].into_iter().collect();
+        assert!(shown_rows(&native, &hidden, Vec::new()).is_empty());
+        let alone = shown_rows(&native, &hidden, extra());
+        assert!(alone.iter().all(|row| !row.split));
+        let both = shown_rows(&native, &Default::default(), extra());
+        assert_eq!(
+            both.iter().map(|r| (r.label.as_ref(), r.split)).collect::<Vec<_>>(),
+            [("Notes", false), ("Time", true), ("Studio", false)]
+        );
+        assert!(matches!(&both[1].value, DetailValue::Text(t) if t.as_ref() == "0"));
+    }
 
     #[test]
     fn the_panel_width_picks_columns_stacked_or_narrow() {

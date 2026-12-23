@@ -9,6 +9,7 @@ pub mod detail_rows;
 pub mod emulator_confirm;
 pub mod emulator_detect;
 pub mod emulator_edit;
+pub mod emulator_install;
 pub mod epic_confirm;
 pub mod epic_import;
 pub mod epic_install;
@@ -19,6 +20,7 @@ pub mod game_links;
 pub mod game_settings;
 pub mod hidden_pin;
 pub mod hltb_match;
+pub mod itch_files;
 pub mod launch_problem;
 pub mod launch_state;
 pub mod log_viewer;
@@ -26,6 +28,7 @@ pub mod ludusavi_backup;
 pub mod manage_categories;
 pub mod manage_fields;
 pub mod manage_statuses;
+pub mod merge_versions;
 pub mod metadata;
 pub mod metadata_review;
 pub mod metadata_update;
@@ -47,7 +50,9 @@ pub mod script_install;
 pub mod settings_panel;
 pub mod shortcuts;
 pub mod smart_group;
+pub mod software_edit;
 pub mod srm_import;
+pub mod steam_dlc;
 pub mod steamgrid_styles;
 pub mod store_import;
 pub mod store_install;
@@ -83,6 +88,9 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
     if let Ok(d) = view.clone().downcast::<add_game::AddGameDialog>() {
+        return d.update(cx, |d, cx| d.on_escape(cx));
+    }
+    if let Ok(d) = view.clone().downcast::<emulator_install::EmulatorInstallDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
     if let Ok(d) = view.clone().downcast::<scan_folder::ScanFolderDialog>() {
@@ -138,13 +146,17 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
 
 /// A key other than Esc, offered to the open dialog before the Collection
 /// sees it. True when the dialog used it ("Review matches": ↑ ↓, Enter, S;
-/// "Choose how to start the game": ↑ ↓, Enter, 1–9).
+/// "Choose how to start the game": ↑ ↓, Enter, 1–9; Game settings: Ctrl F).
 pub fn handle_key(view: &AnyView, ev: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
     if let Ok(d) = view.clone().downcast::<hidden_pin::HiddenPinDialog>() {
         return d.update(cx, |d, cx| d.on_key(ev, cx));
     }
     if let Ok(d) = view.clone().downcast::<metadata_review::MetadataReview>() {
         return d.update(cx, |d, cx| d.on_key(ev, window, cx));
+    }
+    if let Ok(d) = view.clone().downcast::<game_settings::GameSettingsDialog>() {
+        let m = &ev.keystroke.modifiers;
+        return ev.keystroke.key == "f" && m.control && !m.alt && !m.shift && d.update(cx, |d, cx| d.focus_search(window, cx));
     }
     if let Ok(d) = view.clone().downcast::<play_choice::PlayChoiceDialog>() {
         return d.update(cx, |d, cx| d.on_key(ev, cx));

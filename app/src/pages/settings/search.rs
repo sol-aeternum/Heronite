@@ -42,6 +42,7 @@ const INDEX: &[(Section, &[&str])] = &[
             "Wine and Proton",
             "Offer Valve's Proton builds",
             "Download GE-Proton into Steam",
+            "Remember the programs run in a prefix",
             "Other Wine and Proton builds",
         ],
     ),
@@ -82,6 +83,7 @@ const INDEX: &[(Section, &[&str])] = &[
             "Animations",
             "Layout",
             "Quick toolbar controls",
+            "Top bar tabs",
             "Open the Collection in",
             "Switch with the window's width",
             "Panel widths",
@@ -134,7 +136,15 @@ const INDEX: &[(Section, &[&str])] = &[
     ),
     (
         Section::Library,
-        &["Show hidden games", "Recent games", "Recent games to show", "Clear recent games", "Games removed from the Collection"],
+        &[
+            "Show hidden games",
+            "Ratings",
+            "Your rating",
+            "Recent games",
+            "Recent games to show",
+            "Clear recent games",
+            "Games removed from the Collection",
+        ],
     ),
     (
         Section::Metadata,
@@ -293,6 +303,47 @@ const INDEX: &[(Section, &[&str])] = &[
             "Status",
         ],
     ),
+    (
+        Section::MangoHud,
+        &[
+            "Install MangoHud",
+            "Try it",
+            "Presets",
+            "What it shows",
+            "Frames per second",
+            "Frame time graph",
+            "Average and 1% low",
+            "Graphics card",
+            "Processor",
+            "Video memory",
+            "Memory and disk",
+            "Game and system",
+            "Position",
+            "Move it right",
+            "Move it down",
+            "Direction",
+            "Columns",
+            "Stretch across the screen",
+            "Compact",
+            "Text size",
+            "Background opacity",
+            "Rounded corners",
+            "Text outline",
+            "Temperatures in Fahrenheit",
+            "Colours",
+            "VSync in Vulkan games",
+            "VSync in OpenGL games",
+            "Texture filtering",
+            "Anisotropic filtering",
+            "Show or hide the HUD",
+            "Move the HUD",
+            "Start or stop a log",
+            "Read the settings again",
+            "Log folder",
+            "Log length",
+            "Back to MangoHud's own settings",
+        ],
+    ),
     (Section::Storage, &["Free up space"]),
     (
         Section::Saves,
@@ -388,76 +439,89 @@ const INDEX: &[(Section, &[&str])] = &[
             "Copy system information",
         ],
     ),
+    (
+        Section::Hooks,
+        &[
+            "When Heronite opens",
+            "When Heronite closes",
+            "When Heronite comes to the front",
+            "When Heronite leaves the front",
+            "When any game starts",
+            "When any game ends",
+            "Scripts folder",
+        ],
+    ),
     (Section::Logs, &["This app", "Runners", "Games"]),
 ];
 
 const DEFAULTS_INDEX: &[(Tab, &[&str])] = &[
+    (
+        Tab::Start,
+        &[
+            "Game language",
+            "Starting",
+            "Environment variables",
+            "Before the game starts",
+            "After the game exits",
+            "Scripts",
+            "Wrapper command",
+            "Presets",
+            "Advanced",
+            "Detailed logs",
+        ],
+    ),
     (
         Tab::Compatibility,
         &[
             "Wine / Proton",
             "Version",
             "Prefix",
-            "Graphics and libraries",
-            "DXVK-NVAPI",
+            "Folders visible to Proton",
+            "Read controllers through SDL",
             "Sync",
             "Experimental",
-            "Wayland driver",
             "WoW64",
-            "Folders visible to Proton",
+        ],
+    ),
+    (
+        Tab::Graphics,
+        &[
+            "Graphics card",
+            "Draws the game",
+            "Card maker the game sees",
+            "Video memory the game sees",
+            "Screen",
+            "VSync",
+            "Wayland driver",
+            "HDR",
+            "Upscalers",
+            "Newest DLSS",
+            "Newest XeSS",
+            "DXVK-NVAPI",
+            "Wine FSR",
+            "gamescope",
         ],
     ),
     (
         Tab::Performance,
         &[
-            "On screen",
-            "FPS counter",
-            "MangoHud",
+            "Frame rate",
             "FPS limit",
             "Maximum FPS",
             "Frame generation",
             "MAKO FG",
             "Lossless Scaling (lsfg-vk)",
             "MAKO overlay",
-            "Wine FSR",
-            "gamescope",
-            "Image",
+            "Smooth Motion",
+            "Latency",
+            "Reflex in Vulkan games",
+            "On screen",
+            "FPS counter",
+            "MangoHud",
             "System",
             "GameMode",
             "Keep the computer awake",
-            "Read controllers through SDL",
-        ],
-    ),
-    (
-        Tab::Gpu,
-        &[
-            "Graphics card",
-            "Draws the game",
-            "Smooth Motion",
-            "Reflex in Vulkan games",
             "Bigger shader cache",
-            "Upscalers",
-            "Newest DLSS",
-            "Newest XeSS",
-            "All cards",
-            "VSync",
-            "Card maker the game sees",
-            "Video memory the game sees",
-        ],
-    ),
-    (
-        Tab::Launch,
-        &[
-            "Game language",
-            "Starting",
-            "Before the game starts",
-            "After the game exits",
-            "Scripts",
-            "Presets",
-            "Wrapper command",
-            "Environment variables",
-            "Advanced",
-            "Detailed logs",
         ],
     ),
 ];
@@ -471,6 +535,8 @@ pub struct Setting {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pick {
     Section(Section),
+    /// A category of Game defaults (its lines in the list).
+    Defaults(Tab),
     Setting(Section, Setting),
 }
 
@@ -565,7 +631,8 @@ pub fn search(query: &str) -> Vec<Hit> {
         let settings = found.into_iter().take(SHOWN).map(|(_, _, s)| s).collect();
         hits.push((score, ix, Hit { section, settings, section_first: own.is_some() && own >= best_setting }));
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // A tie goes to the section the words name (the MangoHud section before Game defaults' MangoHud).
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.section_first.cmp(&a.2.section_first)).then(a.1.cmp(&b.1)));
     hits.into_iter().map(|(_, _, h)| h).collect()
 }
 
@@ -593,6 +660,7 @@ mod tests {
         assert_eq!(sections("Aparência").first(), Some(&Section::Appearance));
         assert!(sections("proton").contains(&Section::GameDefaults));
         assert_eq!(sections("while")[..3], [Section::Overlay, Section::Screenshots, Section::Replay]);
+        assert_eq!(search("mangohud")[0].pick(), Pick::Section(Section::MangoHud), "the section, not Game defaults' switch");
     }
 
     #[cfg(target_os = "linux")]
@@ -608,7 +676,7 @@ mod tests {
         assert_eq!(labels("language", Section::GameDefaults), ["Game language"]);
         let wayland = search("wayland");
         let defaults = wayland.iter().find(|h| h.section == Section::GameDefaults).unwrap();
-        assert_eq!(defaults.settings[0], Setting { label: "Wayland driver", tab: Some(Tab::Compatibility) });
+        assert_eq!(defaults.settings[0], Setting { label: "Wayland driver", tab: Some(Tab::Graphics) });
         assert_eq!(search("downloads")[0].pick(), Pick::Section(Section::Downloads));
         assert_eq!(labels("mako", Section::GameDefaults)[0], "MAKO FG");
         assert!(sections("geração de quadros").contains(&Section::GameDefaults));

@@ -178,6 +178,12 @@ pub fn setup_wine_env_vars(s: &GameSettings, game_id: &str, runtime_dir: &str, p
         ret.insert("WINE_FULLSCREEN_FSR".into(), "0".into());
     }
     let is_proton = kind == "proton";
+    // GE's wineserver reads PROTON_NO_NTSYNC even when invoked directly as Wine.
+    if !s.enable_ntsync {
+        ret.insert("PROTON_NO_NTSYNC".into(), "1".into());
+    } else if !is_proton {
+        ret.insert("WINENTSYNC".into(), "1".into());
+    }
     if s.enable_esync && !is_proton {
         ret.insert("WINEESYNC".into(), "1".into());
     }
@@ -327,7 +333,8 @@ pub fn build_wrappers_in(
     if s.show_mangohud && probe.env_var("SteamDeck").as_deref() != Some("1") {
         match probe.which("mangohud") {
             Some(bin) => mangohud = vec![bin, "--dlsym".into()],
-            None => error = Some(tr!("Mangohud is enabled, but `mangohud` executable could not be found on $PATH").to_string()),
+            // Not a reason to keep the game from starting (Game defaults may turn it on for all).
+            None => notes.push(tr!("MangoHud is not installed: the game starts without it. Settings → MangoHud installs it.").to_string()),
         }
     } else if limit_by(Method::MangoHud).is_some() {
         // Only limits: the overlay stays hidden (`no_display`).
@@ -349,7 +356,12 @@ pub fn build_wrappers_in(
         if let Some(bin) = probe.which("gamescope") {
             let old = probe.gamescope_is_old(&bin);
             gamescope.push(bin);
-            gamescope.extend(gamescope_args(g, old, s.show_mangohud, gs_limit.as_ref()));
+            // gamescope draws MangoHud through mangoapp, a program of its own.
+            let mangoapp = s.show_mangohud && probe.which("mangoapp").is_some();
+            if s.show_mangohud && !mangoapp {
+                notes.push(tr!("MangoHud does not show in gamescope: mangoapp, which gamescope draws it with, was not found").to_string());
+            }
+            gamescope.extend(gamescope_args(g, old, mangoapp, gs_limit.as_ref()));
         } else {
             log::warn!("Gamescope is enabled, but `gamescope` executable could not be found on $PATH");
         }
@@ -456,6 +468,63 @@ mod tests {
     }
 
     #[test]
+    fn legacy_proton_sync_only_defaults_to_auto_with_both_backends() {
+        let probe = FakeProbe::new("/h");
+        for (fsync, esync) in [(true, true), (true, false), (false, true), (false, false)] {
+            let s = settings(json!({
+                "wineVersion": {"bin": "/ge/proton", "type": "proton"},
+                "enableFsync": fsync, "enableEsync": esync
+            }));
+            let env = setup_wine_env_vars(&s, "0", "/r", &probe);
+            assert_eq!(env.contains_key("PROTON_NO_NTSYNC"), !(fsync && esync));
+        }
+    }
+
+    #[test]
+    fn an_ntsync_variable_keeps_ntsync_on_unless_a_choice_is_saved() {
+        let probe = FakeProbe::new("/h");
+        for kind in ["proton", "wine"] {
+            for var in ["PROTON_USE_NTSYNC", "WINENTSYNC"] {
+                let mut map = json!({
+                    "wineVersion": {"bin": "/ge/proton", "type": kind},
+                    "enableFsync": false, "enableEsync": true,
+                    "enviromentOptions": [{"key": var, "value": "1"}]
+                });
+                assert!(!setup_wine_env_vars(&settings(map.clone()), "0", "/r", &probe).contains_key("PROTON_NO_NTSYNC"), "{kind} {var}");
+                map["enableNtsync"] = json!(false);
+                assert_eq!(setup_wine_env_vars(&settings(map), "0", "/r", &probe)["PROTON_NO_NTSYNC"], "1", "{kind} {var}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_backends_follow_the_selected_mode() {
+        let probe = FakeProbe::new("/h");
+        for (nt, f, e, disabled) in [
+            (true, true, true, vec![]),
+            (true, false, false, vec!["PROTON_NO_FSYNC", "PROTON_NO_ESYNC"]),
+            (false, true, true, vec!["PROTON_NO_NTSYNC"]),
+            (false, false, true, vec!["PROTON_NO_NTSYNC", "PROTON_NO_FSYNC"]),
+            (false, false, false, vec!["PROTON_NO_NTSYNC", "PROTON_NO_FSYNC", "PROTON_NO_ESYNC"]),
+        ] {
+            let mut s = settings(json!({
+                "wineVersion": {"bin": "/ge/proton", "type": "proton"},
+                "enableNtsync": nt, "enableFsync": f, "enableEsync": e
+            }));
+            let env = setup_wine_env_vars(&s, "0", "/r", &probe);
+            for key in ["PROTON_NO_NTSYNC", "PROTON_NO_FSYNC", "PROTON_NO_ESYNC"] {
+                assert_eq!(env.get(key).map(String::as_str), disabled.contains(&key).then_some("1"), "{key}");
+            }
+            s.wine_version.kind = "wine".into();
+            let env = setup_wine_env_vars(&s, "0", "/r", &probe);
+            assert_eq!(env.get("PROTON_NO_NTSYNC").map(String::as_str), (!nt).then_some("1"));
+            for (key, on) in [("WINENTSYNC", nt), ("WINEFSYNC", f), ("WINEESYNC", e)] {
+                assert_eq!(env.get(key).map(String::as_str), on.then_some("1"), "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn proton_env_matches_heroic() {
         let s = settings(json!({
             "wineVersion": {"bin": "/t/GE-Proton9/proton", "name": "GE-Proton9", "type": "proton"},
@@ -506,7 +575,18 @@ mod tests {
         assert!(w.error.is_none());
         assert_eq!(w.wrappers, ["taskset", "-c", "0-3", "/usr/bin/mangohud", "--dlsym", "/usr/bin/gamemoderun", "/umu"]);
         let missing = build_wrappers(&s, &FakeProbe::new("/h"), None);
-        assert!(missing.error.unwrap().contains("mangohud"));
+        assert!(missing.error.unwrap().contains("gamemoderun"), "GameMode still keeps the game from starting");
+        assert!(missing.notes.iter().any(|n| n.contains("MangoHud")), "a missing MangoHud does not: {:?}", missing.notes);
+        let no_gamemode = settings(json!({"showMangohud": true}));
+        let w = build_wrappers(&no_gamemode, &FakeProbe::new("/h"), None);
+        assert!(w.error.is_none() && w.wrappers.is_empty());
+        let gs = settings(json!({"showMangohud": true, "gamescope": {"enableUpscaling": true}}));
+        let with_gs = FakeProbe::new("/h").with_bin("gamescope", "/usr/bin/gamescope").with_bin("mangohud", "/usr/bin/mangohud");
+        let w = build_wrappers(&gs, &with_gs, None);
+        assert!(!w.wrappers.contains(&"--mangoapp".to_string()), "no mangoapp, no --mangoapp: {:?}", w.wrappers);
+        assert!(w.notes.iter().any(|n| n.contains("mangoapp")));
+        let w = build_wrappers(&gs, &with_gs.with_bin("mangoapp", "/usr/bin/mangoapp"), None);
+        assert!(w.wrappers.contains(&"--mangoapp".to_string()));
     }
 
     #[test]

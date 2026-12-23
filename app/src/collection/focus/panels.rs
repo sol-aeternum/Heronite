@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{h3, panel, small_tabs, CoverFor, MeasureChip, RelatedUi};
+use super::{h3, panel, small_tabs, CoverFor, DetailsUi, RelatedUi};
 use crate::collection::vm::{DetailRow, DetailValue, HltbVm, RelatedGroupVm};
 use crate::icons::Icon;
 use crate::theme;
@@ -70,11 +70,11 @@ pub(super) fn details_panel(
     rows: &[DetailRow],
     active: &[(&'static str, SharedString)],
     column_w: f32,
-    open: &[SharedString],
-    measure: &MeasureChip,
+    ui: &DetailsUi,
     on_facet: Rc<dyn Fn(&'static str, SharedString, &mut Window, &mut App)>,
     on_open_folder: Rc<dyn Fn(SharedString, &mut Window, &mut App)>,
     on_expand: Rc<dyn Fn(SharedString, &mut Window, &mut App)>,
+    on_dlc: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> Div {
     let (label_w, value_w) = details_geometry(column_w);
     let mut p = panel(true);
@@ -88,12 +88,35 @@ pub(super) fn details_panel(
             .min_w_0()
             .line_height(px(18.2))
             .text_color(theme::ink_a(0.66))
-            .when(matches!(row.value, DetailValue::Folder { .. }), |d| d.child(icon(Icon::FolderOpen, px(15.2), theme::ink_a(0.66 * 0.72))))
-            .child(div().min_w_0().truncate().child(row.label.clone()));
+            .when(matches!(row.value, DetailValue::Folder { .. }), |d| {
+                d.child(icon(Icon::FolderOpen, px(15.2), theme::ink_a(0.66 * 0.72)))
+            });
+        let row_box = if label_w.is_some() {
+            div().flex().items_start().gap(px(DETAIL_GAP)).min_w_0()
+        } else {
+            div().flex().flex_col().gap(px(3.)).min_w_0()
+        };
+        let with_cells = |label_text: Div, value: AnyElement| {
+            row_box
+                .py(px(6.08))
+                .text_size(px(13.))
+                .when(row.split && !matches!(row.value, DetailValue::Dlc(_)), |d| {
+                    d.mt(px(6.4)).pt(px(11.2)).border_t_1().border_color(theme::ink_a(0.12))
+                })
+                .child(label.child(label_text))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_color(theme::ink_a(0.94)).child(value))
+        };
         let value: AnyElement = match &row.value {
             DetailValue::Text(t) => div().min_w_0().overflow_hidden().line_height(px(18.2)).child(t.clone()).into_any_element(),
+            DetailValue::Extension(field) => {
+                p = p.child(
+                    field.render(false, &ui.on_field, |label, value| with_cells(label, value.line_height(px(18.2)).into_any_element())),
+                );
+                continue;
+            }
             DetailValue::Chips { values, facet } => {
-                let shown = if open.contains(&row.label) {
+                let measure = &ui.measure;
+                let shown = if ui.open.contains(&row.label) {
                     values.len()
                 } else {
                     let widths: Vec<f32> = values.iter().map(|v| measure(v)).collect();
@@ -134,6 +157,25 @@ pub(super) fn details_panel(
                 }
                 wrap.into_any_element()
             }
+            DetailValue::Dlc(names) => {
+                let line =
+                    with_cells(div().min_w_0().truncate().child(row.label.clone()), dlc_names(names, value_w, ui).into_any_element());
+                // The separator stays out of what lights up and opens the drawer.
+                let open = on_dlc.clone();
+                let reach = if super::bare_panels() { 0. } else { 8. };
+                p = p.child(
+                    div().when(row.split, |d| d.mt(px(6.4)).pt(px(5.1)).border_t_1().border_color(theme::ink_a(0.12))).child(
+                        line.id("focus-dlc-row")
+                            .mx(px(-reach))
+                            .px(px(reach))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::ink_a(0.07)))
+                            .on_click(move |_, w, cx| open(w, cx)),
+                    ),
+                );
+                continue;
+            }
             DetailValue::Folder { path, size } => div()
                 .flex()
                 .flex_col()
@@ -157,21 +199,26 @@ pub(super) fn details_panel(
                 .children(size.clone().map(|s| div().text_size(px(12.)).text_color(theme::ink_a(0.62)).child(s)))
                 .into_any_element(),
         };
-        let row_box = if label_w.is_some() {
-            div().flex().items_start().gap(px(DETAIL_GAP)).min_w_0()
-        } else {
-            div().flex().flex_col().gap(px(3.)).min_w_0()
-        };
-        p = p.child(
-            row_box
-                .py(px(6.08))
-                .text_size(px(13.))
-                .when(row.split, |d| d.mt(px(6.4)).pt(px(11.2)).border_t_1().border_color(theme::ink_a(0.12)))
-                .child(label)
-                .child(div().flex_1().min_w_0().overflow_hidden().text_color(theme::ink_a(0.94)).child(value)),
-        );
+        p = p.child(with_cells(div().min_w_0().truncate().child(row.label.clone()), value));
     }
     p
+}
+
+/// The names that fit one line, "+N" for the others, and the arrow that says the row opens.
+fn dlc_names(names: &[SharedString], room: f32, ui: &DetailsUi) -> Div {
+    const ARROW: f32 = 16.;
+    let measure = &ui.measure;
+    let widths: Vec<f32> = names.iter().map(|n| measure(n)).collect();
+    let shown = chips_on_one_line(&widths, room - ARROW - CHIP_GAP, |n| measure(&format!("+{n}")));
+    let line = names[..shown]
+        .iter()
+        .fold(div().flex().flex_1().min_w_0().gap(px(CHIP_GAP)), |line, name| line.child(chip(name.clone()).min_w_0().truncate()));
+    let more = (shown < names.len()).then(|| chip(format!("+{}", names.len() - shown)).flex_none().text_color(theme::ink_a(0.6)));
+    div().flex().items_center().gap(px(CHIP_GAP)).min_w_0().child(line.children(more)).child(icon(
+        Icon::ChevronRight,
+        px(ARROW),
+        theme::ink_a(0.45),
+    ))
 }
 
 /// "12h 30m" for a HowLongToBeat time, "—" without one.

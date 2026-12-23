@@ -1,3 +1,4 @@
+pub mod dlc;
 mod remove;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,7 +87,25 @@ fn library_check(paths: &DataPaths) -> Checked {
 fn sync_blocking(paths: &DataPaths) -> Result<ImportReport, String> {
     let steam = steam(paths);
     let read = steam.read_library()?;
-    heronite_steam::library::import(paths, read, find_steam_binary(&SystemProbe).as_deref()).map_err(|e| format!("{e:#}"))
+    let report = heronite_steam::library::import(paths, read, find_steam_binary(&SystemProbe).as_deref()).map_err(|e| format!("{e:#}"))?;
+    let hidden = heronite_launch::mangohud::steam::wanted(&GlobalSettings::load(paths));
+    let _ = sync_mangohud(paths, &steam, hidden);
+    Ok(report)
+}
+
+/// Game defaults' MangoHud in Steam games (Game defaults → MangoHud → Also in Steam games):
+/// `hidden` as [`heronite_launch::mangohud::steam::wanted`] gives it. Blocking.
+pub fn sync_mangohud(paths: &DataPaths, steam: &Steam, hidden: Option<bool>) -> Result<Option<heronite_steam::mangohud::Summary>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let res = steam.sync_mangohud(paths, hidden);
+    match &res {
+        Ok(Some((access, summary))) => log::info!("MangoHud in Steam games ({access:?}): {summary:?}"),
+        Ok(None) => {}
+        Err(e) => log::warn!("MangoHud in Steam games: {e}"),
+    }
+    res.map(|r| r.map(|(_, summary)| summary))
 }
 
 /// Saves whether Steam is read: always the latest value asked for, and one save at a time, so quick toggles cannot land out of order.
@@ -132,6 +151,8 @@ pub enum SteamLibraryEvent {
     Imported(ImportReport),
     /// [`SteamLibrary::remove_games`] took games out of the Collection.
     Removed,
+    /// The DLC of some game changed.
+    Dlc,
 }
 
 /// Where getting the library stands, for the welcome.
@@ -202,6 +223,9 @@ pub struct SteamLibrary {
     /// no-op check updates the Steam page's timestamp without rewriting
     /// `steam-owned.json` on disk).
     last_read_at: Option<String>,
+    /// The DLC of the whole library were read in this session.
+    dlc_read: bool,
+    dlc_reading: bool,
 }
 
 impl EventEmitter<SteamLibraryEvent> for SteamLibrary {}
@@ -233,6 +257,8 @@ impl SteamLibrary {
             removing: false,
             removal: None,
             last_read_at: None,
+            dlc_read: false,
+            dlc_reading: false,
         };
         this.load_summary(cx);
         let retire = this.paths.clone();
@@ -572,6 +598,9 @@ impl SteamLibrary {
                     Ok(report) => {
                         this.last_read_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
                         this.set_access(LibraryAccess::Ready, None);
+                        if asked || !this.dlc_read || report.added + report.family_added + report.hidden_added > 0 {
+                            this.read_all_dlc(cx);
+                        }
                         cx.emit(SteamLibraryEvent::Imported(report));
                         Ok(report)
                     }
@@ -637,6 +666,8 @@ mod tests {
             removing: false,
             removal: None,
             last_read_at: None,
+            dlc_read: false,
+            dlc_reading: false,
         }
     }
 

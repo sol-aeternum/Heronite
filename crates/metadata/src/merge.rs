@@ -1,11 +1,13 @@
 //! Per-field merge of provider candidates: exact port of `metadata/merge.ts`.
 
 use heronite_data::age_rating::{self, AgeRating};
+use heronite_data::art::STEAM_CAPSULE_KEY;
 use heronite_data::models::CollectionGameMetadata;
 use heronite_data::num::JsNum;
 use heronite_data::settings::{ALL_FIELDS, METADATA_FIELDS};
 use indexmap::IndexMap;
 
+use crate::record;
 use crate::util::{blank_metadata, now_iso};
 
 /// [`METADATA_FIELDS`] entry of `ageRatings`.
@@ -189,6 +191,30 @@ pub struct MergeArgs<'a> {
     /// source too. `None`: every `METADATA_FIELDS` entry (the square and
     /// wide covers only when named).
     pub fields: Option<&'a [String]>,
+    /// Called with a field no candidate fills and the source its value came from: `true`
+    /// empties it ("Replace everything" drops what does not hold any more). A value set by hand
+    /// always stays. `None`: every value stays.
+    pub stale: Option<&'a dyn Fn(&str, &str) -> bool>,
+}
+
+/// Empties `field` of `next` when [`MergeArgs::stale`] says its value is stale.
+fn drop_stale(next: &mut CollectionGameMetadata, stale: Option<&dyn Fn(&str, &str) -> bool>, field: &str) {
+    let Some(stale) = stale else { return };
+    let Some(source) = next.field_sources.get(field) else { return };
+    if source == "manual" || !has_field_value(Some(next), field) || !stale(field, source) {
+        return;
+    }
+    clear_field(next, field);
+    next.field_sources.shift_remove(field);
+}
+
+/// The same for the Steam store's portrait ([`STEAM_CAPSULE_KEY`]), a cover from Steam kept beside
+/// the record's own: it goes with those, unless the cover was chosen by hand.
+fn drop_stale_capsule(next: &mut CollectionGameMetadata, stale: Option<&dyn Fn(&str, &str) -> bool>) {
+    let by_hand = next.field_sources.get("cover").is_some_and(|s| s == "manual") || record::is_locked(next, "cover");
+    if !by_hand && next.extra.contains_key(STEAM_CAPSULE_KEY) && stale.is_some_and(|stale| stale("cover", record::STEAM)) {
+        next.extra.remove(STEAM_CAPSULE_KEY);
+    }
 }
 
 /// `mergeMetadata`.
@@ -236,12 +262,16 @@ pub fn merge_metadata(args: MergeArgs<'_>) -> CollectionGameMetadata {
                 .filter_map(|s| by_source.get(s).map(|md| (*s, *md)))
                 .filter(|(_, md)| !md.age_ratings.is_empty())
                 .collect();
-            if let Some((first, _)) = rated.first() {
-                let merged = age_rating::merge(rated.iter().map(|(_, md)| md.age_ratings.as_slice()));
-                write_field(&mut next, field, FieldValue::AgeRatings(merged), first);
+            match rated.first() {
+                Some((first, _)) => {
+                    let merged = age_rating::merge(rated.iter().map(|(_, md)| md.age_ratings.as_slice()));
+                    write_field(&mut next, field, FieldValue::AgeRatings(merged), first);
+                }
+                None => drop_stale(&mut next, args.stale, field),
             }
             continue;
         }
+        let mut filled = false;
         for source in order {
             if source == "manual" {
                 continue;
@@ -252,8 +282,15 @@ pub fn merge_metadata(args: MergeArgs<'_>) -> CollectionGameMetadata {
             }
             if let Some(value) = read_field(candidate, field) {
                 write_field(&mut next, field, value, source);
+                filled = true;
             }
             break;
+        }
+        if !filled {
+            drop_stale(&mut next, args.stale, field);
+        }
+        if field == "cover" {
+            drop_stale_capsule(&mut next, args.stale);
         }
     }
 
@@ -340,6 +377,7 @@ mod tests {
             preserve_manual: preserve,
             field_picks: picks,
             fields: None,
+            stale: None,
         })
     }
 
@@ -475,6 +513,7 @@ mod tests {
             preserve_manual: false,
             field_picks: Some(&picks),
             fields: Some(&fields),
+            stale: None,
         });
         assert_eq!((out.description.as_deref(), out.cover_url.as_deref(), out.logo_url.as_deref()), (None, None, None));
         assert!(out.genres.is_empty() && out.age_ratings.is_empty());
@@ -508,6 +547,7 @@ mod tests {
             preserve_manual: false,
             field_picks: None,
             fields: Some(&fields),
+            stale: None,
         });
         assert_eq!(out.description.as_deref(), Some("igdb"));
         assert_eq!((out.genres.as_slice(), out.field_sources["genres"].as_str()), (["Old".to_string()].as_slice(), "steam"));
