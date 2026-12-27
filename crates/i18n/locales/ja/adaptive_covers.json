@@ -1,0 +1,14 @@
+{
+  "Adaptive Covers": "アダプティブカバー",
+  "Adaptive cover shape": "アダプティブカバーの形状",
+  "Default cover shape": "既定のカバー形状",
+  "Enable Adaptive Covers": "アダプティブカバーを有効にする",
+  "Game settings can override the shape for individual games.": "ゲームごとの設定でカバーの形状を変更できます。",
+  "Mix portrait, square and landscape artwork in the console Grid, Shelves and Cinema layouts. Fixed shapes are kept when this is off.": "コンソールモードのグリッド、シェルフ、シネマで、縦長・正方形・横長の画像を組み合わせて表示します。オフにすると形状は固定されます。",
+  "Only applies in Adaptive Covers mode. Inherit the system or global preference, or choose a shape for this game.": "アダプティブカバーが有効な場合にのみ適用されます。システム別または全体の設定を引き継ぐか、このゲームの形状を選んでください。",
+  "Original Aspect": "元の縦横比",
+  "System cover shapes": "システム別のカバー形状",
+  "Use global default": "全体の既定値を使用",
+  "Use system or global default": "システム別または全体の既定値を使用",
+  "Used unless a system or an individual game has its own preference.": "システム別またはゲームごとの設定がない場合に使用します。"
+}

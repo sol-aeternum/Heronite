@@ -169,6 +169,7 @@
   "Could not save the playtime: {err}": "プレイ時間を保存できませんでした: {err}",
   "Desktop mode": "デスクトップモード",
   "A–Z": "A–Z",
+  "Series A–Z, then release date": "シリーズ名（A–Z）順、次に発売日順",
   "Continue playing": "プレイを続ける",
   "Any status": "すべてのステータス",
   "Sort": "並び替え",
