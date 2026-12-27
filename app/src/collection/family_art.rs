@@ -403,7 +403,10 @@ impl CollectionView {
 }
 
 fn ratio(w: u32, h: u32) -> Option<f32> {
-    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(w as f32 / h as f32)
 }
 
 #[cfg(test)]
@@ -454,6 +457,14 @@ mod tests {
         let mut cache = HeaderCache::load(dir.path());
         assert_eq!(cache.size(&new_stamp), Some((400, 700)));
         assert!(cache.dirty, "a corrupt cache is rebuilt");
+    }
+
+    #[test]
+    fn cover_ratio_requires_both_dimensions() {
+        assert_eq!(ratio(0, 0), None);
+        assert_eq!(ratio(0, 240), None);
+        assert_eq!(ratio(320, 0), None);
+        assert_eq!(ratio(320, 240), Some(4. / 3.));
     }
 
     #[test]

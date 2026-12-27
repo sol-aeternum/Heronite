@@ -243,26 +243,6 @@ fn reveal_range(start: f32, end: f32, view: f32, current: f32, margin: f32) -> f
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::reveal_range;
-    use core::prelude::v1::test;
-
-    #[test]
-    fn virtual_reveal_keeps_visible_items_and_moves_only_as_far_as_needed() {
-        assert_eq!(reveal_range(200., 400., 500., 100., 50.), 100.);
-        assert_eq!(reveal_range(400., 600., 500., 100., 50.), 150.);
-        assert_eq!(reveal_range(100., 300., 500., 300., 50.), 50.);
-    }
-
-    #[test]
-    fn virtual_reveal_does_not_cut_off_a_row_to_preserve_its_margin() {
-        assert_eq!(reveal_range(400., 600., 220., 0., 50.), 390.);
-        assert_eq!(reveal_range(400., 600., 220., 500., 50.), 390.);
-        assert_eq!(reveal_range(400., 600., 180., 0., 50.), 400.);
-    }
-}
-
 /// A number that follows its target on a spring, stepped by its owner once
 /// a frame ([`Follow::step`]): one value can then drive a whole row (every
 /// icon's size and place), where a spring per element could not share it.
@@ -431,4 +411,24 @@ pub fn mix(a: impl Into<Rgba>, b: impl Into<Rgba>, t: f32) -> Rgba {
     let (a, b) = (a.into(), b.into());
     let t = t.clamp(0., 1.);
     Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_range;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn virtual_reveal_keeps_visible_items_and_moves_only_as_far_as_needed() {
+        assert_eq!(reveal_range(200., 400., 500., 100., 50.), 100.);
+        assert_eq!(reveal_range(400., 600., 500., 100., 50.), 150.);
+        assert_eq!(reveal_range(100., 300., 500., 300., 50.), 50.);
+    }
+
+    #[test]
+    fn virtual_reveal_does_not_cut_off_a_row_to_preserve_its_margin() {
+        assert_eq!(reveal_range(400., 600., 220., 0., 50.), 390.);
+        assert_eq!(reveal_range(400., 600., 220., 500., 50.), 390.);
+        assert_eq!(reveal_range(400., 600., 180., 0., 50.), 400.);
+    }
 }
