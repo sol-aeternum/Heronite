@@ -50,6 +50,10 @@ pub fn thumb_key(identity: &str, variant: Variant, tw: u32, th: u32, opts: &Opts
             h.update([7u8]);
             h.update(ink);
         }
+        Variant::Logo { ink } => {
+            h.update([9u8]);
+            h.update(ink);
+        }
         Variant::Stage { blur_px, saturation } => {
             h.update([1u8]);
             h.update(blur_px.to_bits().to_le_bytes());
@@ -204,7 +208,9 @@ pub fn evict_downloads(dir: &Path, max_bytes: u64) -> std::io::Result<EvictStats
     evict_oldest(dir, max_bytes, |name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn evict_oldest(dir: &Path, max_bytes: u64, is_entry: impl Fn(&str) -> bool) -> std::io::Result<EvictStats> {
+/// Deletes the least recently used files of `dir` that `is_entry` names, until
+/// the rest take at most `max_bytes`, and stale temporary ones.
+pub fn evict_oldest(dir: &Path, max_bytes: u64, is_entry: impl Fn(&str) -> bool) -> std::io::Result<EvictStats> {
     let mut st = EvictStats::default();
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let now = SystemTime::now();
@@ -281,6 +287,14 @@ mod tests {
             }
         }
         Decoded { width: w, height: h, bgra: v }
+    }
+
+    #[test]
+    fn trimmed_logos_have_their_own_cache_entry_per_ink() {
+        let key = |variant| thumb_key("logo", variant, 420, 120, &opts());
+        let ink = [10, 20, 40];
+        assert_ne!(key(Variant::Logo { ink }), key(Variant::Fit { ink: Some(ink) }));
+        assert_ne!(key(Variant::Logo { ink }), key(Variant::Logo { ink: [231, 244, 253] }));
     }
 
     #[test]

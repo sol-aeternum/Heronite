@@ -20,9 +20,9 @@ pub fn field_label(text: impl Into<SharedString>) -> Div {
         .relative()
         .children(crate::ui::find::flash(&text, 8.))
         .mb(px(6.))
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .text_color(theme::text_muted())
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(theme::nav_text())
         .child(text)
 }
 
@@ -38,7 +38,7 @@ pub fn panel() -> Div {
         .flex_col()
         .gap(px(8.))
         .p(px(14.))
-        .rounded(px(theme::R_CARD))
+        .rounded(px(theme::r_card()))
         .bg(theme::card_fill())
         .border_1()
         .border_color(theme::card_border())

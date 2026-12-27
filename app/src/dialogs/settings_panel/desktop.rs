@@ -9,7 +9,7 @@ use super::advanced::{ENV, WRAPPERS};
 use super::available::Shown;
 use super::layout::Setting;
 use super::logic::Section;
-use super::parts::{column, field_help, heading, help, rows, Rows};
+use super::parts::{captioned, column, field_help, heading, help, rows, Rows};
 use super::{PanelEvent, SettingsPanel, View};
 use crate::icons::Icon;
 use crate::theme;
@@ -126,7 +126,8 @@ impl SettingsPanel {
                 Piece::Cards(c) => after.push(c),
             }
         }
-        column().child(caption).when(!card.is_empty(), |d| d.child(card.card())).children(after)
+        let main = captioned().child(caption).when(!card.is_empty(), |d| d.child(card.card()));
+        column().child(main).children(after)
     }
 
     /// "Graphics › Screen", its category a link.
@@ -156,53 +157,10 @@ impl SettingsPanel {
     fn more_row(&self, more: &[Shown], cx: &mut Context<Self>) -> Stateful<Div> {
         let list: Vec<Setting> = more.iter().flat_map(|(_, s)| s.iter().copied()).collect();
         let names = list.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
-        let open = self.more_open;
-        card_box()
-            .id("more-options")
-            .mt(px(14.))
-            .py(px(12.))
-            .flex_row()
-            .items_center()
-            .gap(px(12.))
-            .border_dashed()
-            .border_color(theme::ink_a(0.16))
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::ink_a(0.08)))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .bg(theme::accent_tint())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::Tune, px(15.), theme::accent())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_size(px(14.))
-                            .text_color(theme::text_primary())
-                            .child(tr!("More options"))
-                            .child(div().text_size(px(13.)).text_color(theme::text_muted()).child(list.len().to_string())),
-                    )
-                    .child(help(&names).line_clamp(2).text_ellipsis()),
-            )
-            .child(icon(if open { Icon::ExpandLess } else { Icon::ExpandMore }, px(18.), theme::text_muted()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.more_open = !this.more_open;
-                cx.notify();
-            }))
+        more_options_card("more-options", self.more_open, &names, Some(list.len())).on_click(cx.listener(|this, _, _, cx| {
+            this.more_open = !this.more_open;
+            cx.notify();
+        }))
     }
 
     /// The rows of `setting`, one this game has ([`Self::has`]).
@@ -387,4 +345,46 @@ impl SettingsPanel {
             S::Sandbox => Piece::Cards(self.sandbox_tab(cx).into_any_element()),
         }
     }
+}
+
+/// The desktop settings disclosure shared by "More options" and sandbox settings.
+pub(super) fn more_options_card(id: &'static str, open: bool, summary: &str, count: Option<usize>) -> Stateful<Div> {
+    card_box()
+        .id(id)
+        .mt(px(14.))
+        .py(px(12.))
+        .flex_row()
+        .items_center()
+        .gap(px(12.))
+        .border_dashed()
+        .border_color(theme::ink_a(0.16))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::ink_a(0.08)))
+        .child(div().flex_none().size(px(28.)).rounded(px(8.)).bg(theme::accent_tint()).flex().items_center().justify_center().child(icon(
+            Icon::Tune,
+            px(15.),
+            theme::accent(),
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(14.))
+                        .text_color(theme::text_primary())
+                        .child(tr!("More options"))
+                        .when_some(count, |d, count| {
+                            d.child(div().text_size(px(13.)).text_color(theme::text_muted()).child(count.to_string()))
+                        }),
+                )
+                .child(help(summary).line_clamp(2).text_ellipsis()),
+        )
+        .child(icon(if open { Icon::ExpandLess } else { Icon::ExpandMore }, px(18.), theme::text_muted()))
 }

@@ -333,7 +333,7 @@ when = "data.viewer"   # optional
 | Group | Targets |
 | --- | --- |
 | Actions, hidden everywhere they are offered: the game page and the drawer, the bar on covers, a game's context menu, the command palette and the quick launcher, console mode's game page and menus | `action.play`, `action.install`, `action.uninstall` |
-| Pages: the ☰ menu's row, the page's entry in the palette, console mode's menu, the bumpers' page order | `nav.downloads`, `nav.stats`, `nav.wine`, `nav.emulators`, `nav.stores` (the Stores row and every store page), `nav.software` |
+| Pages: the ☰ menu's row, the page's entry in the palette, console mode's menu, the bumpers' page order | `nav.downloads`, `nav.stats`, `nav.wine`, `nav.emulators`, `nav.recomps`, `nav.stores` (the Stores row and every store page), `nav.software` |
 | The header | `view.filter_button`, `view.quick_toolbar`, `view.filter_chips`, `view.mode_switch`, `status.pills` |
 | The game page and the drawer | `game.status_picker`, `game.action_buttons` (favourite and settings), `game.rating`, `game.quick_facts`, `game.left_off`, `game.copies`, `game.overview`, `game.screenshots`, `game.media`, `game.details`, `game.dlc`, `game.hltb`, `game.achievements`, `game.timeline`, `game.related`, `game.links` |
 | Covers | `card.title`, `card.caption`, `card.store_badges`, `card.category_badges`, `card.favourite_star`, `card.status_dot`, `card.copies_badge` |
@@ -452,7 +452,7 @@ replaces = "stats"     # one of Heronite's pages, by its route name
 ```
 
 - `replaces` is the [route name](#route-names) of a page of Heronite:
-  `downloads`, `stats`, `wine`, `emulators`, `software`, or a store's or store client's
+  `downloads`, `stats`, `wine`, `emulators`, `recomps`, `software`, or a store's or store client's
   page (`epic`, `gog`, `amazon`, `itch`, `steam`, `xbox`, `battlenet`, `ea`,
   `ubisoft`, `rockstar`). `collection` and `settings` are refused: the user
   must always reach the library, and the settings that turn the extension
@@ -833,6 +833,7 @@ take:
 | `stats` | Statistics |
 | `wine` | Wine Manager (Linux) |
 | `emulators` | Emulators |
+| `recomps` | Recomps |
 | `software` | Software (the user's tools) |
 | `epic`, `gog`, `amazon`, `itch`, `steam`, `xbox` | a store's page |
 | `battlenet`, `ea`, `ubisoft`, `rockstar` | a store client's page |
@@ -1403,7 +1404,7 @@ text or list.
 | --- | --- |
 | `title` | a text: the name shown |
 | `sortName` | a text: the name the A–Z order uses |
-| `description` | a text, line breaks allowed |
+| `description` | a text, line breaks allowed. It shows with the formatting of the Details tab: `**bold**`, `*italic*`, `<u>underline</u>`, `~~strikethrough~~`, `# heading` and `- list` |
 | `releaseDate` | a text (`"2023-11-04"`) |
 | `series` | a text |
 | `developers`, `publishers`, `genres`, `themes`, `gameModes`, `platforms`, `features` | a list of names |
@@ -2315,6 +2316,39 @@ export function onSurface({ surface, phase, state, msg }, ctx) {
   `src_rel` `""` moves the whole folder of a `grant = "parent"` handle and
   then revokes it (see `grant = "parent"` above). At most 8 per answer. If the extension is turned off during a copy, the copy
   is removed and the source stays whole.
+
+### Compact choices and scales
+
+On the desktop, a `segmented` input with `variant: "compact"` fits a
+short row of choices next to a heading. Options can carry an `icon`.
+The `scale` variant draws equal segments in option order, using each
+option's `tone`. The selected option and those before it are filled.
+A `badge` with `size: "lg"` gives a short value extra space. Set its
+`previewFor` to the scale's `name` to show the hovered option's label and
+tone until the pointer leaves. Hovering stays local. Only a click sends
+the usual `{ action, name, value }` message.
+
+```js
+const body = [
+  { type: "badge", size: "lg", text: "2", tone: "warning", previewFor: "level" },
+  {
+    type: "segmented", variant: "scale", name: "level", label: "Level",
+    value: "2", onChange: "choose",
+    options: [
+      { value: "1", tone: "danger" },
+      { value: "2", tone: "warning" },
+      { value: "3", tone: "success" },
+    ],
+  },
+];
+```
+
+Console mode keeps the choices as text. Earlier desktop versions ignore
+the extra fields, so give every option a readable label or value.
+An `icon` node can use a new icon with a fallback, for example
+`{ type: "icon", name: "gamepad", preferred: "brand-steam" }`. This
+version also accepts `brand-epic-games`, `brand-gog`, `brand-igdb` and
+`brand-metacritic`. Both icon names must be on the allowlist.
 
 ## Store extensions
 

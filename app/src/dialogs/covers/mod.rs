@@ -22,9 +22,8 @@ use super::metadata_update::hub::hub;
 use super::screenshot_art::ScreenshotArtDialog;
 use super::{DialogCtx, DialogEvent};
 use crate::icons::Icon;
-use crate::theme;
 use crate::ui::controls::{action_button, button, icon_button_sm, ButtonKind};
-use crate::ui::dialog::{dialog, DialogProps};
+use crate::ui::dialog::{dialog, title_of, DialogProps};
 use crate::ui::fields::new_input;
 
 pub use slots::Slot;
@@ -52,7 +51,7 @@ pub struct CoversDialog {
     selected: Option<usize>,
     source: Option<&'static str>,
     style: Option<String>,
-    bg_moves: crate::dialogs::animated_art::Moves,
+    moves: crate::dialogs::animated_art::Moves,
     loading: bool,
     busy: Option<Busy>,
     error: String,
@@ -133,7 +132,7 @@ impl CoversDialog {
             source: None,
             // `HERONITE_DEBUG_SGDB_STYLE=<style>`: opens on that SteamGridDB style (captures).
             style: crate::env::value("HERONITE_DEBUG_SGDB_STYLE"),
-            bg_moves: Default::default(),
+            moves: Default::default(),
             loading: false,
             busy: None,
             error: String::new(),
@@ -195,23 +194,17 @@ impl CoversDialog {
         div()
             .flex()
             .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .child(tr!("Each shape keeps its own picture. A view asks for the shape it draws.")),
-            )
             .child(icon_button_sm(
                 "cv-file",
                 ButtonKind::Ghost,
                 Icon::FolderOpen,
-                // A background may be a video (an animated one).
-                if self.slot == Slot::Background { tr!("Image or video\u{2026}") } else { tr!("Choose a file\u{2026}") },
+                // A background or a cover may be a video (an animated one).
+                if self.slot != Slot::Logo { tr!("Image or video\u{2026}") } else { tr!("Choose a file\u{2026}") },
                 idle && kept,
                 cx.listener(|this, _, _, cx| this.pick_file(cx)),
             ))
@@ -223,6 +216,7 @@ impl CoversDialog {
                 idle && kept && self.slot != Slot::Logo,
                 cx.listener(|this, _, _, cx| this.open_screenshot(cx)),
             ))
+            .child(div().flex_1())
             .child(action_button("cv-reset", ButtonKind::Ghost, tr!("Reset"), idle && custom, cx.listener(|this, _, _, cx| this.reset(cx))))
             .child(action_button(
                 "cv-remove",
@@ -231,7 +225,7 @@ impl CoversDialog {
                 idle && self.removable(),
                 cx.listener(|this, _, _, cx| this.remove(cx)),
             ))
-            .child(button("cv-close", ButtonKind::Glass, tr!("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))))
+            .child(button("cv-close", ButtonKind::Ghost, tr!("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))))
             .child(action_button(
                 "cv-use",
                 ButtonKind::Primary,
@@ -262,9 +256,10 @@ impl Render for CoversDialog {
             .child(self.render_found(cx).flex_1().min_w_0());
         let footer = self.render_footer(cx);
         let entity = cx.entity().downgrade();
-        let title = tr!("Covers \u{b7} {game}", game = self.game.title.clone());
+        let title = title_of(tr!("Covers"), &self.game.title);
         let main = dialog(
-            DialogProps { id: "collection-covers".into(), title: title.into(), width: 1040f32.min(vw * 0.96), height: None },
+            DialogProps::new("collection-covers", Icon::ViewCovers, title, 1040f32.min(vw * 0.96))
+                .lead(tr!("Each shape keeps its own picture. A view asks for the shape it draws.")),
             body.into_any_element(),
             Some(footer.into_any_element()),
             move |_, cx| {

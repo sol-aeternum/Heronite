@@ -10,10 +10,13 @@ use chrono::Utc;
 use heronite_data::DataPaths;
 
 use super::{GameMods, LaunchEvent, LauncherConfig, PrepServices, Spawner, SystemInfoFn};
+use crate::bystanders::is_bystander;
 use crate::first_launch::{EpicSetup, StoreSetup};
 use crate::focus::{AwayClock, FocusProbe, GameProcs};
 use crate::galaxy::GalaxyAccount;
+use crate::log_writer::GameLog;
 use crate::plan::StopSpec;
+use crate::playtime_watch::SteamTick;
 use crate::procs::Procs;
 use crate::record::{Checkpointer, PlayRecord};
 use crate::steam::SteamLocator;
@@ -51,6 +54,8 @@ pub(super) struct Control {
     pub(super) since_ticks: u64,
     /// The game is running (the session has playtime to checkpoint).
     pub(super) playing: AtomicBool,
+    /// A Steam game itself was seen running, not just a launcher it is waited for in.
+    pub(super) ran: AtomicBool,
     pub(super) ledger: Mutex<Ledger>,
     /// Notified whenever `abort`, `kill`, `playing` or `ledger.finished` change, so the tracking
     /// threads sleep instead of polling them.
@@ -81,12 +86,53 @@ impl Control {
         self.wake.notify();
     }
 
-    /// The game is really running now: starts the session clock and returns when it started.
-    pub(super) fn set_playing(&self) -> chrono::DateTime<Utc> {
-        let (started_at, _) = *self.clock.get_or_init(|| (Utc::now(), Instant::now()));
+    /// Start the session. When only the launcher is known to be running, keep the clock
+    /// paused from the outset, including while the session is saved to disk.
+    pub(super) fn set_playing(&self, waiting_for_game: bool) -> chrono::DateTime<Utc> {
+        let (started_at, start) = *self.clock.get_or_init(|| (Utc::now(), Instant::now()));
+        if waiting_for_game {
+            self.away_clock().set_gone(Some(start));
+        }
         self.playing.store(true, Ordering::SeqCst);
         self.wake.notify();
         started_at
+    }
+
+    /// Takes in what a poll of a Steam game found; true when what the next run of the app needs to
+    /// know of it changed.
+    fn take_steam_tick(&self, tick: &SteamTick, procs: &dyn Procs, log: &GameLog) -> bool {
+        if let Some(note) = &tick.note {
+            log.info(note);
+        }
+        if let Some(since) = tick.began_again {
+            super::adopt::began_again(self, since);
+        }
+        if tick.gone_since.is_none() {
+            self.ran.store(true, Ordering::SeqCst);
+        }
+        let turned = self.away_clock().set_gone(tick.gone_since);
+        if tick.changed && tick.gone_since.is_none() {
+            // The process the session began with may be gone, or be the store client that starts the game.
+            let pids = self.steam_pids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let now = self.pid.load(Ordering::SeqCst);
+            if !pids.contains(&now) || is_bystander(procs, now) {
+                // The program the user chose can have a browser's name.
+                let itself = pids.first().filter(|_| !pids.contains(&now));
+                if let Some(pid) = pids.iter().find(|pid| !is_bystander(procs, **pid)).or(itself) {
+                    self.pid.store(*pid, Ordering::SeqCst);
+                }
+            }
+        }
+        turned || tick.changed
+    }
+
+    pub(super) fn away_clock(&self) -> std::sync::MutexGuard<'_, AwayClock> {
+        self.away.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Since when the game's tracking waits for it with none of its processes left.
+    pub(super) fn gone_since(&self) -> Option<Instant> {
+        self.away_clock().gone_since()
     }
 
     pub(super) fn started_at(&self) -> Option<chrono::DateTime<Utc>> {
@@ -108,10 +154,7 @@ impl Control {
 
     fn times_running(&self) -> (Duration, Duration) {
         let Some((_, t0)) = self.clock.get() else { return (Duration::ZERO, Duration::ZERO) };
-        let now = Instant::now();
-        let ran = now.saturating_duration_since(*t0);
-        let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).away(now);
-        (ran, away.min(ran))
+        self.away_clock().times(*t0)
     }
 
     /// What tells this session's processes from the others.
@@ -126,12 +169,14 @@ impl Control {
         pids
     }
 
-    /// The game's processes, as a hand-off's tracking just found them.
-    pub(super) fn set_found_pids(&self, pids: &[u32]) {
+    /// The game's processes, as a hand-off's tracking just found them; whether they changed.
+    pub(super) fn set_found_pids(&self, pids: &[u32]) -> bool {
         let mut found = self.found_pids.lock().unwrap_or_else(|e| e.into_inner());
-        if found.len() != pids.len() || !pids.iter().all(|p| found.contains(p)) {
+        let changed = found.len() != pids.len() || !pids.iter().all(|p| found.contains(p));
+        if changed {
             *found = pids.iter().copied().collect();
         }
+        changed
     }
 
     /// The user stopped the session (stop, or force clear).
@@ -166,7 +211,7 @@ pub(super) struct Shared {
     /// Milliseconds between playtime checkpoints.
     pub(super) checkpoint_ms: AtomicU64,
     pub(super) tx: Mutex<Sender<LaunchEvent>>,
-    pub(super) sessions: Mutex<HashMap<String, Arc<Control>>>,
+    pub(super) sessions: Arc<Mutex<HashMap<String, Arc<Control>>>>,
 }
 
 impl Shared {
@@ -195,6 +240,14 @@ impl Shared {
             log::warn!("saving the playtime of {app_name}: {e:#}");
         }
         super::adopt::refresh(self, control, &ledger);
+    }
+
+    /// Takes in what a poll of a running Steam game found.
+    pub(super) fn steam_tick(&self, control: &Control, tick: &SteamTick, log: &GameLog) {
+        if control.take_steam_tick(tick, &*self.procs, log) {
+            // The next run of the app follows what is open now.
+            super::adopt::refresh(self, control, &control.ledger.lock().unwrap());
+        }
     }
 
     pub(super) fn send(&self, ev: LaunchEvent) {

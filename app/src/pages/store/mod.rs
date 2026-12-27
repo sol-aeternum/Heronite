@@ -10,6 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_i18n::{tr, trc};
 
+use super::shelf::{Of, Shelf};
 use super::store_folder::{Owner, StoreFolder};
 use super::{PageCtx, PageEvent};
 use crate::dialogs::store_import::StoreImportPicker;
@@ -55,6 +56,7 @@ pub struct StorePage<K: StoreKind> {
     svc: Entity<Downloads>,
     code: Entity<InputState>,
     confirm_logout: bool,
+    browser_login: bool,
     window_open: bool,
     fetching_url: bool,
     login_url: Option<String>,
@@ -67,6 +69,7 @@ pub struct StorePage<K: StoreKind> {
     dialog: Option<AnyView>,
     dialog_sub: Option<Subscription>,
     folder: Entity<StoreFolder>,
+    shelf: Shelf,
     console_list: crate::console::list::ListNav,
     layer: crate::console::Layer,
     kind: PhantomData<K>,
@@ -144,11 +147,18 @@ impl<K: StoreKind> StorePage<K> {
         cx.observe(&folder, |_, _, cx| cx.notify()).detach();
         let gog_playtime_sync = K::STORE == Store::Gog && heronite_gog::playtime::sync_enabled(&ctx.data_paths);
         let galaxy_launch = K::STORE == Store::Gog && galaxy_launch_enabled(&ctx.data_paths);
+        let games = match K::STORE {
+            Store::Gog => "GOG",
+            Store::Amazon => "Amazon Games",
+            Store::Itch => "itch.io",
+        };
+        let shelf = Shelf::new(Of::Store(games), &ctx.data_paths, &ctx.app, cx);
         let mut this = Self {
             ctx,
             svc,
             code,
             confirm_logout: false,
+            browser_login: false,
             window_open: false,
             fetching_url: false,
             login_url: None,
@@ -160,6 +170,7 @@ impl<K: StoreKind> StorePage<K> {
             dialog: None,
             dialog_sub: None,
             folder,
+            shelf,
             console_list: Default::default(),
             layer: Default::default(),
             kind: PhantomData,
@@ -262,6 +273,7 @@ impl<K: StoreKind> StorePage<K> {
     fn helper_or_notice(&mut self, cx: &mut Context<Self>) -> Option<std::path::PathBuf> {
         let helper = login_helper();
         if helper.is_none() {
+            self.browser_login = true;
             self.notice = Some((
                 tr!("The login window (heronite-epic-login) was not found next to the app. Use the browser method below.").into(),
                 true,
@@ -274,9 +286,17 @@ impl<K: StoreKind> StorePage<K> {
     /// Opens the login window (the store's own page, typing the password
     /// needs a keyboard).
     fn start_window_login(&mut self, cx: &mut Context<Self>) {
-        // itch.io has no sign-in page to show: its API keys page opens instead.
         if self.store() == Store::Itch {
-            self.open_browser(heronite_itch::user::KEYS_URL, cx);
+            if heronite_itch::user::oauth_available() {
+                self.notice = None;
+                match self.svc.update(cx, |s, _| s.itch_begin_oauth()) {
+                    Ok(url) => self.open_browser(&url, cx),
+                    Err(err) => self.notice = Some((format!("{err:#}").into(), true)),
+                }
+                cx.notify();
+            } else {
+                self.open_browser(heronite_itch::user::KEYS_URL, cx);
+            }
             return;
         }
         if self.helper_or_notice(cx).is_none() {
@@ -362,6 +382,10 @@ impl<K: StoreKind> StorePage<K> {
                 .await;
             this.update(cx, |this, cx| {
                 this.window_open = false;
+                // A missing or failed webview leaves the browser as the way in.
+                if !matches!(&out, Ok(o) if o.status.success() || o.status.code() == Some(4)) {
+                    this.browser_login = true;
+                }
                 match out {
                     Ok(o) if o.status.success() => {
                         let code = String::from_utf8_lossy(&o.stdout).trim().to_string();

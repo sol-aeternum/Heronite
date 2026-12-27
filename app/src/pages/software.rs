@@ -10,7 +10,7 @@ use heronite_i18n::tr;
 use heronite_software::Program;
 
 use super::commands::{close_dialog, CommandCtx, PageCommand, PaletteCommands};
-use super::{empty_row, icon_action, list_item, stores, Page, PageCtx, PageEvent};
+use super::{caption_button, empty_row, icon_action, list_item, stores, Page, PageCtx, PageEvent};
 use crate::console::kit::{self, u};
 use crate::console::list::{ListNav, Outcome, Row};
 use crate::console::{hint, Btn, Hint, Pad, PadTarget};
@@ -39,7 +39,7 @@ impl EventEmitter<PageEvent> for SoftwarePage {}
 const KEYWORDS: &str = "software tools apps programs applications ferramentas programas aplicativos herramientas aplicaciones";
 
 /// Least width of a program's tile.
-const TILE_W: f32 = 290.;
+const TILE_W: f32 = 228.;
 const TILE_GAP: f32 = 10.;
 
 /// The icon of the program `id`, or the page's own while it has none.
@@ -48,20 +48,6 @@ pub fn icon_of(svc: &Software, id: &str, size: Pixels) -> AnyElement {
         Some(picture) => img(ImageSource::Render(picture)).flex_none().size(size).object_fit(ObjectFit::Contain).into_any_element(),
         None => icon(Page::Software.icon(), size, theme::text_muted()).into_any_element(),
     }
-}
-
-/// A caption with a button at its end: as tall as the button, and clear of
-/// the card under it (`pages::caption_with` is for a line of text).
-fn heading(text: &'static str, button: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .mt(px(14.))
-        .mb(px(10.))
-        .child(div().mx(px(6.)).text_size(px(12.)).text_color(theme::text_muted()).child(text))
-        .child(button)
 }
 
 /// Whether every word of `query` (folded) is in the program's name or line.
@@ -144,7 +130,7 @@ impl SoftwarePage {
         let tools = self.svc.read(cx).tools().to_vec();
         let add = icon_button_sm(
             "software-add",
-            ButtonKind::Glass,
+            ButtonKind::Primary,
             Icon::Add,
             tr!("Add a program\u{2026}"),
             true,
@@ -154,17 +140,13 @@ impl SoftwarePage {
             let text = tr!("Nothing added yet. Click a program below, or add any other yourself.");
             vec![empty_row(text).into_any_element()]
         } else {
-            tools.iter().map(|t| self.render_tool(t, cx)).collect()
+            let on = self.svc.read(cx).in_library();
+            let text = tr!("Your software is listed and filtered like your games. When off, it opens from the menu (\u{2630}) only.");
+            let in_library = toggle_row("software-in-library", tr!("Show in the library too"), Some(text), on)
+                .on_click(cx.listener(move |this, _, _, cx| this.svc.update(cx, |s, cx| s.set_in_library(!on, cx))));
+            tools.iter().map(|t| self.render_tool(t, cx)).chain([in_library.into_any_element()]).collect()
         };
-        div().child(heading(tr!("Your software"), add)).child(card(rows))
-    }
-
-    fn render_options(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.svc.read(cx).in_library();
-        let text = tr!("Your software is listed and filtered like your games. When off, it opens from the menu (\u{2630}) only.");
-        let row = toggle_row("software-in-library", tr!("Show in the library too"), Some(text), on)
-            .on_click(cx.listener(move |this, _, _, cx| this.svc.update(cx, |s, cx| s.set_in_library(!on, cx))));
-        div().child(caption(tr!("Where it shows"))).child(card([row.into_any_element()]))
+        div().child(caption_button(format!("{} \u{b7} {}", tr!("Your software"), tools.len()), add)).child(card(rows))
     }
 
     /// A program of this computer: a click adds it.
@@ -178,28 +160,56 @@ impl SoftwarePage {
             .items_center()
             .gap(px(12.))
             .min_w_0()
-            .h(px(56.))
+            .h(px(80.))
             .px(px(12.))
             .rounded(px(theme::r_card()))
             .border_1()
             .border_color(theme::card_border())
             .bg(theme::card_fill())
-            .child(icon_of(svc, &program.id, px(28.)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .size(px(36.))
+                    .rounded(px(10.))
+                    .bg(theme::ink_a(0.05))
+                    .items_center()
+                    .justify_center()
+                    .child(icon_of(svc, &program.id, px(22.))),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_size(px(13.5)).text_color(theme::text_primary()).truncate().child(program.name.clone()))
-                    .child(div().text_size(px(11.5)).text_color(theme::text_dim()).truncate().child(program.detail.clone())),
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(theme::W_BOLD)
+                            .text_color(theme::text_primary())
+                            .truncate()
+                            .child(program.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(theme::text_muted())
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(program.detail.clone()),
+                    ),
             )
             .child(div().flex_none().child(trailing));
+        let what = format!("{} · {}", program.name, program.detail);
         if added {
-            return tile.tooltip(tooltip(tr!("Already added"))).into_any_element();
+            return tile.tooltip(tooltip(format!("{what} · {}", tr!("Already added")))).into_any_element();
         }
         let (name, launch) = (program.name.clone(), program.launch.clone());
-        tile.cursor_pointer()
+        tile.tooltip(tooltip(what))
+            .cursor_pointer()
             .hover(|s| s.bg(theme::button_fill_hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let (name, launch) = (name.clone(), launch.clone());
@@ -221,8 +231,11 @@ impl SoftwarePage {
             !scanning,
             cx.listener(|this, _, _, cx| this.svc.update(cx, |s, cx| s.scan(true, cx))),
         );
-        let mut out =
-            div().flex().flex_col().child(heading(tr!("On this computer"), refresh)).child(div().flex().child(search_box(&self.search)));
+        let mut out = div()
+            .flex()
+            .flex_col()
+            .child(caption_button(tr!("On this computer"), refresh))
+            .child(div().flex().child(search_box(&self.search)));
         let info = |text: String| card_box().child(empty_row(text));
         let Some(found) = found else {
             return out.child(info(error.unwrap_or_else(|| tr!("Looking for programs\u{2026}").into())));
@@ -235,14 +248,16 @@ impl SoftwarePage {
             };
             return out.child(info(text.into()));
         }
-        let columns = ((stores::content_width(window).min(1320.) + TILE_GAP) / (TILE_W + TILE_GAP)).max(1.) as u16;
+        let columns = ((stores::content_width(window) + TILE_GAP) / (TILE_W + TILE_GAP)).max(1.) as u16;
         let (gaming, others): (Vec<&Program>, Vec<&Program>) = shown.into_iter().partition(|p| p.gaming);
         for (title, programs) in [(tr!("Popular with players"), gaming), (tr!("Other programs"), others)] {
             if programs.is_empty() {
                 continue;
             }
             let tiles: Vec<AnyElement> = programs.iter().map(|p| self.render_program(p, cx)).collect();
-            out = out.child(caption(title)).child(div().grid().grid_cols(columns).gap(px(TILE_GAP)).children(tiles));
+            out = out
+                .child(caption(format!("{title} \u{b7} {}", programs.len())))
+                .child(div().grid().grid_cols(columns).gap(px(TILE_GAP)).children(tiles));
         }
         out
     }
@@ -325,13 +340,7 @@ impl Render for SoftwarePage {
         if crate::console::active() {
             return self.render_console(cx);
         }
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(self.render_tools(cx))
-            .child(self.render_options(cx))
-            .child(self.render_found(window, cx));
+        let body = div().flex().flex_col().gap(px(6.)).child(self.render_tools(cx)).child(self.render_found(window, cx));
         div()
             .size_full()
             .relative()
@@ -339,6 +348,7 @@ impl Render for SoftwarePage {
                 "software-page",
                 Page::Software,
                 tr!("Recorders, mod managers, controller mappers: the programs you use beside your games, one click away in the menu (\u{2630})."),
+                window,
                 cx,
                 body,
             ))

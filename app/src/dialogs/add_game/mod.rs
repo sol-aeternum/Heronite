@@ -27,11 +27,12 @@ use super::art_images::DialogImages;
 use super::script_install::{BackToForm, ScriptInstallDialog};
 use super::settings_panel::logic::wine_of;
 use super::{DialogCtx, DialogEvent};
+use crate::icons::Icon;
 use crate::ui::controls::{action_button, ButtonKind};
 use crate::ui::dialog::{dialog, DialogProps};
 use crate::ui::fields::{meta_text, new_input};
 use logic::*;
-pub(crate) use logic::{clean_title, default_wine, install_folder, suggested_prefix};
+pub(crate) use logic::{clean_title, init_wine, install_folder, suggested_prefix};
 use picker::{ImagePicker, Slot};
 
 const STORE_NOTE: &str = "add-game-stores";
@@ -114,7 +115,7 @@ pub struct AddGameDialog {
     /// The art slot whose address field shows under the images (until it
     /// loses focus).
     art_address: Option<Slot>,
-    sandbox: bool,
+    sandbox: heronite_launch::sandbox::Sandbox,
     show_wine: bool,
     last_suggested: String,
     last_auto_title: String,
@@ -294,6 +295,11 @@ impl AddGameDialog {
             let w = wine_of(&global);
             (global.get("wineVersion").is_some()).then_some(w)
         };
+        let sandbox = if heronite_launch::sandbox::supported() {
+            heronite_launch::sandbox::Sandbox::from_map(&game_config::load_game(&ctx.data_paths, &app_name, &home))
+        } else {
+            Default::default()
+        };
         let mut this = Self {
             ctx,
             mode,
@@ -324,7 +330,7 @@ impl AddGameDialog {
             art_menu: None,
             art_hover: None,
             art_address: None,
-            sandbox: false,
+            sandbox,
             show_wine: true,
             last_suggested: suggested,
             last_auto_title: String::new(),
@@ -370,7 +376,7 @@ impl AddGameDialog {
             favourite: self.favourite,
             fullscreen: self.fullscreen,
             shared_prefix: self.shared_prefix,
-            sandbox: self.sandbox,
+            sandbox: self.sandbox.enabled,
             platform: Some(self.platform),
             bottle: self.bottle.clone(),
         }
@@ -491,6 +497,15 @@ impl AddGameDialog {
         missing_hint(&text_of(&self.title, cx), self.platform, self.start(&exe, &folder, &command), &url)
     }
 
+    fn dialog_icon(&self) -> Icon {
+        match self.mode {
+            _ if self.confirm_remove => Icon::DeleteOutline,
+            Mode::Add => Icon::Add,
+            Mode::Edit(_) => Icon::Edit,
+            Mode::Install(_) => Icon::Download,
+        }
+    }
+
     fn dialog_title(&self) -> &'static str {
         match self.mode {
             Mode::Add => tr!("Add game"),
@@ -511,6 +526,7 @@ impl Render for AddGameDialog {
             return div().absolute().inset_0().child(script.clone()).into_any_element();
         }
         let edit = self.is_edit();
+        let asking = self.confirm_discard || self.confirm_remove;
         let entity = cx.entity().downgrade();
         let vw = f32::from(crate::ui::content_size(window).width);
 
@@ -606,19 +622,17 @@ impl Render for AddGameDialog {
             (self.dialog_title(), self.form(window, cx), footer)
         };
 
-        let main = dialog(
-            DialogProps {
-                id: "add-game".into(),
-                title: title.into(),
-                width: 860f32.min(vw * 0.96),
-                height: super::settings_panel::debug_dialog_height(),
-            },
-            body.into_any_element(),
-            Some(footer.into_any_element()),
-            move |_, cx| {
-                entity.update(cx, |this, cx| this.request_close(cx)).ok();
-            },
-        );
+        let mut props = DialogProps::new("add-game", self.dialog_icon(), title, 860f32.min(vw * 0.96))
+            .height(super::settings_panel::debug_dialog_height());
+        if !asking {
+            if matches!(self.mode, Mode::Add) {
+                props = props.lead(tr!("A game or an app from outside your stores, from its files or by its name alone."));
+            }
+            props = props.bar(self.platform_tabs(cx));
+        }
+        let main = dialog(props, body.into_any_element(), Some(footer.into_any_element()), move |_, cx| {
+            entity.update(cx, |this, cx| this.request_close(cx)).ok();
+        });
         let nested = self.picker.as_ref().map(|(p, _)| AnyView::from(p.clone()));
         div().absolute().inset_0().child(main).children(nested).into_any_element()
     }

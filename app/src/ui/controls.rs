@@ -52,7 +52,7 @@ fn switch_box(id: impl Into<ElementId>, on: bool, disabled: bool, fill: Hsla, w:
 
 /// Toggle switch (40x24 pill, 18px knob): off ink at .16, on = accent. The caller adds `.on_click(..)`. Disabled is drawn at 40% opacity.
 pub fn toggle(id: impl Into<ElementId>, on: bool, disabled: bool) -> Stateful<Div> {
-    switch_box(id, on, disabled, theme::accent().into(), theme::TOGGLE_W, theme::TOGGLE_H, theme::TOGGLE_KNOB, 3.)
+    switch_box(id, on, disabled, theme::accent_fill().into(), theme::TOGGLE_W, theme::TOGGLE_H, theme::TOGGLE_KNOB, 3.)
 }
 
 /// A [`toggle`] that is on but has no effect yet (something it needs is missing): grey instead of the accent, still clickable.
@@ -62,7 +62,7 @@ pub fn toggle_inactive(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 
 /// Compact switch (30x18) for dense lists (ROM / emulator pickers): the caller adds the click handler and the label next to it.
 pub fn mini_checkbox(id: impl Into<ElementId>, checked: bool, disabled: bool) -> Stateful<Div> {
-    switch_box(id, checked, disabled, theme::accent().into(), 30., 18., 12., 3.).mt(px(2.))
+    switch_box(id, checked, disabled, theme::accent_fill().into(), 30., 18., 12., 3.).mt(px(2.))
 }
 
 /// A settings row (see [`row`]) whose control is a toggle; the whole row is clickable (the caller adds `.on_click(..)`).
@@ -70,6 +70,38 @@ pub fn toggle_row(id: impl Into<ElementId>, label: impl Into<SharedString>, desc
     let id: ElementId = id.into();
     let sw = toggle(SharedString::from(format!("{id}-sw")), on, false);
     row(label, description, sw).id(id).cursor_pointer()
+}
+
+/// A small switch with its label after it, for a choice in a line of others (a toolbar, the end of a heading).
+pub fn inline_switch(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>) -> Stateful<Div> {
+    let id: ElementId = id.into();
+    let sw = mini_checkbox(SharedString::from(format!("{id}-sw")), on, false).mt(px(0.));
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(if on { theme::text_bright() } else { theme::text_muted().into() })
+        .hover(|s| s.text_color(theme::text_bright()))
+        .child(sw)
+        .child(label.into())
+}
+
+/// The mark of a row that can be picked with others: a circle, ticked while `on`. The row takes the click.
+pub fn tick(on: bool) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .rounded_full()
+        .border_1()
+        .when(on, |d| d.bg(theme::accent()).border_color(theme::accent()).child(icon(Icon::Check, px(13.), theme::on_accent())))
+        .when(!on, |d| d.border_color(theme::ink_a(0.28)))
 }
 
 /// A [`toggle_row`] without description and with less padding.
@@ -91,7 +123,7 @@ pub fn info_tip(id: impl Into<ElementId>, text: &str) -> Stateful<Div> {
     div().id(id).flex_none().tooltip(super::tooltip(text.to_string())).child(icon(Icon::InfoOutlined, px(14.), theme::text_dim()))
 }
 
-/// Label (14px) with an optional description (12px) on the left, `control` on the right.
+/// Label (14px) with an optional description (13px) on the left, `control` on the right.
 pub fn row(label: impl Into<SharedString>, description: Option<&str>, control: impl IntoElement) -> Div {
     row_with(label.into(), description, None, control)
 }
@@ -126,7 +158,7 @@ fn row_with(label: SharedString, description: Option<&str>, after_label: Option<
         .justify_between()
         .gap_x(px(16.))
         .gap_y(px(8.))
-        .py(px(11.))
+        .py(px(12.))
         .child(
             div()
                 .flex()
@@ -134,7 +166,7 @@ fn row_with(label: SharedString, description: Option<&str>, after_label: Option<
                 .flex_grow(1.)
                 .flex_basis(px(ROW_LABEL_MIN_W))
                 .min_w_0()
-                .gap(px(1.))
+                .gap(px(3.))
                 .child(
                     div()
                         .flex()
@@ -142,11 +174,11 @@ fn row_with(label: SharedString, description: Option<&str>, after_label: Option<
                         .gap(px(6.))
                         .text_size(px(14.))
                         .text_color(theme::text_primary())
-                        .child(label)
+                        .child(div().min_w_0().whitespace_normal().child(label))
                         .children(after_label),
                 )
                 .children(description.map(|d| {
-                    div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).child(SharedString::from(d.to_string()))
+                    div().text_size(px(13.)).line_height(px(18.)).text_color(theme::text_muted()).child(SharedString::from(d.to_string()))
                 })),
         )
         .child(div().flex_none().max_w_full().child(control))
@@ -188,7 +220,7 @@ pub fn with_sub_rows(parent: AnyElement, rows: Vec<AnyElement>) -> AnyElement {
 
 /// The indented group of [`with_sub_rows`], for a parent laid out by hand.
 pub fn sub_rows(rows: Vec<AnyElement>) -> Div {
-    let mut group = div().flex().flex_col().ml(px(4.)).mb(px(10.)).pl(px(16.)).border_l_2().border_color(theme::ink_a(0.1));
+    let mut group = div().flex().flex_col().ml(px(4.)).mb(px(10.)).pl(px(16.)).border_l_2().border_color(theme::accent_tint_border());
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
             group = group.child(div().h(px(1.)).w_full().bg(theme::row_separator()));
@@ -199,20 +231,22 @@ pub fn sub_rows(rows: Vec<AnyElement>) -> Div {
 }
 
 /// Line height of a [`caption`].
-pub const CAPTION_H: f32 = 16.;
+pub const CAPTION_H: f32 = 20.;
 
-/// Section caption above a card: 12px muted, sentence case.
+/// Group heading above a form card.
 pub fn caption(text: impl Into<SharedString>) -> Div {
     let text: SharedString = text.into();
     div()
         .relative()
         .children(super::find::flash(&text, 8.))
         .mt(px(14.))
-        .mx(px(6.))
-        .mb(px(6.))
-        .text_size(px(12.))
+        .mx(px(4.))
+        .mb(px(8.))
+        .font_family(theme::font_heading())
+        .font_weight(theme::W_BOLD)
+        .text_size(px(15.))
         .line_height(px(CAPTION_H))
-        .text_color(theme::text_muted())
+        .text_color(theme::text_primary())
         .child(text)
 }
 
@@ -225,6 +259,11 @@ pub fn page_heading(text: impl Into<SharedString>) -> Div {
         .font_weight(theme::W_BOLD)
         .text_color(theme::text_primary())
         .child(text.into())
+}
+
+/// Compact heading for sections reached from a sidebar.
+pub fn section_title(text: impl Into<SharedString>) -> Div {
+    page_heading(text).text_size(px(20.)).line_height(px(26.))
 }
 
 /// Drawer / dialog title: Rubik 600, 22px.
@@ -243,7 +282,33 @@ pub fn help_text(text: impl Into<SharedString>) -> Div {
     div().text_size(px(13.)).line_height(px(18.)).text_color(theme::text_muted()).child(text.into())
 }
 
-/// Small accent label above a title, the only uppercase text (11px).
+/// What went wrong, on a red tile.
+pub fn error_box(text: impl Into<SharedString>) -> Div {
+    error_box_with(text, None::<SharedString>)
+}
+
+/// [`error_box`] with what the program itself said, quieter, under it.
+pub fn error_box_with(text: impl Into<SharedString>, detail: Option<impl Into<SharedString>>) -> Div {
+    let detail =
+        detail.map(|d| div().text_size(px(11.5)).line_height(px(15.)).text_color(theme::text_muted()).child(Into::<SharedString>::into(d)));
+    div()
+        .flex()
+        .w_full()
+        .items_start()
+        .gap(px(9.))
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(px(theme::r_input()))
+        .bg(theme::danger_fill())
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(theme::danger_text())
+        .child(div().flex_none().pt(px(1.)).child(icon(Icon::Warning, px(16.), theme::danger_text())))
+        .child(div().flex().flex_col().flex_1().min_w_0().gap(px(3.)).child(Into::<SharedString>::into(text)).children(detail))
+}
+
+/// Small accent label above a title (11px capitals): only where nothing
+/// else says what the title is of (the welcome screens).
 pub fn kicker(text: impl Into<SharedString>) -> Div {
     let text: SharedString = text.into();
     div().text_size(px(11.)).text_color(theme::accent()).child(SharedString::from(text.to_uppercase()))
@@ -272,6 +337,11 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
 
 /// Round 32px close button (X icon); the caller adds `.on_click(..)`.
 pub fn close_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    panel_button(id, Icon::Close, 16.)
+}
+
+/// A control next to a panel's close button, with the same hit area and hover.
+pub fn panel_button(id: impl Into<ElementId>, ic: Icon, icon_size: f32) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -279,28 +349,34 @@ pub fn close_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .size(px(32.))
-        .rounded_full()
+        .map(theme::control_corners)
         .bg(theme::ink_a(0.08))
         .cursor_pointer()
         .hover(|s| s.bg(theme::ink_a(0.14)))
-        .child(icon(Icon::Close, px(16.), theme::text_primary()))
+        .child(icon(ic, px(icon_size), theme::text_primary()))
 }
 
-/// Side navigation item (settings sections): pill, icon + label; the active one gets the accent tint.
+/// An item of a side list without a line of its own (Settings' sections, a game's settings): icon and label; the open one has the accent tint and bar.
 pub fn nav_pill(id: impl Into<ElementId>, ic: Icon, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .items_center()
+        .relative()
         .gap(px(10.))
         .px(px(12.))
-        .py(px(9.))
+        .py(px(8.))
         .mb(px(2.))
-        .rounded_full()
+        .rounded(px(theme::r_item()))
         .text_size(px(14.))
+        .line_height(px(19.))
         .cursor_pointer()
         .text_color(if active { theme::text_bright() } else { theme::nav_text().into() })
-        .when(active, |d| d.bg(theme::accent_tint()))
+        .when(active, |d| {
+            d.bg(theme::accent_tint())
+                .font_weight(theme::W_BOLD)
+                .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme::accent()))
+        })
         .when(!active, |d| d.hover(|s| s.bg(theme::ink_a(0.05))))
         .child(icon(ic, px(16.), if active { theme::accent() } else { theme::nav_text() }))
         .child(label.into())
@@ -348,7 +424,7 @@ fn button_base(
         .gap(px(6.))
         .h(px(if small { theme::BUTTON_H_SM } else { theme::BUTTON_H }))
         .px(px(if small { 12. } else { 16. }))
-        .rounded_full()
+        .map(theme::control_corners)
         .whitespace_nowrap()
         .text_size(px(13.))
         .when_some(ic, |b, ic| {
@@ -363,7 +439,7 @@ fn button_base(
         .child(label);
     let b = match kind {
         ButtonKind::Glass => b.bg(theme::button_fill()).border_1().border_color(theme::button_border()).text_color(theme::button_text()),
-        ButtonKind::Primary => b.bg(theme::accent()).text_color(theme::on_accent()).font_weight(theme::W_BOLD),
+        ButtonKind::Primary => b.bg(theme::accent_fill()).text_color(theme::on_accent()).font_weight(theme::W_BOLD),
         ButtonKind::Ghost => b.text_color(theme::text_muted()),
         ButtonKind::Danger => b.bg(theme::danger_fill()).text_color(theme::danger_text()),
     };
@@ -373,7 +449,9 @@ fn button_base(
     let b = b.cursor_pointer();
     match kind {
         ButtonKind::Glass => b.hover(|s| s.bg(theme::button_fill_hover())),
-        ButtonKind::Primary => b.hover(|s| s.bg(theme::accent_overlay())),
+        ButtonKind::Primary => {
+            b.hover(|s| s.bg(if theme::accent_fill() == theme::accent() { theme::accent_overlay() } else { theme::accent() }))
+        }
         ButtonKind::Ghost => b.hover(|s| s.bg(theme::ink_a(0.06)).text_color(theme::text_primary())),
         ButtonKind::Danger => b.hover(|s| s.bg(theme::danger_fill_hover())),
     }
@@ -448,10 +526,32 @@ pub fn tabs<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     segmented(id, items, active, true, on_select)
 }
 
+/// [`tabs`] with an icon before each label: the views a page's header switches between.
+pub fn icon_tabs<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
+    id: &str,
+    items: &[(T, L, Icon)],
+    active: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> Div {
+    let items = items.iter().map(|(value, label, ic)| (*value, label.clone(), Some(*ic)));
+    segments(id, items, active, true, on_select)
+}
+
 /// [`tabs`] that can be switched off (`enabled` false: dimmed, nothing happens on a click).
 pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     id: &str,
     items: &[(T, L)],
+    active: T,
+    enabled: bool,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> Div {
+    let items = items.iter().map(|(value, label)| (*value, label.clone(), None));
+    segments(id, items, active, enabled, on_select)
+}
+
+fn segments<T: Copy + PartialEq + 'static, L: Into<SharedString>>(
+    id: &str,
+    items: impl Iterator<Item = (T, L, Option<Icon>)>,
     active: T,
     enabled: bool,
     on_select: impl Fn(T, &mut Window, &mut App) + 'static,
@@ -465,30 +565,58 @@ pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
         .p(px(4.))
         .flex_wrap()
         .max_w_full()
-        .rounded(px(18.))
+        .rounded(px(theme::control_radius().unwrap_or(18.)))
         .bg(theme::seg_track())
         .when(!enabled, |d| d.opacity(0.45));
-    for (i, (value, label)) in items.iter().enumerate() {
-        let is_active = *value == active;
-        let v = *value;
+    for (i, (v, label, ic)) in items.enumerate() {
+        let is_active = v == active;
         let cb = on_select.clone();
         track = track.child(
             div()
                 .id(SharedString::from(format!("{id}-tab-{i}")))
+                .flex()
                 .flex_none()
+                .items_center()
+                .gap(px(7.))
                 .px(px(12.))
                 .py(px(6.))
-                .rounded_full()
+                .map(theme::control_corners)
                 .text_size(px(13.))
                 .whitespace_nowrap()
                 .text_color(if is_active { theme::text_bright() } else { theme::seg_text().into() })
                 .when(is_active, |d| d.bg(theme::seg_active()))
                 .when(enabled, |d| d.cursor_pointer().on_click(move |_, w, cx| cb(v, w, cx)))
                 .when(enabled && !is_active, |d| d.hover(|s| s.text_color(theme::text_bright())))
-                .child(label.clone().into()),
+                .children(ic.map(|ic| icon(ic, px(15.), if is_active { theme::accent() } else { theme::seg_text() })))
+                .child(label.into()),
         );
     }
     div().flex().min_w_0().child(track)
+}
+
+/// The track of a segmented control in a popover, `h` px tall ([`tabs`] in a page): its [`seg_item`]s share the width.
+pub fn seg_track(id: impl Into<ElementId>, h: f32) -> Stateful<Div> {
+    div().id(id).flex().gap(px(2.)).h(px(h)).p(px(3.)).map(theme::control_corners).bg(theme::seg_track())
+}
+
+/// One choice of a [`seg_track`].
+pub fn seg_item(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .map(theme::control_corners)
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .text_color(if on { theme::text_bright() } else { theme::seg_text().into() })
+        .when(on, |d| d.bg(theme::seg_active()))
+        .when(!on, |d| d.hover(|s| s.text_color(theme::text_bright())))
 }
 
 /// A small round button holding an icon of `size` px (dimmed, and without the hover, when `enabled` is false; the click is the caller's).
@@ -500,7 +628,7 @@ pub fn icon_button(id: impl Into<ElementId>, ic: Icon, size: f32, enabled: bool)
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .map(theme::control_corners)
         .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::ink_a(0.08))))
         .when(!enabled, |d| d.opacity(0.3))
         .child(icon(ic, px(size), theme::text_muted()))

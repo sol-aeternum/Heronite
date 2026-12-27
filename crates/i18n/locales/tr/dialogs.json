@@ -77,7 +77,6 @@
   "Linux program": "Linux programı",
   "Linux program (ELF, script or AppImage)": "Linux programı (ELF, betik veya AppImage)",
   "Load earlier": "Öncekileri yükle",
-  "Logs - {title}": "Logs - {title}",
   "Looking for logs...": "Logs aranıyor...",
   "Looking for logs…": "Logs dosyaları aranıyor…",
   "Ludusavi is already backing up a save. Wait a moment and try again.": "Ludusavi zaten bir oyun kaydını yedekliyor. Biraz bekleyip tekrar deneyin.",
@@ -99,7 +98,7 @@
   "Open file": "Dosyayı aç",
   "Pick a screenshot of this game to use as the background.": "Arka plan olarak kullanmak için bu oyundan bir ekran görüntüsü seçin.",
   "Pick a screenshot of this game to use as the cover.": "Bu oyunun kapağı olarak kullanmak için bir ekran görüntüsü seçin.",
-  "Pick an image from the web. Collection saves it like a file you selected yourself. {kind_label}": "Web’den bir görsel seçin. Koleksiyon görseli, kendiniz seçtiğiniz bir dosya gibi kaydeder. {kind_label}",
+  "Pick an image from the web. Collection saves it like a file you selected yourself.": "Web’den bir görsel seçin. Koleksiyon görseli, kendiniz seçtiğiniz bir dosya gibi kaydeder.",
   "Post-game tasks (backups, cloud saves) are still running. If you quit now they are interrupted.": "Oyun sonrası görevler (yedekler, bulut kayıtları) hâlâ çalışıyor. Şimdi çıkarsanız bu görevler yarıda kesilir.",
   "Post-game tasks of another game are also still running and would be interrupted.": "Başka bir oyuna ait oyun sonrası görevler de hâlâ çalışıyor. Çıkarsanız onlar da yarıda kesilir.",
   "Preparing prefix...": "Prefix hazırlanıyor…",
@@ -242,6 +241,7 @@
   "Runs inside the game folder, like a terminal opened there. Example: ./start.sh --fullscreen": "Oyun klasöründe açılmış bir terminaldeki gibi çalışır. Örnek: ./start.sh --fullscreen",
   "Select the game folder": "Oyun klasörünü seçin",
   "Select the game folder to continue.": "Devam etmek için oyun klasörünü seçin.",
+  "A game or an app from outside your stores, from its files or by its name alone.": "Mağazalarının dışından bir oyun ya da uygulama: dosyalarıyla veya yalnızca adıyla.",
   "No files yet": "Henüz dosya yok",
   "Install it later from its page": "Daha sonra sayfasından yükleyin",
   "The game goes to your library as not installed: a way to keep the games you want to play. When you have it, Install on its page asks for its files.": "Oyun kütüphanenize yüklü değil olarak eklenir: oynamak istediğiniz oyunları tutmanın bir yolu. Oyuna sahip olduğunuzda, sayfasındaki Yükle düğmesi dosyalarını ister.",
@@ -495,7 +495,6 @@
   "{n} skipped": "{n} atlandı",
   "{n} source found it": "{n} kaynak buldu",
   "{n} sources agree": "{n} kaynak aynı sonucu verdi",
-  "Covers · {game}": "Kapaklar · {game}",
   "Each shape keeps its own picture. A view asks for the shape it draws.": "Her şeklin kendi görseli vardır. Görünüm, çizdiği şekle ait görseli ister.",
   "Choose a file…": "Dosya seçin…",
   "From a screenshot…": "Bir ekran görüntüsünden…",
@@ -523,6 +522,7 @@
   "Logos found": "Logolar bulundu",
   "{n} from {sources}": "{sources} kaynağından {n}",
   "No pictures found. Try another search.": "Görsel bulunamadı. Başka bir arama deneyin.",
+  "SteamGridDB did not send all its pictures. Search again to get the rest.": "SteamGridDB görsellerinin tümünü göndermedi. Geri kalanını almak için yeniden arayın.",
   "Square covers are not kept": "Kare kapaklar saklanmaz",
   "Wide covers are not kept": "Geniş kapaklar saklanmaz",
   "No view on this PC draws square covers, so updates do not download them. Keep the shape to give games a square picture anyway; a view that starts using it keeps it too.": "Bu bilgisayarda hiçbir görünüm kare kapak çizmiyor, dolayısıyla güncellemeler bunları indirmez. Yine de oyunlara kare görsel vermek için bu şekli tutabilirsiniz; kare kapak kullanan bir görünüm de görseli korur.",
@@ -594,5 +594,6 @@
   "Your logo from Images is shown instead": "Bunun yerine Görseller bölümündeki logonuz gösterilir",
   "Store ({store})": "Mağaza ({store})",
   "This game's own entry": "Bu oyunun kendi kaydı",
-  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "{store} mağazasının bu bilgisayardaki kütüphanesinde bu oyun hakkında tuttukları. Her zaman bu oyundur, bu yüzden bağlantısı kaldırılamaz; Ayarlar → Üst veriler bölümünden kapatın."
+  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "{store} mağazasının bu bilgisayardaki kütüphanesinde bu oyun hakkında tuttukları. Her zaman bu oyundur, bu yüzden bağlantısı kaldırılamaz; Ayarlar → Üst veriler bölümünden kapatın.",
+  "Started outside Heronite": "Heronite dışında başlatıldı"
 }

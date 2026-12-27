@@ -51,12 +51,14 @@ const ICON_ONLY: f32 = 16.;
 /// The least room the header's middle lane (and a page bar's drag area)
 /// keeps beside the tabs.
 const MIN_LANE: f32 = 48.;
-/// The least room a page's title keeps when its page has no tab shown.
+/// The least room an extension page's title keeps when the page has no tab shown.
 const MIN_TITLE: f32 = 140.;
 
 /// One tab of the strip.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Tab {
+    /// Only user pins can move. Keep the saved route even when other pins are hidden.
+    pin: Option<SharedString>,
     pub page: Page,
     pub label: String,
     pub icon: Icon,
@@ -73,6 +75,32 @@ impl Tab {
     /// its page; not while an extension's page takes that one's place.
     fn opens_menu(&self) -> bool {
         self.action.is_none() && self.page == Page::Software && crate::ui::replaced_pages::page_for(self.page) == self.page
+    }
+}
+
+struct PinDrag(SharedString);
+
+struct PinPreview {
+    icon: Icon,
+    offset: Point<Pixels>,
+}
+
+impl Render for PinPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Keep the destination visible even when dragging a wide tab by its label.
+        div().relative().child(
+            div()
+                .absolute()
+                .left(self.offset.x - px(SEG_H / 2.))
+                .top(self.offset.y + px(SEG_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(SEG_H))
+                .map(theme::control_corners)
+                .bg(theme::solid_pill())
+                .child(icon(self.icon, px(ICON_ONLY), theme::on_solid_pill())),
+        )
     }
 }
 
@@ -102,14 +130,19 @@ impl TabAction {
         Self::ALL.into_iter().find(|a| a.route() == route)
     }
 
-    fn tab(self) -> Tab {
-        let (label, icon) = match self {
+    /// Its name and icon, on its tab and on its row of the ☰ menu.
+    pub(super) fn face(self) -> (&'static str, Icon) {
+        match self {
             TabAction::AddGame => (heronite_i18n::tr!("Add game"), Icon::Add),
             TabAction::AddFolder => (heronite_i18n::tr!("Add from folder"), Icon::FolderOpen),
             TabAction::Console => (heronite_i18n::tr!("Console mode"), Icon::Tv),
             TabAction::Palette => (heronite_i18n::tr!("Command palette"), Icon::FaSearch),
-        };
-        Tab { page: Page::Collection, label: label.to_owned(), icon, stores: false, action: Some(self) }
+        }
+    }
+
+    fn tab(self) -> Tab {
+        let (label, icon) = self.face();
+        Tab { pin: None, page: Page::Collection, label: label.to_owned(), icon, stores: false, action: Some(self) }
     }
 }
 
@@ -137,6 +170,7 @@ pub(super) fn plan(
     let builtin = |route: Route, label: Option<&str>, ic: Option<&str>| {
         let page = Page::of_route(route);
         Tab {
+            pin: None,
             page,
             label: label.map_or_else(|| page.title().to_owned(), str::to_owned),
             icon: ic.map_or_else(|| page.icon(), hui::ext_icon),
@@ -154,6 +188,7 @@ pub(super) fn plan(
         }
         if route == STORES_PIN {
             return Some(Tab {
+                pin: None,
                 page: stores,
                 label: crate::pages::stores::title().to_owned(),
                 icon: Icon::Storefront,
@@ -169,9 +204,16 @@ pub(super) fn plan(
         let m = manifests.iter().find(|m| m.id == ext_id)?;
         let page = m.contributes.nav_pages.iter().find(|p| p.id == page_id)?;
         let (p, ic) = ext_page(m, page);
-        Some(Tab { page: Page::Ext(p), label: page.label.clone(), icon: ic, stores: false, action: None })
+        Some(Tab { pin: None, page: Page::Ext(p), label: page.label.clone(), icon: ic, stores: false, action: None })
     };
-    let mut candidates: Vec<Tab> = pins.iter().filter_map(|r| pinned(r)).collect();
+    let mut candidates: Vec<Tab> = pins
+        .iter()
+        .filter_map(|route| {
+            let mut tab = pinned(route)?;
+            tab.pin = Some(route.clone().into());
+            Some(tab)
+        })
+        .collect();
     candidates.extend(theme.iter().map(|r| builtin(*r, None, None)));
 
     let mut data: Option<ExtThemeData> = None;
@@ -195,7 +237,7 @@ pub(super) fn plan(
                     let (p, page_icon) = ext_page(m, page);
                     let label = t.label.clone().unwrap_or_else(|| page.label.clone());
                     let ic = t.icon.as_deref().map_or(page_icon, hui::ext_icon);
-                    Tab { page: Page::Ext(p), label, icon: ic, stores: false, action: None }
+                    Tab { pin: None, page: Page::Ext(p), label, icon: ic, stores: false, action: None }
                 }
                 (None, None) => continue,
             };
@@ -224,7 +266,7 @@ pub(super) fn plan(
         return out;
     }
     let home = Page::Collection;
-    out.insert(0, Tab { page: home, label: home.title().to_owned(), icon: home.icon(), stores: false, action: None });
+    out.insert(0, Tab { pin: None, page: home, label: home.title().to_owned(), icon: home.icon(), stores: false, action: None });
     out
 }
 
@@ -371,7 +413,7 @@ pub(super) struct Strip {
 }
 
 /// A page's top bar: its strip, the window's controls (measured when there
-/// are tabs), whether the page's title is still wanted, and what measures
+/// are tabs), whether an extension page's title is wanted, and what measures
 /// the bar (an absolute child of it).
 pub(super) struct PageBar {
     pub strip: Option<Strip>,
@@ -445,8 +487,16 @@ impl CollectionView {
         if n == 0 {
             return None;
         }
-        let mut track =
-            div().id("nav-tabs").flex().flex_none().items_center().gap(px(SEG_GAP)).p(px(TRACK_PAD)).rounded_full().bg(theme::ink_a(0.06));
+        let mut track = div()
+            .id("nav-tabs")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(SEG_GAP))
+            .p(px(TRACK_PAD))
+            .map(theme::control_corners)
+            .bg(theme::ink_a(0.06));
+        let movable = tabs[..n].iter().filter(|tab| tab.pin.is_some()).count() > 1;
         let mut current_shown = false;
         // An extension's page in the place of one of Heronite's marks that one's tab.
         let on_screen = crate::ui::replaced_pages::page_of(self.page);
@@ -463,7 +513,7 @@ impl CollectionView {
                 .items_center()
                 .w(px(*w))
                 .h(px(SEG_H))
-                .rounded_full()
+                .map(theme::control_corners)
                 .when(current, |d| d.bg(theme::solid_pill()))
                 .when(!current, |d| d.cursor_pointer().hover(|s| s.bg(theme::ink_a(0.08))))
                 .when(open && !current, |d| d.bg(theme::ink_a(0.08)))
@@ -471,6 +521,20 @@ impl CollectionView {
                     d.cursor_pointer().capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                         this.pages.software_tab_press = this.open_menu == Some(Menu::Software);
                     }))
+                })
+                .when_some(tab.pin.clone().filter(|_| movable), |el, target| {
+                    let icon = tab.icon;
+                    el.on_drag(PinDrag(target.clone()), move |_, offset, _, cx| cx.new(|_| PinPreview { icon, offset }))
+                        .drag_over::<PinDrag>(move |s, _, _, _| {
+                            let tint: Hsla = theme::accent_alpha(0.28).into();
+                            s.bg(if current { theme::solid_pill().blend(tint) } else { tint })
+                        })
+                        .on_drop(cx.listener(move |this, drag: &PinDrag, _, cx| {
+                            if this.ui.move_pinned_tab(&drag.0, &target) {
+                                this.save_ui();
+                                cx.notify();
+                            }
+                        }))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| match action {
                     Some(action) => this.run_tab_action(action, window, cx),
@@ -510,7 +574,7 @@ impl CollectionView {
 
     /// The user's software tools, under the Software tab.
     fn software_tab_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div().relative().occlude().child(self.software_panel(cx).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        let panel = div().relative().occlude().child(self.software_panel(true, cx).on_mouse_down_out(cx.listener(|this, _, _, cx| {
             // A press on the tab itself: its click closes the menu.
             if !std::mem::take(&mut this.pages.software_tab_press) && this.open_menu == Some(Menu::Software) {
                 this.open_menu = None;
@@ -562,11 +626,16 @@ impl CollectionView {
         let tabs = self.nav_tabs();
         let controls = crate::ui::window_controls::controls(window, cx);
         if tabs.is_empty() {
-            return PageBar { strip: None, controls: controls.map(IntoElement::into_any_element), title: true, watch: None };
+            let title = matches!(self.page, Page::Ext(_));
+            return PageBar { strip: None, controls: controls.map(IntoElement::into_any_element), title, watch: None };
         }
         let controls = controls.map(|c| {
             div().relative().flex().flex_none().child(watch(self.nav_tab_room.controls.clone(), cx.entity_id())).child(c).into_any_element()
         });
+        if controls.is_none() {
+            // Nothing is left to measure: the last width would stay reserved.
+            self.nav_tab_room.controls.set(0.);
+        }
         let bar = match self.nav_tab_room.bar.get() {
             0. => f32::from(crate::ui::content_size(window).width),
             w => w,
@@ -574,14 +643,15 @@ impl CollectionView {
         // Padding, the ☰ button and its 6px to the tabs, then the gaps to
         // the drag area and to the window's controls.
         let base = bar - 24. - f32::from(theme::TOOL_BTN) - 6. - 10. - MIN_LANE - 10. - self.nav_tab_room.controls.get();
-        // The page keeps its title when its tab is not among those shown,
-        // and beside icons alone, which do not name it.
+        // An extension's page keeps its title when its tab is not among those
+        // shown, and beside icons alone, which do not name it.
         let icons = icons_only();
+        let named = !matches!(self.page, Page::Ext(_));
         let strip = match self.nav_tabs_strip(&tabs, base, window, cx) {
-            Some(s) if !s.current_shown || icons => self.nav_tabs_strip(&tabs, base - MIN_TITLE - 10., window, cx),
+            Some(s) if !named && (!s.current_shown || icons) => self.nav_tabs_strip(&tabs, base - MIN_TITLE - 10., window, cx),
             s => s,
         };
-        let title = icons || strip.as_ref().is_none_or(|s| !s.current_shown);
+        let title = !named && (icons || strip.as_ref().is_none_or(|s| !s.current_shown));
         PageBar { strip, controls, title, watch: Some(watch(self.nav_tab_room.bar.clone(), cx.entity_id()).into_any_element()) }
     }
 }
@@ -733,6 +803,10 @@ mod tests {
         );
         // The theme's Epic tab is a store page: the "Stores" tab has it.
         assert_eq!(pages(&tabs)[..3], [Page::Collection, Page::Statistics, Page::Gog]);
+        assert_eq!(
+            tabs.iter().map(|t| t.pin.as_deref()).collect::<Vec<_>>(),
+            [None, Some("stats"), Some(STORES_PIN), Some("ext:top-bar/board"), Some("add-game"), None]
+        );
         assert!(tabs[2].stores && !tabs[1].stores);
         assert_eq!(tabs[3].label, "Board page");
         assert_eq!(tabs[4].action, Some(TabAction::AddGame), "an action, once");

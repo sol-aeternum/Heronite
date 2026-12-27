@@ -77,7 +77,6 @@
   "Linux program": "Linux 程序",
   "Linux program (ELF, script or AppImage)": "Linux 程序（ELF、脚本或 AppImage）",
   "Load earlier": "加载更早的",
-  "Logs - {title}": "日志 - {title}",
   "Looking for logs...": "正在查找日志...",
   "Looking for logs…": "正在查找日志…",
   "Ludusavi is already backing up a save. Wait a moment and try again.": "Ludusavi 已在备份存档。请稍等片刻后重试。",
@@ -99,7 +98,7 @@
   "Open file": "打开文件",
   "Pick a screenshot of this game to use as the background.": "选择此游戏的截图作为背景。",
   "Pick a screenshot of this game to use as the cover.": "选择此游戏的截图作为封面。",
-  "Pick an image from the web. Collection saves it like a file you selected yourself. {kind_label}": "从网上选择图片。合集会像保存你自己选择的文件一样保存它。{kind_label}",
+  "Pick an image from the web. Collection saves it like a file you selected yourself.": "从网上选择图片。合集会像保存你自己选择的文件一样保存它。",
   "Post-game tasks (backups, cloud saves) are still running. If you quit now they are interrupted.": "游戏后任务（备份、云存档）仍在运行。现在退出会中断它们。",
   "Post-game tasks of another game are also still running and would be interrupted.": "另一个游戏的游戏后任务也仍在运行，会被中断。",
   "Preparing prefix...": "正在准备前缀...",
@@ -242,6 +241,7 @@
   "Runs inside the game folder, like a terminal opened there. Example: ./start.sh --fullscreen": "在游戏文件夹中运行，就像在那里打开的终端。例如：./start.sh --fullscreen",
   "Select the game folder": "选择游戏文件夹",
   "Select the game folder to continue.": "请选择游戏文件夹以继续。",
+  "A game or an app from outside your stores, from its files or by its name alone.": "来自商店以外的游戏或应用：用它的文件添加，或只填名称。",
   "No files yet": "暂无文件",
   "Install it later from its page": "稍后在其页面安装",
   "The game goes to your library as not installed: a way to keep the games you want to play. When you have it, Install on its page asks for its files.": "游戏会以未安装状态加入你的游戏库：用来记下你想玩的游戏。等你有了它，在其页面点击安装即可选择游戏文件。",
@@ -495,7 +495,6 @@
   "{n} skipped": "{n} 个已跳过",
   "{n} source found it": "{n} 个来源找到了它",
   "{n} sources agree": "{n} 个来源一致",
-  "Covers · {game}": "封面 · {game}",
   "Each shape keeps its own picture. A view asks for the shape it draws.": "每种形状保留自己的图片。视图会请求它绘制的形状。",
   "Choose a file…": "选择文件…",
   "From a screenshot…": "从截图…",
@@ -523,6 +522,7 @@
   "Logos found": "找到的徽标",
   "{n} from {sources}": "来自 {sources} 的 {n} 张",
   "No pictures found. Try another search.": "未找到图片。请尝试其他搜索。",
+  "SteamGridDB did not send all its pictures. Search again to get the rest.": "SteamGridDB 未返回全部图片。请重新搜索以获取其余图片。",
   "Square covers are not kept": "方形封面不会保留",
   "Wide covers are not kept": "宽幅封面不会保留",
   "No view on this PC draws square covers, so updates do not download them. Keep the shape to give games a square picture anyway; a view that starts using it keeps it too.": "本机没有视图绘制方形封面，因此更新不会下载它们。保留此形状仍可为游戏提供方形图片；开始使用它的视图也会保留它。",
@@ -594,5 +594,6 @@
   "Your logo from Images is shown instead": "改为显示你在“图片”中选择的徽标",
   "Store ({store})": "商店（{store}）",
   "This game's own entry": "此游戏自己的条目",
-  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "{store} 在此电脑上的库中为此游戏保存的信息。它始终是此游戏，因此无法取消关联；可在“设置 → 元数据”中关闭。"
+  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "{store} 在此电脑上的库中为此游戏保存的信息。它始终是此游戏，因此无法取消关联；可在“设置 → 元数据”中关闭。",
+  "Started outside Heronite": "在 Heronite 之外启动"
 }

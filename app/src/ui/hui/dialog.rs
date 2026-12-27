@@ -11,15 +11,15 @@ use serde_json::{json, Value};
 
 use super::effects::{drain_pending_effects, trigger_path_pick_with};
 use super::pictures;
-use super::render::{render_nodes, HuiCallbacks, RenderState};
+use super::render::{render_nodes, HuiCallbacks, RenderState, ScalePreview};
 use super::walk::each_surface_node;
 use super::{ext_display_name, host_badge, surface_title, tone_colors};
 use crate::dialogs::DialogEvent;
 use crate::icons::Icon;
 use crate::services::extensions::{self, ActiveSurfaceId, ExtensionsEvent, ExtensionsService};
 use crate::theme;
-use crate::ui::controls::{action_button, button_sm, close_button, dialog_title, ButtonKind};
-use crate::ui::dialog::{dialog_scrolled, drawer, DialogProps, DrawerProps};
+use crate::ui::controls::{action_button, button_sm, close_button, ButtonKind};
+use crate::ui::dialog::{dialog_scrolled, drawer, drawer_header, drawer_icon, DialogProps, DrawerProps};
 use crate::ui::icon;
 use crate::ui::video::{VideoEvent, VideoOptions, VideoPlayer};
 
@@ -48,6 +48,7 @@ pub struct HuiSurfaceView {
     debounce: HashMap<String, Task<()>>,
     /// Local active tab overrides for `HuiNode::Tabs`.
     tabs: HashMap<String, String>,
+    scale_preview: Option<ScalePreview>,
     /// Open `HuiNode::Select` popups.
     open_selects: HashSet<String>,
     /// Last message sent (used by the crash-isolation Retry banner).
@@ -138,6 +139,7 @@ impl HuiSurfaceView {
             input_subs: HashMap::new(),
             debounce: HashMap::new(),
             tabs: HashMap::new(),
+            scale_preview: None,
             open_selects: HashSet::new(),
             last_msg: None,
             confirm: None,
@@ -481,7 +483,19 @@ impl HuiSurfaceView {
         let weak_sel = cx.entity().downgrade();
         let weak_pick = cx.entity().downgrade();
         let weak_conf = cx.entity().downgrade();
+        let weak_scale = cx.entity().downgrade();
         HuiCallbacks {
+            preview: self.scale_preview.clone(),
+            hover_scale: Rc::new(move |option, hovering, cx| {
+                weak_scale
+                    .update(cx, |this, cx| {
+                        if hovering || this.scale_preview.as_ref() == Some(option) {
+                            this.scale_preview = hovering.then(|| option.clone());
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            }),
             send: Rc::new(move |msg, _, cx| {
                 weak_send.update(cx, |this, cx| this.dispatch(msg, cx)).ok();
             }),
@@ -716,7 +730,6 @@ impl Render for HuiSurfaceView {
             .items_center()
             .justify_between()
             .gap(px(10.))
-            .pb(px(10.))
             .child(host_badge(&self.ext_name))
             .when(busy, |d| d.child(div().text_size(px(12.)).text_color(theme::text_muted()).child(tr!("Working…"))));
         let err_el = error.as_deref().map(|e| self.render_error_banner(e, cx));
@@ -752,7 +765,6 @@ impl Render for HuiSurfaceView {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(badge_row)
                     .children(err_el)
                     .children(confirm_el)
                     .child(render_nodes(body, Gap::Normal, &st))
@@ -766,12 +778,7 @@ impl Render for HuiSurfaceView {
                         .into_any_element()
                 });
                 dialog_scrolled(
-                    DialogProps {
-                        id: SharedString::from(format!("hui-dlg-{}", self.surface_id.0)),
-                        title: title.clone().into(),
-                        width: px_w,
-                        height: None,
-                    },
+                    DialogProps::new(format!("hui-dlg-{}", self.surface_id.0), Icon::Extension, title.clone(), px_w).bar(badge_row),
                     &self.scroll,
                     content,
                     foot,
@@ -816,19 +823,13 @@ impl Render for HuiSurfaceView {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(badge_row)
                     .child(stepper)
                     .children(err_el)
                     .children(confirm_el)
                     .child(step_body)
                     .into_any_element();
                 dialog_scrolled(
-                    DialogProps {
-                        id: SharedString::from(format!("hui-wiz-{}", self.surface_id.0)),
-                        title: title.clone().into(),
-                        width: 720.,
-                        height: None,
-                    },
+                    DialogProps::new(format!("hui-wiz-{}", self.surface_id.0), Icon::Extension, title.clone(), 720.).bar(badge_row),
                     &self.scroll,
                     content,
                     Some(foot.into_any_element()),
@@ -836,23 +837,14 @@ impl Render for HuiSurfaceView {
                 )
             }
             HuiSurface::Sheet { title, body } => {
-                let header = div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(20.))
-                    .pt(px(18.))
-                    .pb(px(12.))
-                    .border_b_1()
-                    .border_color(theme::glass_border())
-                    .child(
-                        div().flex().flex_col().gap(px(6.)).min_w_0().child(host_badge(&self.ext_name)).child(dialog_title(title.clone())),
-                    )
-                    .child(
-                        close_button(SharedString::from(format!("hui-sheet-close-{}", self.surface_id.0)))
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    );
+                let header = drawer_header(
+                    drawer_icon(Icon::Extension),
+                    title.clone(),
+                    "",
+                    [host_badge(&self.ext_name).into_any_element()],
+                    close_button(SharedString::from(format!("hui-sheet-close-{}", self.surface_id.0)))
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                );
                 let content = div()
                     .flex()
                     .flex_col()
@@ -901,7 +893,6 @@ impl Render for HuiSurfaceView {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(badge_row)
                     .children(err_el)
                     .children(confirm_el)
                     .child(render_nodes(body, Gap::Normal, &st))
@@ -910,12 +901,7 @@ impl Render for HuiSurfaceView {
                     })
                     .into_any_element();
                 dialog_scrolled(
-                    DialogProps {
-                        id: SharedString::from(format!("hui-wid-{}", self.surface_id.0)),
-                        title: title.into(),
-                        width: 640.,
-                        height: None,
-                    },
+                    DialogProps::new(format!("hui-wid-{}", self.surface_id.0), Icon::Extension, title, 640.).bar(badge_row),
                     &self.scroll,
                     content,
                     None,

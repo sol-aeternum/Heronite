@@ -66,6 +66,8 @@ pub(crate) enum GameAction {
     /// Steam's install of a game owned on Steam from another entry.
     SteamInstall,
     LocalUninstall,
+    /// The next version of a recomp.
+    RecompUpdate,
     RemoveFromCollection,
     /// Desktop / application menu shortcuts (`add` = create them).
     Shortcuts {
@@ -177,6 +179,17 @@ impl CollectionView {
                 "store client launcher sign in install update loja cliente entrar instalar atualizar abrir",
             ));
         }
+        let next = crate::services::recomps::started(cx).and_then(|s| s.read(cx).update_of(&game.app_name).map(|(_, b)| b.version.clone()));
+        if let Some(version) = next.filter(|_| game.installed && !playing) {
+            let label = tr!("Update to {version}", version);
+            v.push(GameActionItem::new(
+                A::RecompUpdate,
+                "recomp-update",
+                label,
+                Icon::Download,
+                "upgrade new version recomp atualizar nova versao",
+            ));
+        }
         if game.installed && !playing && self.main_action(&game.key).is_some() {
             v.push(
                 GameActionItem::new(
@@ -274,7 +287,7 @@ impl CollectionView {
                 A::Mods,
                 "mods",
                 tr!("Mods"),
-                Icon::Extension,
+                Icon::AutoAwesome,
                 "mod mods nexus thunderstore plugin plugins fomod load order modificacoes complementos",
             ));
         }
@@ -472,6 +485,7 @@ impl CollectionView {
             A::SteamPlay => self.play_with_steam(key, cx),
             A::SteamInstall => self.install_with_steam(key, cx),
             A::LocalUninstall => self.open_sideload_uninstall(key, window, cx),
+            A::RecompUpdate => self.update_recomp(key, cx),
             A::RemoveFromCollection => self.open_remove_game(key, cx),
             A::Shortcuts { add } => self.run_shortcuts(key, *add, cx),
             A::Steam { add } => self.run_steam_shortcut(key, *add, cx),

@@ -5,7 +5,7 @@ use heronite_data::appearance::{
     Accent, Appearance, BackgroundSource, CategoryStyle, Corners, CoverFit, CoverHover, CoverLabel, Density, FontChoice, HomeBackground,
     Motion, StartView, TabStyle, Theme,
 };
-use heronite_i18n::tr;
+use heronite_i18n::{tr, trc};
 
 use super::scheme::colour_dot as dot;
 use super::{apply_interface, set_scale, set_sliders, slider_of, Field, SettingsPage};
@@ -39,6 +39,7 @@ fn choice<T: Copy + PartialEq + 'static>(
 
 pub(crate) fn accent_label(a: Accent) -> &'static str {
     match a {
+        Accent::Ocean => tr!("Ocean"),
         Accent::Ice => tr!("Ice"),
         Accent::Sky => tr!("Sky"),
         Accent::Mint => tr!("Mint"),
@@ -100,7 +101,7 @@ pub(crate) fn label_items() -> [(CoverLabel, &'static str); 6] {
         (CoverLabel::LastPlayed, tr!("Last played")),
         (CoverLabel::Status, tr!("Status")),
         (CoverLabel::Title, tr!("Title")),
-        (CoverLabel::Nothing, tr!("Nothing")),
+        (CoverLabel::Nothing, trc!("under the cover", "Nothing")),
     ]
 }
 
@@ -611,8 +612,36 @@ pub(super) fn animated_row(d: &SettingsPage, cx: &mut Context<SettingsPage>) -> 
     if on && !d.appearance.ffmpeg {
         why_still.push(tr!("ffmpeg, which plays them, was not found, so backgrounds stay still."));
     }
-    let notes = why_still
-        .into_iter()
+    with_sub_rows(switch, still_notes(why_still))
+}
+
+/// "Animated covers" (off by default), as [`animated_row`].
+pub(super) fn animated_covers_row(d: &SettingsPage, cx: &mut Context<SettingsPage>) -> AnyElement {
+    let a = d.appearance.ui;
+    let on = a.animated_covers;
+    let switch = toggle_row(
+        "covers-animated",
+        tr!("Animated covers"),
+        Some(tr!(
+            "Plays a cover that is a video or an animated picture, such as those marked Animated in Covers. Each is converted once, then decoded by the graphics card. Off, it shows its first frame. Pauses while a game runs, GameMode is on or Heronite is not in view."
+        )),
+        on,
+    )
+    .on_click(cx.listener(move |d, _, _, cx| set_look(d, cx, |a| a.animated_covers = !on)))
+    .into_any_element();
+    let mut why_still = Vec::new();
+    if on && a.motion == Motion::Off {
+        why_still.push(tr!("Animations are off (Text and motion), so covers stay still."));
+    }
+    if on && !d.appearance.ffmpeg {
+        why_still.push(tr!("ffmpeg, which plays them, was not found, so covers stay still."));
+    }
+    with_sub_rows(switch, still_notes(why_still))
+}
+
+/// Why what should move stays still, a line each.
+fn still_notes(why: Vec<&'static str>) -> Vec<AnyElement> {
+    why.into_iter()
         .map(|text| {
             div()
                 .flex()
@@ -626,8 +655,7 @@ pub(super) fn animated_row(d: &SettingsPage, cx: &mut Context<SettingsPage>) -> 
                 .child(text)
                 .into_any_element()
         })
-        .collect();
-    with_sub_rows(switch, notes)
+        .collect()
 }
 
 /// The Collection background picture row's "With no game selected" choice,
@@ -754,6 +782,14 @@ pub(super) fn layout_group(d: &SettingsPage, window_w: f32, cx: &mut Context<Set
         choice("tab-style", &tab_style_items(), a.tab_style, cx, |a, v| a.tab_style = v),
     )
     .into_any_element();
+    let window_buttons = toggle_row(
+        "window-buttons",
+        tr!("Window buttons"),
+        Some(tr!("Minimize, maximize and close, at the end of the top bar. Turn them off if your desktop draws its own title bar, or if you close windows with a shortcut.")),
+        a.window_buttons,
+    )
+    .on_click(cx.listener(move |d, _, _, cx| set_look(d, cx, |a| a.window_buttons = !a.window_buttons)))
+    .into_any_element();
     let start = row(tr!("Open the Collection in"), None, choice("start-view", &start_items(), a.start_view, cx, |a, v| a.start_view = v))
         .into_any_element();
     let with_game = toggle_row(
@@ -793,5 +829,14 @@ pub(super) fn layout_group(d: &SettingsPage, window_w: f32, cx: &mut Context<Set
             .on_click(cx.listener(|_, _, _, cx| cx.emit(PageEvent::ResetPanelWidths))),
     )
     .into_any_element();
-    card([toolbar, tab_style, start, with_game, with_sub_rows(switch, width), widths, super::sections::game_sections(d, cx)])
+    card([
+        toolbar,
+        tab_style,
+        window_buttons,
+        start,
+        with_game,
+        with_sub_rows(switch, width),
+        widths,
+        super::sections::game_sections(d, cx),
+    ])
 }

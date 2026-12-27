@@ -15,7 +15,7 @@ use crate::console::kit::{self, u};
 use crate::console::list::{Outcome, Row, RowStyle};
 use crate::console::motion::{Axis, Glide};
 use crate::console::{hint, Btn, Hint, Pad, PadTarget};
-use crate::dialogs::settings_panel::logic::Section as HSection;
+use crate::dialogs::settings_panel::logic::{default_sections, Section as HSection};
 use crate::dialogs::settings_panel::{GlobalView, SettingsPanel};
 use crate::icons::Icon;
 use crate::theme;
@@ -38,10 +38,20 @@ const GROUPS: [(&str, &[CSec]); 7] = [
             CSec::Defaults(HSection::Compatibility),
             CSec::Defaults(HSection::Graphics),
             CSec::Defaults(HSection::Performance),
+            CSec::Defaults(HSection::Sandbox),
         ],
     ),
     (n_!("Collection"), &[CSec::Rows(Section::Library), CSec::Rows(Section::Metadata)]),
-    (n_!("While playing"), &[CSec::Rows(Section::Overlay), CSec::Rows(Section::Screenshots), CSec::Rows(Section::Replay)]),
+    (
+        n_!("While playing"),
+        &[
+            #[cfg(target_os = "linux")]
+            CSec::Rows(Section::Controls),
+            CSec::Rows(Section::Overlay),
+            CSec::Rows(Section::Screenshots),
+            CSec::Rows(Section::Replay),
+        ],
+    ),
     (n_!("Data"), &[CSec::Rows(Section::Storage), CSec::Rows(Section::Saves), CSec::Rows(Section::Backups)]),
     (
         n_!("System"),
@@ -60,7 +70,7 @@ impl CSec {
     fn available(self) -> bool {
         match self {
             CSec::Panel(s) | CSec::Rows(s) => s.available(),
-            CSec::Defaults(_) => Section::GameDefaults.available(),
+            CSec::Defaults(h) => Section::GameDefaults.available() && default_sections().contains(&h),
             CSec::Extras => true,
         }
     }
@@ -205,6 +215,8 @@ impl SettingsPage {
             CSec::Rows(Section::Launchers) => launchers::console_rows(self, cx),
             CSec::Rows(Section::Storage) => storage::console_rows(self),
             CSec::Rows(Section::Mods) => mods::console_rows(self, cx),
+            #[cfg(target_os = "linux")]
+            CSec::Rows(Section::Controls) => super::controls::devices::rows(self),
             CSec::Rows(Section::Overlay) => overlay::console_rows(self, cx),
             CSec::Rows(Section::Replay) => replay::console_rows(self, cx),
             CSec::Rows(Section::About) => about::console_rows(self, cx),
@@ -229,7 +241,14 @@ impl SettingsPage {
             CSec::Rows(Section::Launchers) => launchers::console_apply(self, outcome, cx),
             CSec::Rows(Section::Storage) => storage::console_apply(self, outcome, cx),
             CSec::Rows(Section::Mods) => mods::console_apply(self, outcome, window, cx),
-            CSec::Rows(Section::Overlay) => overlay::console_apply(self, outcome, cx),
+            #[cfg(target_os = "linux")]
+            CSec::Rows(Section::Controls) => super::controls::devices::apply(self, outcome, cx),
+            CSec::Rows(Section::Overlay) => {
+                if let Some(id) = overlay::console_apply(self, outcome, cx) {
+                    let rows = overlay::console_rows(self, cx);
+                    self.console.list.focus_id(&rows, &id);
+                }
+            }
             CSec::Rows(Section::Replay) => replay::console_apply(self, outcome, cx),
             CSec::Rows(Section::About) => about::console_apply(self, outcome, cx),
             CSec::Rows(Section::Logs) => logs::console_apply(self, outcome, cx),
@@ -256,6 +275,8 @@ impl SettingsPage {
                 }
                 if let Some(s) = sec.section() {
                     self.section = s;
+                    self.topic = None;
+                    self.reveal_section = true;
                     self.on_section_shown(window, cx);
                 }
             }
@@ -286,14 +307,6 @@ impl SettingsPage {
             metadata::ensure_rows(self, window, cx);
         }
         self.console_rows(sec, cx)
-    }
-
-    /// The breadcrumb and the line under it.
-    fn console_heading(&self, entry: Entry) -> (String, String) {
-        match entry {
-            Entry::Search => (tr!("Search").into(), tr!("Sections and settings, by their names and descriptions.").into()),
-            Entry::Sec(sec) => (format!("{} \u{b7} {}", sec.group(), sec.label()), sec.blurb().to_string()),
-        }
     }
 
     pub(super) fn render_console(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -327,7 +340,10 @@ impl SettingsPage {
                 }
             },
         };
-        let (crumb, blurb) = self.console_heading(entry);
+        let (group, title, blurb) = match entry {
+            Entry::Search => (tr!("Settings"), tr!("Search").to_string(), tr!("Sections and settings, by their names and descriptions.")),
+            Entry::Sec(sec) => (sec.group(), sec.label(), sec.blurb()),
+        };
         let error = self.error.clone().map(|e| kit::body_text(e).text_color(theme::danger_text()));
         let side = sidebar::render(self);
         let content = div()
@@ -336,18 +352,19 @@ impl SettingsPage {
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(div().pl(u(4.)).text_size(u(14.)).font_weight(theme::W_BOLD).text_color(theme::text_muted()).child(crumb))
+            .child(kit::kicker(group).pl(u(4.)).text_color(theme::accent()))
+            .child(kit::title(title, 25.).pl(u(4.)).pt(u(3.)))
             .child(
                 div()
                     .pl(u(4.))
                     .pt(u(4.))
                     .pb(u(10.))
                     .max_w(u(760.))
-                    .text_size(u(13.))
-                    .line_height(u(19.))
-                    .line_clamp(2)
+                    .text_size(u(15.))
+                    .line_height(u(21.))
+                    .line_clamp(3)
                     .text_ellipsis()
-                    .text_color(theme::text_dim())
+                    .text_color(theme::text_muted())
                     .child(blurb),
             )
             .child(

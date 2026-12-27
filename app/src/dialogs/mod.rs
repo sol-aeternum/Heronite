@@ -5,7 +5,9 @@ pub mod art_images;
 pub mod batch_edit;
 pub mod client_settings;
 pub mod covers;
+pub mod custom_fields;
 pub mod detail_rows;
+pub mod edit_description;
 pub mod emulator_confirm;
 pub mod emulator_detect;
 pub mod emulator_edit;
@@ -99,6 +101,13 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
     if let Ok(d) = view.clone().downcast::<manage_statuses::ManageStatusesDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
+    if let Ok(d) = view.clone().downcast::<edit_description::EditDescriptionDialog>() {
+        return d.update(cx, |d, cx| d.on_escape(cx));
+    }
+    if let Ok(d) = view.clone().downcast::<custom_fields::CustomFieldsDialog>() {
+        d.update(cx, |d, cx| d.on_escape(window, cx));
+        return true;
+    }
     if let Ok(d) = view.clone().downcast::<manage_categories::ManageCategoriesDialog>() {
         return d.update(cx, |d, cx| d.on_escape(window, cx));
     }
@@ -118,7 +127,7 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
     if let Ok(d) = view.clone().downcast::<game_settings::GameSettingsDialog>() {
-        return d.update(cx, |d, cx| d.on_escape(cx));
+        return d.update(cx, |d, cx| d.on_escape(window, cx));
     }
     if let Ok(d) = view.clone().downcast::<client_settings::ClientSettingsDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
@@ -173,6 +182,11 @@ pub struct DialogCtx {
     pub data_paths: DataPaths,
     pub app: AppPaths,
     pub lib: Arc<Library>,
+}
+
+/// What the stores' dialogs say when they import a game instead of installing it.
+fn import_folder_text() -> &'static str {
+    heronite_i18n::tr!("Choose the folder where the game is already installed (the folder that holds the game files).")
 }
 
 fn no_wine_text(cx: &App) -> String {

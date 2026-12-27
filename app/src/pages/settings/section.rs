@@ -3,7 +3,7 @@ use heronite_i18n::{n_, tr};
 use crate::dialogs::settings_panel::GlobalView;
 use crate::icons::Icon;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Section {
     General,
     Appearance,
@@ -33,47 +33,146 @@ pub enum Section {
     About,
 }
 
+/// Sections that share one item of the list, that item's own first: the
+/// header has a tab for each.
+const FAMILIES: [&[Section]; 3] =
+    [&[Section::Launchers, Section::Integrations], &[Section::Screenshots, Section::Replay], &[Section::Advanced, Section::Hooks]];
+
 impl Section {
+    /// The list: an item stands for its whole [`family`](Self::family).
     pub const GROUPS: [(&'static str, &'static [Section]); 6] = [
         (
             n_!("App"),
-            &[Section::General, Section::Appearance, Section::ConsoleMode, Section::Controls, Section::QuickLauncher, Section::Extensions],
+            &[Section::General, Section::Appearance, Section::QuickLauncher, Section::ConsoleMode, Section::Controls, Section::Extensions],
         ),
-        (n_!("Games"), &[Section::GameDefaults, Section::Downloads, Section::Launchers, Section::Integrations, Section::Mods]),
-        (n_!("Collection"), &[Section::Library, Section::Metadata, Section::Achievements]),
-        (n_!("While playing"), &[Section::Overlay, Section::Screenshots, Section::Replay, Section::MangoHud]),
-        (n_!("Data"), &[Section::Storage, Section::Saves, Section::Backups, Section::Cloud]),
-        (n_!("System"), &[Section::Hooks, Section::Advanced, Section::Logs, Section::About]),
+        (n_!("Collection"), &[Section::Library, Section::Metadata, Section::Achievements, Section::Launchers]),
+        (n_!("Games"), &[Section::GameDefaults, Section::Downloads, Section::Mods]),
+        (n_!("While playing"), &[Section::Overlay, Section::Screenshots, Section::MangoHud]),
+        (n_!("Data"), &[Section::Storage, Section::Backups, Section::Saves, Section::Cloud]),
+        (n_!("System"), &[Section::Advanced, Section::Logs, Section::About]),
     ];
 
+    /// Every section, in the list's order.
     pub const ALL: [Section; 26] = [
         Section::General,
         Section::Appearance,
+        Section::QuickLauncher,
         Section::ConsoleMode,
         Section::Controls,
-        Section::QuickLauncher,
         Section::Extensions,
-        Section::GameDefaults,
-        Section::Downloads,
-        Section::Launchers,
-        Section::Integrations,
-        Section::Mods,
         Section::Library,
         Section::Metadata,
         Section::Achievements,
+        Section::Launchers,
+        Section::Integrations,
+        Section::GameDefaults,
+        Section::Downloads,
+        Section::Mods,
         Section::Overlay,
         Section::Screenshots,
         Section::Replay,
         Section::MangoHud,
         Section::Storage,
-        Section::Saves,
         Section::Backups,
+        Section::Saves,
         Section::Cloud,
-        Section::Hooks,
         Section::Advanced,
+        Section::Hooks,
         Section::Logs,
         Section::About,
     ];
+
+    /// The item of the list the section is under.
+    pub fn home(self) -> Section {
+        FAMILIES.iter().find(|f| f.contains(&self)).map_or(self, |f| f[0])
+    }
+
+    /// The available sections under the same item of the list, in tab order.
+    pub(super) fn family(self) -> impl Iterator<Item = Section> {
+        let own = FAMILIES.into_iter().find(|f| f.contains(&self));
+        let alone = own.is_none().then_some(self);
+        own.into_iter().flatten().copied().chain(alone).filter(|s| s.available())
+    }
+
+    /// The list's items this system has something for, by group.
+    pub(super) fn listed() -> impl Iterator<Item = (&'static str, Vec<Section>)> {
+        Self::GROUPS
+            .into_iter()
+            .map(|(group, items)| (group, items.iter().copied().filter(|s| s.family().next().is_some()).collect::<Vec<_>>()))
+            .filter(|(_, items)| !items.is_empty())
+    }
+
+    /// Name and icon of the section's item of the list, and its page's title.
+    pub(super) fn item(self) -> (&'static str, Icon) {
+        match self.home() {
+            Section::Launchers => (tr!("Connected apps"), Icon::Link),
+            Section::Screenshots if Section::Replay.available() => (tr!("Screenshots and replay"), Icon::PhotoCamera),
+            Section::Saves => (tr!("Game saves"), Icon::Save),
+            s => (s.label(), s.icon()),
+        }
+    }
+
+    /// Name and icon of the section's tab beside its family's.
+    pub(super) fn tab(self) -> (&'static str, Icon) {
+        match self {
+            Section::Integrations => (tr!("Sunshine or Apollo"), Icon::Lan),
+            Section::Advanced => (tr!("Maintenance"), Icon::Build),
+            s => (s.label(), s.icon()),
+        }
+    }
+
+    /// Name and icon of the section among what a search found: the tab it
+    /// opens, or the item when it is the item's first.
+    pub(super) fn found_as(self) -> (&'static str, Icon) {
+        if self.home() == self {
+            self.item()
+        } else {
+            self.tab()
+        }
+    }
+
+    /// Its name with the item it is a tab of ("Connected apps › Sunshine or Apollo").
+    pub fn full_name(self) -> String {
+        let item = self.item().0;
+        if self.home() == self {
+            item.to_owned()
+        } else {
+            format!("{item} \u{203a} {}", self.tab().0)
+        }
+    }
+
+    /// Where directions say the section is ("Settings → Connected apps →
+    /// Sunshine or Apollo"). Console mode lists every section by its own name.
+    pub fn place(self) -> String {
+        let mut way = vec![tr!("Settings")];
+        if crate::console::active() {
+            way.push(self.label());
+        } else {
+            way.push(self.item().0);
+            way.extend((self.home() != self).then(|| self.tab().0));
+        }
+        way.join(" \u{2192} ")
+    }
+
+    /// Whether the section starts with a card or a bar, not a caption, which
+    /// brings its own room above it.
+    pub(super) fn starts_with_card(self) -> bool {
+        use Section as S;
+        matches!(
+            self,
+            S::Launchers
+                | S::Achievements
+                | S::Storage
+                | S::Metadata
+                | S::Mods
+                | S::Controls
+                | S::ConsoleMode
+                | S::Extensions
+                | S::MangoHud
+                | S::Cloud
+                | S::Logs
+        )
+    }
 
     /// Whether this system has what the section is about
     /// (`heronite_platform::features`).
@@ -128,31 +227,31 @@ impl Section {
     pub(super) fn icon(self) -> Icon {
         match self {
             Section::General => Icon::Settings,
-            Section::Appearance => Icon::Visibility,
-            Section::QuickLauncher => Icon::FaSearch,
+            Section::Appearance => Icon::Palette,
+            Section::QuickLauncher => Icon::PlayArrow,
             Section::Extensions => Icon::Extension,
             Section::ConsoleMode => Icon::Tv,
             Section::Hooks => Icon::Terminal,
             Section::Advanced => Icon::Build,
             Section::GameDefaults => Icon::Tune,
             Section::Downloads => Icon::Download,
-            Section::Library => Icon::GridView,
+            Section::Library => Icon::Collections,
             Section::Launchers => Icon::CallMerge,
-            Section::Integrations => Icon::Tv,
+            Section::Integrations => Icon::Link,
             Section::Storage => Icon::FaHardDrive,
-            Section::Mods => Icon::CallMerge,
+            Section::Mods => Icon::AutoAwesome,
             Section::Controls => Icon::SportsEsports,
-            Section::Overlay => Icon::SportsEsports,
+            Section::Overlay => Icon::ViewSidebar,
             Section::Replay => Icon::Videocam,
             Section::MangoHud => Icon::BarChart,
             Section::Metadata => Icon::TravelExplore,
             Section::Achievements => Icon::Trophy,
-            Section::Screenshots => Icon::Fullscreen,
+            Section::Screenshots => Icon::PhotoCamera,
             Section::Saves => Icon::Save,
             Section::Backups => Icon::History,
             Section::Cloud => Icon::CloudSync,
             Section::Logs => Icon::Description,
-            Section::About => Icon::Memory,
+            Section::About => Icon::InfoOutlined,
         }
     }
 
@@ -202,7 +301,7 @@ impl Section {
     pub fn keywords(self) -> &'static str {
         match self {
             Section::General => "general folders tray shortcuts wine proton language theme time clock geral pastas bandeja atalhos idioma tema hora relogio",
-            Section::Appearance => "appearance background blur dim darkening saturation cover aspect grey uninstalled artwork glass opacity transparent transparency solid interface panels menus dialogs colour tint collection accent contrast zoom scale scaling size bigger smaller larger dpi hidpi 4k tv accessibility font density corners badges categories category tags ribbon strip bookmarks hover screenshot slideshow picture animations motion layout sections profile theme light dark mode system import export aparencia plano de fundo desfoque escurecer saturacao capa cinza nao instalados arte vidro opacidade transparente transparencia solido paineis cor colecao destaque contraste zoom escala tamanho maior menor ampliar aumentar diminuir acessibilidade fonte densidade cantos selos categorias categoria etiquetas fita faixa marcadores estrela animacoes movimento secoes perfil tema claro escuro modo sistema importar exportar imagem",
+            Section::Appearance => "appearance window buttons controls title bar minimize maximize close botoes da janela barra de titulo minimizar maximizar fechar background blur dim darkening saturation cover aspect grey uninstalled artwork glass opacity transparent transparency solid interface panels menus dialogs colour tint collection accent contrast zoom scale scaling size bigger smaller larger dpi hidpi 4k tv accessibility font density corners badges categories category tags ribbon strip bookmarks hover screenshot slideshow picture animations motion layout sections profile theme light dark mode system import export aparencia plano de fundo desfoque escurecer saturacao capa cinza nao instalados arte vidro opacidade transparente transparencia solido paineis cor colecao destaque contraste zoom escala tamanho maior menor ampliar aumentar diminuir acessibilidade fonte densidade cantos selos categorias categoria etiquetas fita faixa marcadores estrela animacoes movimento secoes perfil tema claro escuro modo sistema importar exportar imagem",
             Section::QuickLauncher => "quick launcher launch run play search spotlight palette command global shortcut hotkey key anywhere tray lancador rapido iniciar jogar buscar paleta comando atalho global tecla",
             Section::Extensions => "extensions addons add-ons plugins scripts settings permissions grants revoke activity undo extensoes complementos",
             Section::ConsoleMode => "console mode tv couch controller gamepad theme themes tabs shelves layout covers background font scale clock accent colours glyphs hints menu startup customize export import preset modo console televisao sofa controle tema temas abas prateleiras capas fundo fonte tamanho relogio destaque cores botoes dicas menu personalizar exportar importar perfil",
@@ -269,5 +368,21 @@ impl Section {
             "about" => Some(Section::About),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Section;
+
+    #[test]
+    fn every_section_is_under_one_item_of_the_list() {
+        let listed: Vec<Section> = Section::GROUPS.iter().flat_map(|(_, items)| items.iter().copied()).collect();
+        for s in Section::ALL {
+            assert_eq!(listed.iter().filter(|l| **l == s.home()).count(), 1, "{s:?}");
+        }
+        assert!(listed.iter().all(|s| s.home() == *s), "an item is its family's first section");
+        assert_eq!(Section::Replay.home(), Section::Screenshots);
+        assert_eq!(Section::About.family().collect::<Vec<_>>(), [Section::About]);
     }
 }

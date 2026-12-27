@@ -19,6 +19,46 @@ fn windows_file_name(argv0: &str) -> Option<String> {
     argv0.rsplit('\\').next().filter(|n| !n.is_empty()).map(str::to_lowercase)
 }
 
+/// Whether `argv0` runs scripts: an editor with one open does not.
+fn is_interpreter(argv0: &str) -> bool {
+    let name = argv0.rsplit('/').next().unwrap_or_default().trim_start_matches('-');
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    ["sh", "bash", "dash", "zsh", "ksh", "fish", "python", "perl", "ruby", "lua", "node", "java", "mono"].contains(&name)
+}
+
+/// Whether `argv0`, the path of a Windows program, can be `path`: whichever folder its drive is.
+fn is_windows_path_of(argv0: &str, path: &std::path::Path) -> bool {
+    if windows_file_name(argv0).is_none() {
+        return false;
+    }
+    let below_drive = argv0[2..].replace('\\', "/").to_lowercase();
+    path.to_string_lossy().to_lowercase().ends_with(&below_drive)
+}
+
+/// What Wine, umu and the containers run beside a game, and Heronite's own wrappers.
+const BESIDE_A_GAME: &[&str] = &[
+    "wineserver",
+    "wine",
+    "wine64",
+    "wine-preloader",
+    "wine64-preloader",
+    "reaper",
+    "gamescope",
+    "gamescopereaper",
+    "mangoapp",
+    "heronite",
+];
+
+/// Whether the Linux program at `exe` may be a game: not one of the system's, nor of
+/// [`BESIDE_A_GAME`].
+fn may_be_a_game(exe: &std::path::Path) -> bool {
+    const SYSTEM: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store", "/snap", "/app"];
+    let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    !SYSTEM.iter().any(|dir| exe.starts_with(dir))
+        && !BESIDE_A_GAME.contains(&name.as_str())
+        && !["pv-", "srt-", "pressure-vessel"].iter().any(|p| name.starts_with(p))
+}
+
 fn program_names(comm: &str, cmdline: &[u8]) -> Vec<String> {
     let mut names = vec![comm.trim().to_string()];
     for word in cmdline.split(|b| *b == 0).filter(|w| !w.is_empty()).take(2) {
@@ -56,6 +96,17 @@ pub fn boot_ticks_now() -> u64 {
     }
     let hz = clock_ticks_per_second();
     (ts.tv_sec as u64).saturating_sub(1) * hz + ts.tv_nsec as u64 * hz / 1_000_000_000
+}
+
+/// How long ago a process with this [`Procs::start_ticks`] started.
+pub fn ticks_age(ticks: u64) -> std::time::Duration {
+    let hz = clock_ticks_per_second();
+    std::time::Duration::from_millis((boot_ticks_now() + hz).saturating_sub(ticks) * 1000 / hz)
+}
+
+/// The [`Procs::start_ticks`] of a process that started `ago`.
+pub fn ticks_ago(ago: std::time::Duration) -> u64 {
+    boot_ticks_now().saturating_sub(ago.as_millis() as u64 * clock_ticks_per_second() / 1000)
 }
 
 /// Our processes started at or after `since` (see [`boot_ticks_now`]) whose program
@@ -185,21 +236,6 @@ impl Procs for SystemProcs {
         }
     }
 
-    fn windows_programs(&self, prefix: &str) -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
-        let mut out = Vec::new();
-        for e in rd.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-            let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
-            let Some(name) = windows_file_name(&argv0) else { continue };
-            if in_wine_prefix(pid, prefix) && self.is_alive(pid) {
-                out.push(name);
-            }
-        }
-        out
-    }
-
     fn start_ticks(&self, pid: u32) -> Option<u64> {
         if pid <= 1 {
             return None;
@@ -214,6 +250,35 @@ impl Procs for SystemProcs {
         // SAFETY: signal 0 only checks that the group exists.
         let r = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
         r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    fn group_pids(&self, pgid: u32) -> Vec<u32> {
+        let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let of_group = |pid: &u32| self.pgid(*pid) == Some(pgid) && self.is_alive(*pid);
+        rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()).filter(of_group).collect()
+    }
+
+    fn program_path(&self, pid: u32) -> Option<String> {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+        if windows_file_name(&argv0).is_some() {
+            return Some(argv0);
+        }
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn session_pids(&self, name: &str, mark: &str) -> Vec<u32> {
+        let me = std::process::id();
+        let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let pids = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        pids.filter(|pid| *pid != me && self.env_var(*pid, name).as_deref() == Some(mark) && self.is_alive(*pid))
+            .filter(|pid| {
+                self.program_path(*pid).is_some_and(|path| match windows_file_name(&path) {
+                    Some(name) => !WINE_SERVICES.contains(&name.as_str()),
+                    None => may_be_a_game(std::path::Path::new(&path)),
+                })
+            })
+            .collect()
     }
 
     fn signal_group(&self, pgid: u32, sig: Sig) {
@@ -287,6 +352,31 @@ impl Procs for SystemProcs {
             }
         }
         out
+    }
+
+    fn chosen_pids(&self, target: &std::path::Path) -> Vec<u32> {
+        if target.is_dir() {
+            return self.game_pids(None, Some(&target.to_string_lossy()));
+        }
+        let real = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let me = std::process::id();
+        let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let is_it = |pid: &u32| {
+            if std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == real) {
+                return true;
+            }
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let mut words = cmdline.split(|b| *b == 0).map(String::from_utf8_lossy);
+            let is_target = |word: &str| [target, &real].contains(&std::path::Path::new(word));
+            let Some(program) = words.next() else { return false };
+            // Its own name (a Windows program), or the script an interpreter runs.
+            is_target(&program)
+                || is_windows_path_of(&program, target)
+                || is_windows_path_of(&program, &real)
+                || (is_interpreter(&program) && words.find(|w| !w.starts_with('-')).is_some_and(|script| is_target(&script)))
+        };
+        let pids = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        pids.filter(|pid| *pid != me && is_it(pid) && self.is_alive(*pid)).collect()
     }
 
     fn user_ns(&self, pid: u32) -> Option<String> {
@@ -431,6 +521,16 @@ mod tests {
         let (Some((shell, sleep)), Some(found)) = (inside, found) else { return };
         assert_eq!(found, HashMap::from([(1, shell), (2, sleep)]));
         assert!(namespace_pids(std::process::id()).is_empty(), "our own namespace needs no lookup");
+    }
+
+    #[test]
+    fn programs_that_run_beside_a_game_are_not_it() {
+        for exe in ["/usr/lib/firefox/firefox", "/home/u/proton/files/bin/wineserver", "/home/u/umu/pv-adverb", "/usr/bin/bash"] {
+            assert!(!may_be_a_game(std::path::Path::new(exe)), "{exe}");
+        }
+        for exe in ["/home/u/Games/Celeste/Celeste.bin.x86_64", "/mnt/games/hookshot/bin/hookshot", "/opt/celeste/game"] {
+            assert!(may_be_a_game(std::path::Path::new(exe)), "{exe}");
+        }
     }
 
     #[test]

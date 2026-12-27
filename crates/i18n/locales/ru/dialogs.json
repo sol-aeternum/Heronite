@@ -77,7 +77,6 @@
   "Linux program": "Программа Linux",
   "Linux program (ELF, script or AppImage)": "Программа Linux (ELF, скрипт или AppImage)",
   "Load earlier": "Загрузить ранние записи",
-  "Logs - {title}": "Логи — {title}",
   "Looking for logs...": "Поиск логов…",
   "Looking for logs…": "Поиск логов…",
   "Ludusavi is already backing up a save. Wait a moment and try again.": "Ludusavi уже создаёт резервную копию. Подождите немного и попробуйте снова.",
@@ -99,7 +98,7 @@
   "Open file": "Открыть файл",
   "Pick a screenshot of this game to use as the background.": "Выберите скриншот этой игры в качестве фона.",
   "Pick a screenshot of this game to use as the cover.": "Выберите скриншот этой игры в качестве обложки.",
-  "Pick an image from the web. Collection saves it like a file you selected yourself. {kind_label}": "Выберите изображение из интернета. Оно сохранится так же, как локальный файл. {kind_label}",
+  "Pick an image from the web. Collection saves it like a file you selected yourself.": "Выберите изображение из интернета. Оно сохранится так же, как локальный файл.",
   "Post-game tasks (backups, cloud saves) are still running. If you quit now they are interrupted.": "Фоновые задачи после игры (резервные копии, облачные сохранения) ещё выполняются. При выходе они будут прерваны.",
   "Post-game tasks of another game are also still running and would be interrupted.": "Фоновые задачи другой игры также ещё выполняются и будут прерваны.",
   "Preparing prefix...": "Подготовка префикса…",
@@ -242,6 +241,7 @@
   "Runs inside the game folder, like a terminal opened there. Example: ./start.sh --fullscreen": "Выполняется в папке игры, как в открытом там терминале. Пример: ./start.sh --fullscreen",
   "Select the game folder": "Выберите папку игры",
   "Select the game folder to continue.": "Выберите папку игры, чтобы продолжить.",
+  "A game or an app from outside your stores, from its files or by its name alone.": "Игра или приложение не из ваших магазинов: по файлам или только по названию.",
   "No files yet": "Файлов пока нет",
   "Install it later from its page": "Установите позже на его странице",
   "The game goes to your library as not installed: a way to keep the games you want to play. When you have it, Install on its page asks for its files.": "Игра попадёт в библиотеку как неустановленная: так можно хранить игры, в которые вы хотите поиграть. Когда она у вас появится, «Установить» на её странице попросит её файлы.",
@@ -495,7 +495,6 @@
   "{n} skipped": "пропущено: {n}",
   "{n} source found it": "Нашёл {n} источник",
   "{n} sources agree": "Совпадает у {n} источников",
-  "Covers · {game}": "Обложки · {game}",
   "Each shape keeps its own picture. A view asks for the shape it draws.": "Для каждого формата хранится своё изображение. Режим отображения запрашивает нужный формат.",
   "Choose a file…": "Выбрать файл…",
   "From a screenshot…": "Из скриншота…",
@@ -523,6 +522,7 @@
   "Logos found": "Найдены логотипы",
   "{n} from {sources}": "{n} из {sources}",
   "No pictures found. Try another search.": "Изображения не найдены. Попробуйте другой запрос.",
+  "SteamGridDB did not send all its pictures. Search again to get the rest.": "SteamGridDB прислал не все изображения. Повторите поиск, чтобы получить остальные.",
   "Square covers are not kept": "Квадратные обложки не сохраняются",
   "Wide covers are not kept": "Широкие обложки не сохраняются",
   "No view on this PC draws square covers, so updates do not download them. Keep the shape to give games a square picture anyway; a view that starts using it keeps it too.": "Ни один из активных режимов не использует квадратные обложки, поэтому они не загружаются. Включите сохранение формата, если хотите задавать их вручную.",
@@ -594,5 +594,6 @@
   "Your logo from Images is shown instead": "Вместо этого отображается логотип из «Изображений»",
   "Store ({store})": "Магазин ({store})",
   "This game's own entry": "Собственная запись этой игры",
-  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "То, что {store} хранит об этой игре в своей библиотеке на этом ПК. Это всегда эта игра, поэтому её нельзя отвязать; отключите источник в «Настройки → Метаданные»."
+  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "То, что {store} хранит об этой игре в своей библиотеке на этом ПК. Это всегда эта игра, поэтому её нельзя отвязать; отключите источник в «Настройки → Метаданные».",
+  "Started outside Heronite": "Запущена вне Heronite"
 }

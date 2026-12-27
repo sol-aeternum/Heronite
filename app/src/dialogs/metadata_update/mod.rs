@@ -33,6 +33,7 @@ use heronite_metadata::{BulkItem, GameCounts, SourceDescriptor, UpdateMode};
 use self::hub::{hub, HubEvent, MetadataHub};
 use self::words::Bucket;
 use super::{DialogCtx, DialogEvent};
+use crate::icons::Icon;
 use crate::services::widgets::Covers;
 use crate::theme;
 use crate::ui::dialog::{dialog, DialogProps};
@@ -293,7 +294,7 @@ impl MetadataUpdate {
     fn render_stepper(&self, cx: &mut Context<Self>) -> Div {
         let steps = [(Step::Games, tr!("Games")), (Step::What, tr!("What to update")), (Step::Update, tr!("Update"))];
         let has_job = self.has_job(cx);
-        let mut row = div().flex().items_center().gap(px(6.)).mb(px(16.));
+        let mut row = div().flex().items_center().gap(px(6.));
         for (i, (step, label)) in steps.into_iter().enumerate() {
             let active = self.step == step;
             let reachable = !active && (step != Step::Update || has_job) && (step == Step::Games || !self.chosen().is_empty());
@@ -346,8 +347,8 @@ impl Render for MetadataUpdate {
         };
         let entity = cx.entity().downgrade();
         dialog(
-            DialogProps { id: "metadata-update".into(), title: tr!("Update metadata").into(), width: 760., height: None },
-            div().flex().flex_col().child(self.render_stepper(cx)).child(body).into_any_element(),
+            DialogProps::new("metadata-update", Icon::CloudDownload, tr!("Update metadata"), 760.).bar(self.render_stepper(cx)),
+            body.into_any_element(),
             Some(footer.into_any_element()),
             move |_, cx| {
                 entity.update(cx, |this, cx| this.hide(cx)).ok();
@@ -356,14 +357,7 @@ impl Render for MetadataUpdate {
     }
 }
 
-fn tick(on: bool) -> Div {
-    let d = div().size(px(18.)).flex_none().rounded_full().flex().items_center().justify_center().border_1();
-    if on {
-        d.bg(theme::accent()).border_color(theme::accent()).child(crate::ui::icon(crate::icons::Icon::Check, px(13.), theme::page_bg()))
-    } else {
-        d.border_color(theme::ink_a(0.32))
-    }
-}
+use crate::ui::controls::tick;
 
 fn footer_note(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().text_size(px(12.5)).text_color(theme::text_dim()).child(text.into())

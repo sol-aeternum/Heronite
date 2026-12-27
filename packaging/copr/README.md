@@ -24,8 +24,10 @@ nor installs by itself.
 - **Build:** `cargo build --release --locked`, with the crates downloaded by
   cargo (the project needs "Enable internet access during builds"). Fedora's
   build flags are off: its `RUSTFLAGS` would replace `.cargo/config.toml`'s
-  (clang and lld) and add full debug info to the fat-LTO build. Fedora's own
-  `rust` is enough (the newest dependency needs 1.92).
+  (clang and lld) and add full debug info. To stay within the five-hour build
+  limit, COPR disables LTO and uses 16 codegen units and opt-level 2.
+  The build requires
+  Rust 1.95.0 or newer, as declared in the [workspace manifest](../../Cargo.toml).
 - **Packages:** `heronite` (containing `heronite-rs` and the sandboxed extension
   host `heronite-ext-host`), and `heronite-epic-login` for the store login
   window, so WebKitGTK stays optional (`heronite` recommends it; without it
@@ -45,6 +47,25 @@ On <https://copr.fedorainfracloud.org> (a Fedora account logs in):
      downloads the tarball and makes the source RPM)
 3. **Rebuild** the package for the first build. A failed build's logs are on
    its page (`builder-live.log` for the build itself).
+
+## New versions
+
+The release workflow starts the build (job `copr` in
+[`release.yml`](../../.github/workflows/release.yml)) once the release is
+published, through the project's custom webhook. It needs the repository secret
+`COPR_WEBHOOK_URL`:
+
+```
+https://copr.fedorainfracloud.org/webhooks/custom/<ID>/<UUID>/heronite/
+```
+
+The ID and the UUID are on the COPR project's **Settings → Integrations**.
+Whoever has this URL can start builds, so keep it out of the repository.
+Unlike an API token it does not expire; if it is regenerated there, update the
+secret. The package's auto-rebuild stays off: it is for builds on every push.
+
+The job only starts the build and links to it. If the build itself fails, fix
+it and use **Rebuild** on the package's page.
 
 ## Testing it locally
 

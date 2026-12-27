@@ -9,12 +9,12 @@ use heronite_data::steam_roots::SteamKind;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{boot_ticks_now, processes_matching, SystemProcs};
+pub use linux::{boot_ticks_now, processes_matching, ticks_age, ticks_ago, SystemProcs};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{boot_ticks_now, processes_matching, SystemProcs};
+pub use windows::{boot_ticks_now, processes_matching, ticks_age, ticks_ago, SystemProcs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sig {
@@ -33,6 +33,11 @@ pub trait Procs: Send + Sync {
         let _ = kind;
         self.steam_client_running()
     }
+    /// The Steam app Steam says is running (Windows; one, though several may run). It can still name
+    /// one that crashed.
+    fn steam_running_app(&self) -> Option<u32> {
+        None
+    }
     /// Alive and not a zombie.
     fn is_alive(&self, pid: u32) -> bool;
     /// Short command name (`/proc/<pid>/comm`).
@@ -43,13 +48,20 @@ pub trait Procs: Send + Sync {
     /// [`Procs::children`] makes one per process).
     fn parents(&self) -> HashMap<u32, u32>;
     fn signal(&self, pid: u32, sig: Sig);
-    /// File names (lowercase, `game.exe`) of the Windows programs running in the Wine prefix
-    /// `prefix`.
-    fn windows_programs(&self, prefix: &str) -> Vec<String>;
     /// When the process started, in clock ticks since boot (see [`boot_ticks_now`]).
     fn start_ticks(&self, pid: u32) -> Option<u64>;
     /// Whether any process of group `pgid` is left.
     fn group_alive(&self, pgid: u32) -> bool;
+    /// The processes left of group `pgid`; on Windows, of the job of a game started here.
+    fn group_pids(&self, pgid: u32) -> Vec<u32>;
+    /// The full path of the program `pid` runs: a Windows path under Wine too.
+    fn program_path(&self, pid: u32) -> Option<String>;
+    /// The programs started with the variable `name` set to `mark` that may be a game's (Linux): not
+    /// the system's, nor what Wine and its containers run beside it.
+    fn session_pids(&self, name: &str, mark: &str) -> Vec<u32> {
+        let _ = (name, mark);
+        Vec::new()
+    }
     /// Signals every process of group `pgid`.
     fn signal_group(&self, pgid: u32, sig: Sig);
     /// The leader of the process group `pid` is in (on Windows, of the job of a game started here);
@@ -57,6 +69,11 @@ pub trait Procs: Send + Sync {
     fn pgid(&self, pid: u32) -> Option<u32> {
         let _ = pid;
         None
+    }
+    /// Whether Heronite started `pid`, or a program it started did (Windows: it is in the job of one).
+    fn started_here(&self, pid: u32) -> bool {
+        let _ = pid;
+        false
     }
     /// The Steam app `pid` runs, when it is the `reaper` Steam starts a game under (Linux): the
     /// game's processes descend from it.
@@ -76,6 +93,8 @@ pub trait Procs: Send + Sync {
     /// Processes of a game started by another program: running a file under `folder`, or a Windows
     /// program (not Wine's own) in `prefix` or from `folder`.
     fn game_pids(&self, prefix: Option<&str>, folder: Option<&str>) -> Vec<u32>;
+    /// Processes of the program `target` (a path), or running from it when it is a folder.
+    fn chosen_pids(&self, target: &std::path::Path) -> Vec<u32>;
     /// Processes running from the Microsoft Store package of family `family` (`<name>_<publisher
     /// id>`), wherever its folder is.
     fn package_pids(&self, family: &str) -> Vec<u32> {
@@ -85,7 +104,7 @@ pub trait Procs: Send + Sync {
     /// The user namespace of a process (`user:[4026531837]`), which tells a sandboxed one (see
     /// [`crate::sandbox::find_sandbox`]).
     fn user_ns(&self, pid: u32) -> Option<String>;
-    /// The Windows programs (not Wine's own, see [`WINE_SERVICES`]) running in the Wine prefix
+    /// The Windows programs (not Wine's own) running in the Wine prefix
     /// `prefix` or from `folder`.
     fn prefix_programs(&self, prefix: &str, folder: Option<&str>) -> Vec<WinProgram>;
     /// The variable `name` of the environment `pid` was started with (Linux).
@@ -134,6 +153,7 @@ pub fn windows_path_under(win: &str, prefix: &str, folder: &str) -> bool {
 
 /// Wine's own programs, running in every prefix in use, and Proton's `steam.exe`, which starts the
 /// game and stays after it.
+#[cfg(target_os = "linux")]
 pub(crate) const WINE_SERVICES: &[&str] = &[
     "steam.exe",
     "services.exe",
@@ -179,15 +199,15 @@ pub fn monotonic_ms() -> u64 {
     heronite_platform::process::monotonic_ms()
 }
 
-/// All descendants of `root` (children before parents), `root` excluded.
-pub fn descendants(procs: &dyn Procs, root: u32) -> Vec<u32> {
+/// All descendants of `root` (children before parents), `root` excluded, but `left_open` and theirs.
+fn descendants(procs: &dyn Procs, root: u32, left_open: &dyn Fn(u32) -> bool) -> Vec<u32> {
     let mut order = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(root);
     let mut stack = vec![root];
     while let Some(p) = stack.pop() {
         for c in procs.children(p) {
-            if seen.insert(c) {
+            if !left_open(c) && seen.insert(c) {
                 order.push(c);
                 stack.push(c);
             }
@@ -199,8 +219,13 @@ pub fn descendants(procs: &dyn Procs, root: u32) -> Vec<u32> {
 
 /// Signals `root` and everything below it.
 pub fn signal_tree(procs: &dyn Procs, root: u32, sig: Sig) {
+    signal_tree_but(procs, root, sig, &|_| false);
+}
+
+/// [`signal_tree`] without the processes `left_open` names, nor anything below them.
+pub fn signal_tree_but(procs: &dyn Procs, root: u32, sig: Sig, left_open: &dyn Fn(u32) -> bool) {
     let me = std::process::id();
-    let mut all = descendants(procs, root);
+    let mut all = descendants(procs, root, left_open);
     all.push(root);
     for pid in all {
         if pid > 1 && pid != me {
@@ -222,12 +247,13 @@ struct FakeState {
     parents: HashMap<u32, u32>,
     signals: Vec<(u32, Sig)>,
     group_signals: Vec<(u32, Sig)>,
-    windows: HashMap<String, Vec<String>>,
-    windows_asked: usize,
     ticks: HashMap<u32, u64>,
     groups: HashMap<u32, u32>,
     boot: Option<String>,
-    game: Vec<u32>,
+    game: Vec<(u32, Option<String>)>,
+    running_app: Option<u32>,
+    paths: HashMap<u32, String>,
+    scans: usize,
     packages: HashMap<String, Vec<u32>>,
     user_ns: HashMap<u32, String>,
     programs: Vec<WinProgram>,
@@ -256,14 +282,29 @@ impl FakeProcs {
     pub fn signals(&self) -> Vec<(u32, Sig)> {
         self.inner.lock().unwrap().signals.clone()
     }
-    /// The processes [`Procs::game_pids`] finds (while alive).
+    /// The processes [`Procs::game_pids`] finds (while alive), whatever it is asked for.
     pub fn set_game_pids(&self, pids: &[u32]) {
-        self.inner.lock().unwrap().game = pids.to_vec();
+        self.inner.lock().unwrap().game = pids.iter().map(|pid| (*pid, None)).collect();
     }
-    /// How many times [`Procs::windows_programs`] was asked: a test can wait for a look at a prefix
-    /// before it changes.
-    pub fn windows_asked(&self) -> usize {
-        self.inner.lock().unwrap().windows_asked
+    /// One more process [`Procs::game_pids`] finds, only when asked for `folder` or one around it.
+    pub fn add_game_pid_in(&self, folder: &str, pid: u32) {
+        self.inner.lock().unwrap().game.push((pid, Some(folder.to_string())));
+    }
+    /// What [`Procs::steam_running_app`] answers.
+    pub fn set_steam_running_app(&self, app: Option<u32>) {
+        self.inner.lock().unwrap().running_app = app;
+    }
+    /// How many times every process was looked through ([`Procs::parents`], [`Procs::game_pids`]).
+    pub fn scans(&self) -> usize {
+        self.inner.lock().unwrap().scans
+    }
+    /// What [`Procs::program_path`] answers for `pid`.
+    pub fn set_program_path(&self, pid: u32, path: &str) {
+        self.inner.lock().unwrap().paths.insert(pid, path.to_string());
+    }
+    /// Puts `pid` in the process group `pgid`.
+    pub fn set_group(&self, pid: u32, pgid: u32) {
+        self.inner.lock().unwrap().groups.insert(pid, pgid);
     }
     pub fn set_start_ticks(&self, pid: u32, ticks: u64) {
         self.inner.lock().unwrap().ticks.insert(pid, ticks);
@@ -332,16 +373,12 @@ impl Procs for FakeProcs {
         v
     }
     fn parents(&self) -> HashMap<u32, u32> {
-        let s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap();
+        s.scans += 1;
         s.parents.iter().filter(|(c, _)| s.alive.contains(c)).map(|(c, p)| (*c, *p)).collect()
     }
     fn signal(&self, pid: u32, sig: Sig) {
         self.inner.lock().unwrap().signals.push((pid, sig));
-    }
-    fn windows_programs(&self, prefix: &str) -> Vec<String> {
-        let mut s = self.inner.lock().unwrap();
-        s.windows_asked += 1;
-        s.windows.get(prefix).cloned().unwrap_or_default()
     }
     fn start_ticks(&self, pid: u32) -> Option<u64> {
         let s = self.inner.lock().unwrap();
@@ -350,6 +387,18 @@ impl Procs for FakeProcs {
     fn group_alive(&self, pgid: u32) -> bool {
         let s = self.inner.lock().unwrap();
         s.alive.iter().any(|p| s.groups.get(p).copied().unwrap_or(*p) == pgid)
+    }
+    fn group_pids(&self, pgid: u32) -> Vec<u32> {
+        let s = self.inner.lock().unwrap();
+        s.alive.iter().copied().filter(|p| s.groups.get(p).copied().unwrap_or(*p) == pgid).collect()
+    }
+    fn program_path(&self, pid: u32) -> Option<String> {
+        self.inner.lock().unwrap().paths.get(&pid).cloned()
+    }
+    fn session_pids(&self, name: &str, mark: &str) -> Vec<u32> {
+        let s = self.inner.lock().unwrap();
+        let marked = s.env.iter().filter(|((pid, var), value)| var == name && *value == mark && s.alive.contains(pid));
+        marked.map(|((pid, _), _)| *pid).collect()
     }
     fn signal_group(&self, pgid: u32, sig: Sig) {
         self.inner.lock().unwrap().group_signals.push((pgid, sig));
@@ -368,9 +417,21 @@ impl Procs for FakeProcs {
         Some(self.inner.lock().unwrap().boot.clone().unwrap_or_else(|| "fake-boot".into()))
     }
 
-    fn game_pids(&self, _prefix: Option<&str>, _folder: Option<&str>) -> Vec<u32> {
+    fn game_pids(&self, _prefix: Option<&str>, folder: Option<&str>) -> Vec<u32> {
+        let mut s = self.inner.lock().unwrap();
+        s.scans += 1;
+        let within = |runs_from: &str| folder.is_some_and(|f| std::path::Path::new(runs_from).starts_with(f));
+        let found = s.game.iter().filter(|(pid, runs_from)| s.alive.contains(pid) && runs_from.as_deref().is_none_or(within));
+        found.map(|(pid, _)| *pid).collect()
+    }
+
+    fn chosen_pids(&self, target: &std::path::Path) -> Vec<u32> {
         let s = self.inner.lock().unwrap();
-        s.game.iter().copied().filter(|p| s.alive.contains(p)).collect()
+        s.alive.iter().copied().filter(|pid| s.paths.get(pid).is_some_and(|p| std::path::Path::new(p).starts_with(target))).collect()
+    }
+
+    fn steam_running_app(&self) -> Option<u32> {
+        self.inner.lock().unwrap().running_app
     }
 
     fn package_pids(&self, family: &str) -> Vec<u32> {

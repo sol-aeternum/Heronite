@@ -12,7 +12,7 @@ use super::{List, Part, Row, SmartGroupDialog};
 use crate::dialogs::DialogEvent;
 use crate::icons::Icon;
 use crate::theme;
-use crate::ui::controls::{button, help_text, icon_action_button, row, segmented, toggle, ButtonKind};
+use crate::ui::controls::{button, card, card_box, error_box, help_text, icon_action_button, row, segmented, toggle, ButtonKind};
 use crate::ui::dialog::{dialog, DialogProps};
 use crate::ui::fields::{field_label, input_box, select_field, select_menu_field, SelectOption};
 use crate::ui::icon;
@@ -59,6 +59,7 @@ pub(super) fn field_name(field: Field) -> &'static str {
             FacetKind::Feature => tr!("Feature"),
             FacetKind::GameMode => tr!("Game mode"),
             FacetKind::Tag => tr!("Steam tag"),
+            FacetKind::Custom => tr!("Custom field"),
         },
     }
 }
@@ -175,6 +176,10 @@ impl SmartGroupDialog {
                 .map(|n| (n.to_owned(), n.to_owned(), None))
                 .chain([(UNCATEGORIZED.to_owned(), tr!("Uncategorized").to_owned(), None)])
                 .collect(),
+            Field::Facet(FacetKind::Custom) => {
+                let label = |v: &str| self.ctx.lib.custom_fields.filter_label(v);
+                self.options.get(FacetKind::Custom).iter().map(|o| (o.value.clone(), label(&o.value), Some(o.count))).collect()
+            }
             Field::Facet(kind) => self.options.get(kind).iter().map(|o| (o.value.clone(), o.value.clone(), Some(o.count))).collect(),
             Field::System => counted(self.facts.extras.systems.values()),
             Field::Emulator => counted(self.facts.extras.emulators.values()),
@@ -185,6 +190,7 @@ impl SmartGroupDialog {
     fn value_label(&self, field: Field, value: &str) -> String {
         match field {
             Field::Status => self.ctx.lib.statuses.iter().find(|s| s.id == value).map_or(value, |s| status_label(&s.name)).to_string(),
+            Field::Facet(FacetKind::Custom) => self.ctx.lib.custom_fields.filter_label(value),
             Field::Category if value == UNCATEGORIZED => tr!("Uncategorized").to_string(),
             _ => value.to_owned(),
         }
@@ -397,15 +403,9 @@ impl SmartGroupDialog {
             }
             some => some.join(", "),
         };
-        div()
-            .flex()
-            .flex_col()
+        card_box()
             .gap(px(4.))
-            .p(px(14.))
-            .rounded(px(theme::R_TILE))
-            .bg(theme::card_fill())
-            .border_1()
-            .border_color(theme::card_border())
+            .py(px(14.))
             .child(div().text_size(px(15.)).font_weight(theme::W_BOLD).text_color(theme::text_bright()).child(trn!(
                 self.count,
                 "{n} game",
@@ -418,26 +418,20 @@ impl SmartGroupDialog {
 impl Render for SmartGroupDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(help_text(tr!("A smart category keeps itself up to date: games join and leave it as they match its rules.")))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(div().flex_1().min_w_0().child(input_box(&self.name, false)))
-                    .child(self.render_colours(cx)),
-            );
+        let mut body = div().flex().flex_col().gap(px(12.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .child(div().flex_1().min_w_0().child(input_box(&self.name, false)))
+                .child(self.render_colours(cx)),
+        );
         if self.editable {
             let any = self.any;
             body = body
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    card_box()
+                        .py(px(14.))
                         .gap(px(10.))
                         .child(
                             div()
@@ -463,9 +457,8 @@ impl Render for SmartGroupDialog {
                         .child(self.render_list(List::Match, cx)),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    card_box()
+                        .py(px(14.))
                         .gap(px(10.))
                         .child(field_label(tr!("Except games that match any of these").to_string()))
                         .child(self.render_list(List::Except, cx)),
@@ -475,16 +468,17 @@ impl Render for SmartGroupDialog {
                 "The rules of this category are nested deeper than this editor shows. They are kept as they are; the name, colour and pin can change."
             )));
         }
-        body = body.children(self.render_missing()).child(self.render_count()).child(row(
+        body = body.children(self.render_missing()).child(self.render_count()).child(card([row(
             tr!("Pin to the Collection header"),
             Some(tr!("One click away, next to the filters. Unpinned categories are in the View menu.")),
             toggle("sg-pin", self.pinned, false).on_click(cx.listener(|this, _, _, cx| {
                 this.pinned = !this.pinned;
                 cx.notify();
             })),
-        ));
+        )
+        .into_any_element()]));
         if let Some(err) = self.error.clone() {
-            body = body.child(div().text_size(px(13.)).text_color(theme::danger_text()).child(err));
+            body = body.child(error_box(err));
         }
         let left = if self.is_new {
             None
@@ -534,7 +528,8 @@ impl Render for SmartGroupDialog {
             .into_any_element();
         let title = if self.is_new { tr!("New smart category") } else { tr!("Edit smart category") };
         dialog(
-            DialogProps { id: "smart-group".into(), title: title.into(), width: 720., height: None },
+            DialogProps::new("smart-group", Icon::AutoAwesome, title, 720.)
+                .lead(tr!("A smart category keeps itself up to date: games join and leave it as they match its rules.")),
             body.into_any_element(),
             Some(footer),
             move |_, cx| {

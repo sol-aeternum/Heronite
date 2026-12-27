@@ -77,7 +77,6 @@
   "Linux program": "Programme Linux",
   "Linux program (ELF, script or AppImage)": "Programme Linux (ELF, script ou AppImage)",
   "Load earlier": "Charger les lignes précédentes",
-  "Logs - {title}": "Logs - {title}",
   "Looking for logs...": "Recherche des logs...",
   "Looking for logs…": "Recherche des logs…",
   "Ludusavi is already backing up a save. Wait a moment and try again.": "Ludusavi effectue déjà une copie de sauvegarde. Patientez un instant et réessayez.",
@@ -99,7 +98,7 @@
   "Open file": "Ouvrir le fichier",
   "Pick a screenshot of this game to use as the background.": "Choisissez une capture d’écran de ce jeu comme arrière-plan.",
   "Pick a screenshot of this game to use as the cover.": "Choisissez une capture d’écran de ce jeu comme jaquette.",
-  "Pick an image from the web. Collection saves it like a file you selected yourself. {kind_label}": "Choisissez une image sur le Web. La Collection l’enregistre comme un fichier sélectionné manuellement. {kind_label}",
+  "Pick an image from the web. Collection saves it like a file you selected yourself.": "Choisissez une image sur le Web. La Collection l’enregistre comme un fichier sélectionné manuellement.",
   "Post-game tasks (backups, cloud saves) are still running. If you quit now they are interrupted.": "Les tâches d’après-jeu (copies de sauvegarde, sauvegardes cloud) sont encore en cours. Quitter maintenant les interrompra.",
   "Post-game tasks of another game are also still running and would be interrupted.": "Les tâches d’après-jeu d’un autre jeu sont également en cours et seraient interrompues.",
   "Preparing prefix...": "Préparation du préfixe...",
@@ -242,6 +241,7 @@
   "Runs inside the game folder, like a terminal opened there. Example: ./start.sh --fullscreen": "S’exécute dans le dossier du jeu, comme dans un terminal ouvert à cet endroit. Exemple : ./start.sh --fullscreen",
   "Select the game folder": "Sélectionner le dossier du jeu",
   "Select the game folder to continue.": "Sélectionnez le dossier du jeu pour continuer.",
+  "A game or an app from outside your stores, from its files or by its name alone.": "Un jeu ou une application hors de vos boutiques, à partir de ses fichiers ou de son seul nom.",
   "No files yet": "Pas encore de fichiers",
   "Install it later from its page": "Installez-le plus tard depuis sa page",
   "The game goes to your library as not installed: a way to keep the games you want to play. When you have it, Install on its page asks for its files.": "Le jeu est ajouté à votre bibliothèque comme non installé : un moyen de garder les jeux auxquels vous voulez jouer. Quand vous l'aurez, Installer sur sa page vous demandera ses fichiers.",
@@ -495,7 +495,6 @@
   "{n} skipped": "{n} ignorés",
   "{n} source found it": "{n} source l’a trouvé",
   "{n} sources agree": "{n} sources concordent",
-  "Covers · {game}": "Jaquettes · {game}",
   "Each shape keeps its own picture. A view asks for the shape it draws.": "Chaque format conserve sa propre image. Une vue demande le format qu’elle affiche.",
   "Choose a file…": "Choisir un fichier…",
   "From a screenshot…": "Depuis une capture d’écran…",
@@ -523,6 +522,7 @@
   "Logos found": "Logos trouvés",
   "{n} from {sources}": "{n} depuis {sources}",
   "No pictures found. Try another search.": "Aucune image trouvée. Essayez une autre recherche.",
+  "SteamGridDB did not send all its pictures. Search again to get the rest.": "SteamGridDB n'a pas envoyé toutes ses images. Relancez la recherche pour obtenir le reste.",
   "Square covers are not kept": "Les jaquettes carrées ne sont pas conservées",
   "Wide covers are not kept": "Les jaquettes larges ne sont pas conservées",
   "No view on this PC draws square covers, so updates do not download them. Keep the shape to give games a square picture anyway; a view that starts using it keeps it too.": "Aucune vue sur ce PC n’affiche de jaquettes carrées ; les mises à jour ne les téléchargent donc pas. Conservez ce format pour donner malgré tout une image carrée aux jeux ; une vue qui commence à l’utiliser le conserve également.",
@@ -594,5 +594,6 @@
   "Your logo from Images is shown instead": "Votre logo défini dans Images s’affiche à la place",
   "Store ({store})": "Boutique ({store})",
   "This game's own entry": "L'entrée propre de ce jeu",
-  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "Ce que {store} garde sur ce jeu dans sa bibliothèque sur ce PC. C'est toujours ce jeu, il ne peut donc pas être dissocié ; désactive-le dans Paramètres → Métadonnées."
+  "What {store} keeps about this game in its library on this PC. It is always this game, so it cannot be unlinked; turn it off in Settings → Metadata.": "Ce que {store} garde sur ce jeu dans sa bibliothèque sur ce PC. C'est toujours ce jeu, il ne peut donc pas être dissocié ; désactive-le dans Paramètres → Métadonnées.",
+  "Started outside Heronite": "Lancée hors de Heronite"
 }

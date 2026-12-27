@@ -102,12 +102,59 @@ pub struct GameFacts {
     pub client: Option<heronite_data::clients::Client>,
 }
 
+/// How Heronite starts an installed game by itself, not through Steam or a
+/// store client. Reads the first bytes of the program of a sideloaded game.
+pub fn own_run_kind(game: &Game) -> RunKind {
+    let g = &game.game;
+    let platform = g.install.platform.clone().unwrap_or_default().to_ascii_lowercase();
+    let launch_kind = game.launch_kind.as_deref().unwrap_or("");
+    if !game.installed
+        || matches!(
+            launch_kind,
+            "emulator"
+                | "steam-uri"
+                | heronite_data::launchers::LAUNCH_KIND
+                | heronite_data::clients::LAUNCH_KIND
+                | heronite_data::xbox::LAUNCH_KIND
+                | heronite_data::software::LAUNCH_KIND
+        )
+        || platform == "browser"
+        || g.rest.get("browserUrl").is_some_and(|v| !v.is_null() && v != "")
+    {
+        RunKind::None
+    } else if g.runner == "sideload" || g.runner == "zoom" {
+        let exe = g.install.executable.clone().unwrap_or_default();
+        // On Windows a Windows program is the native one, and a Linux
+        // one does not run at all.
+        match effective_platform(g, game.meta.as_deref(), &exe, &SystemProbe) {
+            Platform::Linux if cfg!(windows) => RunKind::None,
+            Platform::Windows if cfg!(windows) => RunKind::Native,
+            Platform::Linux => RunKind::Native,
+            Platform::Windows => RunKind::Wine,
+        }
+    } else if platform.contains("linux") || (platform.is_empty() && g.is_linux_native == Some(true)) {
+        // The installed build decides: a GOG game with a Linux build may
+        // be installed as its Windows build. Linux builds do not run on Windows.
+        if cfg!(windows) {
+            RunKind::None
+        } else {
+            RunKind::Native
+        }
+    } else if platform.contains("mac") || platform == "osx" {
+        RunKind::None
+    } else if cfg!(windows) {
+        // A store's Windows build runs as it is on Windows.
+        RunKind::Native
+    } else {
+        RunKind::Wine
+    }
+}
+
 impl GameFacts {
     /// Reads what is needed from a Collection game. Touches the disk lightly
     /// (the first bytes of the executable of sideloaded games).
     pub fn of(game: &Game) -> Self {
         let g = &game.game;
-        let platform = g.install.platform.clone().unwrap_or_default().to_ascii_lowercase();
         let launch_kind = game.launch_kind.as_deref().unwrap_or("");
         let steam_app_id = game.steam_launch_id.clone().filter(|_| game.installed && launch_kind == "steam-uri");
         // On Windows the client runs as it is: nothing of its start is Heronite's.
@@ -120,45 +167,8 @@ impl GameFacts {
             )
         } else if client.is_some() {
             RunKind::Client
-        } else if !game.installed
-            || matches!(
-                launch_kind,
-                "emulator"
-                    | "steam-uri"
-                    | heronite_data::launchers::LAUNCH_KIND
-                    | heronite_data::clients::LAUNCH_KIND
-                    | heronite_data::xbox::LAUNCH_KIND
-                    | heronite_data::software::LAUNCH_KIND
-            )
-            || platform == "browser"
-            || g.rest.get("browserUrl").is_some_and(|v| !v.is_null() && v != "")
-        {
-            RunKind::None
-        } else if g.runner == "sideload" || g.runner == "zoom" {
-            let exe = g.install.executable.clone().unwrap_or_default();
-            // On Windows a Windows program is the native one, and a Linux
-            // one does not run at all.
-            match effective_platform(g, game.meta.as_deref(), &exe, &SystemProbe) {
-                Platform::Linux if cfg!(windows) => RunKind::None,
-                Platform::Windows if cfg!(windows) => RunKind::Native,
-                Platform::Linux => RunKind::Native,
-                Platform::Windows => RunKind::Wine,
-            }
-        } else if platform.contains("linux") || (platform.is_empty() && g.is_linux_native == Some(true)) {
-            // The installed build decides: a GOG game with a Linux build may
-            // be installed as its Windows build. Linux builds do not run on Windows.
-            if cfg!(windows) {
-                RunKind::None
-            } else {
-                RunKind::Native
-            }
-        } else if platform.contains("mac") || platform == "osx" {
-            RunKind::None
-        } else if cfg!(windows) {
-            // A store's Windows build runs as it is on Windows.
-            RunKind::Native
         } else {
-            RunKind::Wine
+            own_run_kind(game)
         };
         let cloud_saves = if game.runner == "gog" {
             // Two small files, no network: the tab list is built on the UI thread.
@@ -275,7 +285,7 @@ pub fn sections_for(run_kind: RunKind, runner: &str, cloud_saves_tab: bool) -> V
         out.push(Saves);
     }
     // Steam starts its games itself: they cannot run in the sandbox.
-    if run_kind != RunKind::Steam && !(run_kind == RunKind::Native && !wrappers()) {
+    if heronite_launch::sandbox::supported() && run_kind != RunKind::Steam && !(run_kind == RunKind::Native && !wrappers()) {
         out.push(Sandbox);
     }
     out
@@ -283,7 +293,14 @@ pub fn sections_for(run_kind: RunKind, runner: &str, cloud_saves_tab: bool) -> V
 
 /// Categories of the global "Game defaults" editor. Its one controller
 /// setting is in Compatibility: Settings has a Controller page of its own.
-pub const DEFAULT_SECTIONS: [Section; 4] = [Section::Start, Section::Compatibility, Section::Graphics, Section::Performance];
+pub fn default_sections() -> &'static [Section] {
+    use Section::*;
+    if heronite_launch::sandbox::supported() {
+        &[Start, Compatibility, Graphics, Performance, Sandbox]
+    } else {
+        &[Start, Compatibility, Graphics, Performance]
+    }
+}
 
 /// Wine name as Heroic lists it (`WineVersionListItem`).
 pub fn display_wine_name(name: &str) -> String {
@@ -497,11 +514,13 @@ mod tests {
     fn sections_follow_gamessettings() {
         use Section::*;
         let wine = [Start, Compatibility, Graphics, Performance, Controller];
-        assert_eq!(sections_for(RunKind::Wine, "legendary", true), [&wine[..], &[Saves, Sandbox]].concat());
-        assert_eq!(sections_for(RunKind::Wine, "sideload", true), [&wine[..], &[Sandbox]].concat());
+        let sandbox: &[Section] = if heronite_launch::sandbox::supported() { &[Sandbox] } else { &[] };
+        assert_eq!(default_sections().contains(&Sandbox), !sandbox.is_empty());
+        assert_eq!(sections_for(RunKind::Wine, "legendary", true), [&wine[..], &[Saves], sandbox].concat());
+        assert_eq!(sections_for(RunKind::Wine, "sideload", true), [&wine[..], sandbox].concat());
         assert_eq!(sections_for(RunKind::Steam, "sideload", true), wine);
         let native = [Start, Graphics, Performance, Controller];
-        let sandbox: &[Section] = if wrappers() { &[Sandbox] } else { &[] };
+        let sandbox: &[Section] = if wrappers() { sandbox } else { &[] };
         assert_eq!(sections_for(RunKind::Native, "sideload", false), [&native[..], sandbox].concat());
         assert!(sections_for(RunKind::None, "legendary", true).is_empty());
         let direct: &[Section] = if cfg!(windows) { &[Start, Graphics, Controller] } else { &[Start] };

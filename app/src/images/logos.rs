@@ -39,6 +39,13 @@ impl LogoSources {
         Self { chain, fingerprint: hasher.finish() }
     }
 
+    /// Desktop themes trim and recolour logos. Do not reuse a console Fit
+    /// texture when the same source, ink and dimensions are requested.
+    pub(crate) fn theme_texture_id(&self, key: &SharedString, pw: u32, ph: u32, [r, g, b]: [u8; 3]) -> SharedString {
+        let f = self.fingerprint;
+        format!("l:{key}:{f:016x}:{pw}x{ph}:logo{r:02x}{g:02x}{b:02x}").into()
+    }
+
     pub(crate) fn texture_id(&self, key: &SharedString, pw: u32, ph: u32, ink: Option<[u8; 3]>) -> SharedString {
         let f = self.fingerprint;
         match ink {

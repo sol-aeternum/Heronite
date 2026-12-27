@@ -17,7 +17,7 @@ fn card() -> Div {
         .flex()
         .flex_col()
         .flex_none()
-        .rounded(px(theme::R_CARD))
+        .rounded(px(theme::r_card()))
         .bg(theme::card_fill())
         .border_1()
         .border_color(theme::card_border())
@@ -186,6 +186,11 @@ impl MetadataDialog {
             _ => self.pick(field),
         };
         let value = self.value_of(field, &source);
+        let value = if field == "releaseDate" {
+            heronite_data::text::format_timestamp(&value, heronite_data::text::DateLocale::current())
+        } else {
+            value
+        };
         if value.is_empty() {
             return div().text_size(px(12.5)).text_color(theme::text_dim()).child(tr!("Empty")).into_any_element();
         }

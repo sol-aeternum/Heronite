@@ -10,6 +10,7 @@ mod launch;
 mod menu;
 mod own_play;
 mod sessions;
+mod tracking;
 mod width;
 
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use gpui_kit::*;
 use heronite_data::adaptive_covers::AdaptiveCoverPreference;
 use heronite_data::collection::Game;
 use heronite_data::cover_family::CoverFamilies;
+use heronite_data::custom_fields::CustomFields;
 use heronite_data::models::{CollectionGameArt, CollectionGameMetadata};
 use heronite_i18n::tr;
 use heronite_images::ImageRef;
@@ -27,6 +29,7 @@ use heronite_metadata::{ArtKind, MetadataService};
 
 use super::art_images::{picture, DialogImages};
 use super::covers::CoversDialog;
+use super::custom_fields::CustomFieldsDialog;
 use super::metadata::MetadataDialog;
 use super::metadata_wizard::hub;
 use super::save_backups::{self, SaveBackupsView};
@@ -36,12 +39,13 @@ use super::web_image::WebImageDialog;
 use super::{DialogCtx, DialogEvent};
 use crate::console::motion::{Axis as GlideAxis, Glide};
 use crate::theme;
-use crate::ui::controls::{action_button, button, close_button, dialog_title, kicker, ButtonKind};
-use crate::ui::dialog::{drawer_to_top, drawer_with_menu, DrawerProps};
+use crate::ui::controls::{action_button, button, close_button, error_box, ButtonKind};
+use crate::ui::dialog::{drawer_bar, drawer_header, drawer_to_top, drawer_with_menu, DrawerProps};
 use actions::ActionsState;
-use details::{form_from, Details, Form};
+use details::{custom_values, form_from, Details, Form};
 use launch::LaunchState;
 use sessions::SessionsState;
+use tracking::TrackingState;
 
 /// What the drawer shows: the game's details, or a category of its settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,6 +83,7 @@ enum Nested {
     Screenshot(Entity<ScreenshotArtDialog>, #[allow(dead_code)] Subscription),
     Metadata(Entity<MetadataDialog>, #[allow(dead_code)] Subscription),
     Covers(Entity<CoversDialog>, #[allow(dead_code)] Subscription),
+    CustomFields(Entity<CustomFieldsDialog>, #[allow(dead_code)] Subscription),
 }
 
 pub struct GameSettingsDialog {
@@ -104,6 +109,7 @@ pub struct GameSettingsDialog {
     busy: Option<Busy>,
     error: String,
     nested: Option<Nested>,
+    custom_fields: CustomFields,
     details: Details,
     initial: Form,
     initial_playtime: u64,
@@ -114,6 +120,7 @@ pub struct GameSettingsDialog {
     sessions: SessionsState,
     launch: Option<LaunchState>,
     actions: ActionsState,
+    tracking: TrackingState,
     /// The drawer's width as dragged (`None`: the default), and while it is
     /// dragged, where the border was taken.
     width: Option<f32>,
@@ -145,12 +152,17 @@ impl GameSettingsDialog {
     /// Esc, offered by the host before it closes the drawer: answers the
     /// question about resetting the category, leaves the search or "Changed",
     /// else closes once the details saved what they have pending.
-    pub fn on_escape(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(Nested::Covers(view, _)) = &self.nested {
             if !view.update(cx, |v, cx| v.on_escape(cx)) {
                 self.nested = None;
             }
             cx.notify();
+            return true;
+        }
+        if let Some(Nested::CustomFields(view, _)) = &self.nested {
+            // It closes by itself, once what is typed in it is saved.
+            view.update(cx, |v, cx| v.on_escape(window, cx));
             return true;
         }
         if self.cancel_reset_question(cx) {
@@ -173,18 +185,15 @@ impl GameSettingsDialog {
 
         let (default_cover, default_hero) = Self::default_art(&ctx, &game);
         let fetched_family = Self::fetched_of(&ctx, game.metadata.as_deref(), ctx.lib.settings.cover_aspect.family());
-        let initial = form_from(&game.title, game.metadata.as_deref(), game.meta.as_deref());
-        let details = Self::build_details(&ctx, &initial, game.playtime_minutes, window, cx);
+        let custom_fields = ctx.lib.custom_fields.clone();
+        let custom = custom_values(&custom_fields, &game.key);
+        let initial = form_from(&game.title, game.metadata.as_deref(), game.meta.as_deref(), custom);
+        let details = Self::build_details(&ctx, &custom_fields, &initial, game.playtime_minutes, window, cx);
         let launch = Self::build_launch(&game, window, cx);
         let actions = Self::build_actions(&game, &ctx.data_paths, window, cx);
+        let tracking = Self::build_tracking(&game, &ctx.data_paths, window, cx);
         let facts = GameFacts::of(&game);
-        let mut sections = facts.sections();
-        // The sandbox only for a game put in it (when it was added or
-        // installed), where there is one (not in the Flatpak). Decided once:
-        // turning it off here keeps the category.
-        if !heronite_platform::supported(heronite_platform::Feature::Sandbox) || !sandboxed(&ctx, &game.app_name) {
-            sections.retain(|s| *s != Section::Sandbox);
-        }
+        let sections = facts.sections();
         let panel = (!sections.is_empty()).then(|| {
             let start = tab.category().filter(|s| sections.contains(s)).unwrap_or(sections[0]);
             let panel = cx.new(|cx| {
@@ -235,6 +244,7 @@ impl GameSettingsDialog {
             busy: None,
             error: String::new(),
             nested: None,
+            custom_fields,
             details,
             opened: (initial.clone(), game.playtime_minutes),
             save_timer: None,
@@ -245,6 +255,7 @@ impl GameSettingsDialog {
             sessions: SessionsState::new(game.sessions.as_deref().map_or(&[], Vec::as_slice)),
             launch,
             actions,
+            tracking,
             panel,
             backups,
             game,
@@ -303,36 +314,19 @@ impl GameSettingsDialog {
         }
     }
 
-    fn drawer_header(&mut self, on_close: impl Fn(&mut Window, &mut App) + 'static, cx: &mut Context<Self>) -> Div {
+    fn header(&mut self, on_close: impl Fn(&mut Window, &mut App) + 'static, cx: &mut Context<Self>) -> Div {
         let (chain, _) = self.art_chain(ArtKind::Cover);
         let key = chain.first().map(|r| format!("{r:?}")).unwrap_or_default();
         let src =
             if chain.is_empty() { None } else { self.images.update(cx, |im, _| im.get(&format!("gs-head:{key}"), chain, 104., 140.)) };
         let cover = picture(src).w(px(52.)).h(px(70.)).flex_none().rounded(px(10.)).border_1().border_color(theme::ink_a(0.10));
-        let mut meta = vec![self.game.source_label.to_string()];
+        let mut meta = vec![tr!("Game settings").to_string(), self.game.source_label.to_string()];
         meta.push(if self.game.installed { tr!("Installed").into() } else { tr!("Not installed").into() });
         if let Some(size) = self.game.game.install.install_size.as_deref().filter(|s| !s.is_empty() && self.game.installed) {
             meta.push(size.to_string());
         }
-        div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .px(px(20.))
-            .pt(px(20.))
-            .child(cover)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(1.))
-                    .child(kicker(tr!("Game settings")))
-                    .child(dialog_title(self.title.clone()).truncate())
-                    .child(div().text_size(px(13.)).text_color(theme::text_muted()).truncate().child(meta.join(" \u{b7} "))),
-            )
-            .child(div().self_start().child(close_button("gs-close-x").on_click(move |_, w, cx| on_close(w, cx))))
+        let close = close_button("gs-close-x").on_click(move |_, w, cx| on_close(w, cx));
+        drawer_header(cover, self.title.clone(), meta.join(" \u{b7} "), [], close)
     }
 }
 
@@ -385,16 +379,7 @@ impl Render for GameSettingsDialog {
         };
         let mut body = div().flex().flex_col().gap(px(10.)).child(content);
         if !self.error.is_empty() {
-            body = body.child(
-                div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(theme::R_INPUT))
-                    .bg(theme::danger_fill())
-                    .text_size(px(13.))
-                    .text_color(theme::danger_text())
-                    .child(self.error.clone()),
-            );
+            body = body.child(error_box(self.error.clone()));
         }
 
         // "Use defaults" only where a reset exists: the custom images.
@@ -435,8 +420,7 @@ impl Render for GameSettingsDialog {
                     cx.listener(move |_, _, _, cx| panel.update(cx, |p, cx| p.ask_reset(cx))),
                 ));
             }
-            right =
-                right.child(button("gs-close", ButtonKind::Primary, tr!("Done")).on_click(cx.listener(|this, _, _, cx| this.close(cx))));
+            right = right.child(button("gs-close", ButtonKind::Glass, tr!("Done")).on_click(cx.listener(|this, _, _, cx| this.close(cx))));
         }
         let footer = div().flex().w_full().items_center().justify_between().child(left).child(right);
 
@@ -449,13 +433,7 @@ impl Render for GameSettingsDialog {
         };
         let menu = self.menu(column, cx);
         let (side, above) = if column { (Some(menu), None) } else { (None, Some(menu)) };
-        let header = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .pb(px(if column { 16. } else { 10. }))
-            .child(self.drawer_header(header_close, cx))
-            .children(above.map(|m| div().px(px(20.)).child(m)));
+        let header = div().flex().flex_col().child(self.header(header_close, cx)).children(above.map(drawer_bar));
         let main = drawer_with_menu(
             DrawerProps { id: DRAWER_ID.into(), width },
             header.into_any_element(),
@@ -472,6 +450,7 @@ impl Render for GameSettingsDialog {
             Some(Nested::Screenshot(v, _)) => Some(v.clone().into()),
             Some(Nested::Metadata(v, _)) => Some(v.clone().into()),
             Some(Nested::Covers(v, _)) => Some(v.clone().into()),
+            Some(Nested::CustomFields(v, _)) => Some(v.clone().into()),
             None => None,
         };
         div().absolute().inset_0().child(main).children(nested).into_any_element()
@@ -481,9 +460,3 @@ impl Render for GameSettingsDialog {
 const DRAWER_ID: &str = "collection-game-settings";
 /// The least width the menu keeps a column of its own in.
 const MENU_MIN_W: f32 = 640.;
-
-fn sandboxed(ctx: &DialogCtx, app_name: &str) -> bool {
-    let home = crate::env::home().unwrap_or_else(|| "/".into());
-    let settings = heronite_data::game_config::load_game(&ctx.data_paths, app_name, &home);
-    heronite_launch::sandbox::Sandbox::from_map(&settings).enabled
-}

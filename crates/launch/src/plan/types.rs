@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::Env;
 use crate::settings::GameSettings;
+use heronite_data::game_actions::Tracking;
 
 /// A process to spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -87,6 +88,14 @@ pub struct ProcessPlan {
     /// Another launcher or a store client starts the game and may hand it to its own running
     /// instance (see [`Handoff`]).
     pub handoff: Option<Handoff>,
+    /// The game's own folder: once `command` and what it started are gone, a program running from it
+    /// is still the game (its launcher or its store started it again). `None`: not known, or shared
+    /// with other games.
+    pub game_folder: Option<String>,
+    /// Ubisoft Connect starts the game again after its program closes.
+    pub reopened_by_store: bool,
+    /// What the user says of how to tell the game is running.
+    pub tracking: Tracking,
     /// The game runs in the sandbox (see [`crate::sandbox`]): the programs alongside it join that
     /// sandbox.
     pub sandboxed: bool,
@@ -156,9 +165,18 @@ pub struct CompanionPlan {
     pub on_host: bool,
 }
 
+impl CompanionPlan {
+    /// The program's file name, lowercase: what tells it from the game's processes.
+    pub fn file_name(&self) -> Option<String> {
+        self.path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).map(str::to_lowercase)
+    }
+}
+
 /// What Heronite runs around a Steam game it opens, on Windows (see [`crate::steam_extras`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SteamExtras {
+    /// What the user says of how to tell the game is running.
+    pub tracking: Tracking,
     pub before_script: Option<Command>,
     pub after_script: Option<Command>,
     pub companions: Vec<CompanionPlan>,
@@ -289,6 +307,15 @@ impl LaunchPlan {
             | LaunchPlan::Emulator { process: p, .. }
             | LaunchPlan::Legendary { process: p, .. } => Some(p),
             LaunchPlan::SteamUri { .. } | LaunchPlan::Browser { .. } | LaunchPlan::Software(_) | LaunchPlan::Unavailable(_) => None,
+        }
+    }
+
+    /// Follows the game the way the user says.
+    pub fn track(&mut self, tracking: Tracking) {
+        if let LaunchPlan::SteamUri { extras, .. } = self {
+            extras.tracking = tracking;
+        } else if let Some(process) = self.process_mut() {
+            process.tracking = tracking;
         }
     }
 

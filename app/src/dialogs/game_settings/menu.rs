@@ -19,7 +19,7 @@ pub(super) const W: f32 = 196.;
 
 /// What the details have, as shown and then in English, for the search.
 fn details_words() -> Vec<&'static str> {
-    const WORDS: [&str; 11] = [
+    const WORDS: [&str; 12] = [
         n_!("Name"),
         n_!("Description"),
         n_!("Cover"),
@@ -31,6 +31,7 @@ fn details_words() -> Vec<&'static str> {
         n_!("Sessions"),
         n_!("Websites"),
         n_!("Notes"),
+        n_!("Custom fields"),
     ];
     let words: Vec<&str> = WORDS.into_iter().chain(TAG_FIELDS.map(|(_, label, _)| label)).collect();
     words.iter().map(|w| tr(w)).chain(words.iter().copied()).collect()
@@ -140,23 +141,31 @@ impl GameSettingsDialog {
     pub(super) fn category_content(&mut self, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col();
         let view = self.view(cx);
-        let (play, backups) = match &view {
-            View::Section => (self.tab == Tab::START, self.tab == Tab::Category(Section::Saves)),
-            View::Changed => (false, false),
+        let (play, tracking, backups) = match &view {
+            View::Section => (self.tab == Tab::START, self.tab == Tab::START, self.tab == Tab::Category(Section::Saves)),
+            View::Changed => (false, false, false),
             View::Search(q) => (
                 Self::finds(
                     q,
                     &["Play", "Actions", "Executable", "Command", tr!("Play"), tr!("Actions"), tr!("Executable"), tr!("Command")],
                 ),
+                Self::finds(q, &["Tracking", "Launcher", "Time played", tr!("Time played"), tr!("How to tell the game is running")]),
                 self.backups.is_some() && Self::finds(q, &["Saves", "Backups", "Ludusavi", tr!("Saves"), tr!("Backups")]),
             ),
         };
+        let tracking = tracking && self.has_tracking();
+        if play || tracking {
+            col = col.child(caption(tr!("Play")));
+        }
         if play {
-            col = col.child(caption(tr!("Play"))).child(self.actions_tab(cx));
+            col = col.child(self.actions_tab(cx));
+        }
+        if tracking {
+            col = col.child(self.tracking_card(cx).when(play, |d| d.mt(px(12.))));
         }
         let details = details_words();
         let details = matches!(&view, View::Search(q) if Self::finds(q, &details)).then_some(details);
-        let beside = play || backups || details.is_some();
+        let beside = play || tracking || backups || details.is_some();
         if let Some(words) = details {
             col = col.child(caption(tr!("Details"))).child(
                 card_box()
@@ -256,11 +265,18 @@ impl GameSettingsDialog {
             .track_scroll(&scroll)
             .flex()
             .flex_col()
-            .pl(px(14.))
-            .pr(px(4.))
+            .px(px(12.))
             .py(px(14.))
             .children(search.map(|s| div().flex().flex_none().mb(px(8.)).child(s)))
             .children(items);
-        with_scrollbar(div().flex_none().w(px(W)).h_full().child(list), "gs-menu-scrollbar", &scroll, 0., 0.).into_any_element()
+        let list = div()
+            .flex_none()
+            .w(px(W))
+            .h_full()
+            .bg(if theme::is_light() { theme::white_a(0.38) } else { theme::black_a(0.16) })
+            .border_r_1()
+            .border_color(theme::row_separator())
+            .child(list);
+        with_scrollbar(list, "gs-menu-scrollbar", &scroll, 0., 0.).into_any_element()
     }
 }

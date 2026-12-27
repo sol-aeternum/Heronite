@@ -7,7 +7,7 @@ use super::emulator::{emulator_plan, EmulatorOutcome};
 use super::{Command, LaunchOptions, LaunchPlan, PlanContext, PrepSpec, ProcessPlan, StopSpec};
 use crate::args::{split_args, split_args_for};
 use crate::emulators::{node_basename, node_dirname};
-use crate::env::{build_wrappers_in, setup_env_vars, setup_wrapper_env_vars};
+use crate::env::{build_wrappers_in, setup_env_vars, setup_wrapper_env_vars, Env};
 use crate::host::{run_mode, unavailable_reason, Os, RunMode};
 use crate::native::{effective_platform, is_executable_game, Platform};
 use crate::probe::Probe;
@@ -43,22 +43,41 @@ pub fn build_plan_with_settings(
         crate::clients::attach_companions(&mut plan, ctx, probe, game, settings);
         return plan;
     }
+    let mut effective_settings = settings.clone();
+    let steam_app = if game.runner == "sideload" { sideload_steam_app(game, meta) } else { None };
+    if steam_app.is_some() {
+        // Steam starts these games outside Heronite's process tree.
+        effective_settings.sandbox.enabled = false;
+    } else if game.runner == "sideload"
+        && meta.is_some_and(|m| matches!(m.launch_kind.as_str(), "emulator" | heronite_data::launchers::LAUNCH_KIND))
+    {
+        // A game default cannot confine an emulator or an external launcher. Explicit requests still fail closed.
+        effective_settings.sandbox.enabled = settings.sandbox_override.unwrap_or(false);
+    }
+    let settings = &effective_settings;
     let mut plan = match game.runner.as_str() {
-        "sideload" => build_sideload(ctx, probe, game, meta, settings, opts),
+        "sideload" => match steam_app {
+            Some(app_id) => steam_game_plan(ctx, probe, game, app_id),
+            None => build_sideload(ctx, probe, game, meta, settings, opts),
+        },
         "legendary" => crate::legendary::build(ctx, probe, game, settings, opts),
         "gog" => crate::gog::build(ctx, probe, game, settings, opts),
         "nile" => crate::nile::build(ctx, probe, game, settings, opts),
         "itch" => build_itch(ctx, probe, game, settings, opts),
         other => LaunchPlan::Unavailable(tr!("Launching {other} games is not supported yet", other)),
     };
-    // Every way to start a game puts it in the sandbox itself; one that does not (Steam, or a new
-    // one that forgot) never runs outside instead.
+    // When the selected launch method requires a sandbox, refuse any plan that would run outside it.
     let outside = match &plan {
         LaunchPlan::SteamUri { .. } => true,
         p => p.process().is_some_and(|p| !p.sandboxed),
     };
     if settings.sandbox.enabled && heronite_platform::supported(Feature::Sandbox) && outside {
         return LaunchPlan::Unavailable(tr!("This game cannot run in the sandbox. Turn it off for this game.").into());
+    }
+    // A launcher that is asked for a game keeps to what it is asked for.
+    // An emulator's folder is shared by its games (one for Windows runs through Wine).
+    if !meta.is_some_and(|m| m.launch_kind == heronite_data::launchers::LAUNCH_KIND || m.launch_kind == "emulator") {
+        crate::game_folder::attach(&mut plan, probe, game);
     }
     // Before the companions: they join the game's container with its GAMEID.
     let keys = crate::umu_ids::GameKeys {
@@ -152,25 +171,25 @@ fn build_sideload(
         return crate::xbox::build(probe, game, m);
     }
 
-    // 2. Local executables (tryLaunchNativeLocalGame, else Heroic's launchGame).
+    // 2. Local executables and browser games.
     if is_executable_game(game, meta) {
         if is_browser_game(game) {
-            // A store extension's `steam` game keeps `steam://rungameid/<id>` as its address.
-            if let Some(app_id) = browser_url(game).and_then(steam_run_id) {
-                return steam_game_plan(ctx, probe, game, app_id);
-            }
             return build_browser(game);
         }
         return executable_plan(ctx, probe, game, meta, settings, opts);
     }
-
-    // 3. Steam URI games.
-    if let Some(m) = meta.filter(|m| m.launch_kind == "steam-uri") {
-        if let Some(app_id) = m.steam_app_id.as_deref().filter(|s| !s.is_empty()) {
-            return steam_game_plan(ctx, probe, game, app_id);
-        }
-    }
     LaunchPlan::Unavailable(tr!("This game has no launch method").into())
+}
+
+/// Steam-owned launch methods, including the address a store extension supplies for a Steam game.
+fn sideload_steam_app<'a>(game: &'a GameInfo, meta: Option<&'a LocalGameMeta>) -> Option<&'a str> {
+    if let Some(m) = meta.filter(|m| m.launch_kind == "steam-uri") {
+        return m.steam_app_id.as_deref().filter(|id| !id.is_empty());
+    }
+    if is_executable_game(game, meta) {
+        return browser_url(game).and_then(steam_run_id);
+    }
+    None
 }
 
 /// The Steam app id of a `steam://rungameid/<id>` address.
@@ -330,7 +349,13 @@ fn command_plan(
         Ok(fg) => fg,
         Err(err) => return LaunchPlan::Unavailable(tr!("Launch aborted: {error}", error = err)),
     };
-    let sandbox = match native_sandbox(ctx, probe, game, settings, folder, &env) {
+    let path_program = if program_file.is_none() && settings.sandbox.enabled {
+        crate::native::command_program(command).and_then(|name| probe.which(&name))
+    } else {
+        None
+    };
+    let executable = program_file.as_deref().or(path_program.as_deref());
+    let sandbox = match native_sandbox(ctx, probe, game, settings, folder, executable, &mut env) {
         Ok(p) => p,
         Err(e) => return LaunchPlan::Unavailable(e),
     };
@@ -373,10 +398,23 @@ fn native_sandbox(
     game: &GameInfo,
     settings: &GameSettings,
     folder: &str,
-    env: &crate::env::Env,
+    executable: Option<&str>,
+    env: &mut Env,
 ) -> Result<Option<Vec<String>>, String> {
     let req = crate::sandbox::Request { folder: Some(folder), read: Vec::new(), env: Some(env) };
-    crate::sandbox::prelude(ctx, probe, settings, crate::sandbox::Owner::Game(&game.app_name), &req)
+    let sandbox = crate::sandbox::prelude(ctx, probe, settings, crate::sandbox::Owner::Game(&game.app_name), &req)?;
+    // Type 2 AppImages can unpack in the sandbox without mounting through FUSE.
+    const EXTRACT_AND_RUN: &str = "APPIMAGE_EXTRACT_AND_RUN";
+    if sandbox.is_some()
+        && !env.contains_key(EXTRACT_AND_RUN)
+        && probe.env_var(EXTRACT_AND_RUN).is_none()
+        && executable
+            .and_then(|path| probe.read_head(path, 11))
+            .is_some_and(|head| head.starts_with(b"\x7fELF") && head.get(8..11) == Some(b"AI\x02"))
+    {
+        env.insert(EXTRACT_AND_RUN.into(), "1".into());
+    }
+    Ok(sandbox)
 }
 
 fn command_program(command: &str) -> Option<String> {
@@ -407,7 +445,8 @@ pub(crate) fn native_plan(
     };
     // Windows runs Windows games directly: the DLLs alone load the mods.
     notes.extend(crate::gfxmods::apply(&mut env, &ctx.paths, &game.app_name, settings, false));
-    let sandbox = match native_sandbox(ctx, probe, game, settings, &crate::wine::game_folder(game, executable), &env) {
+    let folder = crate::wine::game_folder(game, executable);
+    let sandbox = match native_sandbox(ctx, probe, game, settings, &folder, Some(executable), &mut env) {
         Ok(p) => p,
         Err(e) => return LaunchPlan::Unavailable(e),
     };

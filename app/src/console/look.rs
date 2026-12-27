@@ -5,6 +5,7 @@ use gpui_kit::{rgb, Rgba};
 use heronite_data::console_theme::{
     parse_hex, Clock, ConfirmButton, ConsoleFont, ConsoleTheme, ControllerPrefs, Corners, Glyphs, Motion, TileShape, TileSize,
 };
+use heronite_data::text::DateLocale;
 
 /// The theme in use with its colours resolved (once, when it is installed).
 #[derive(Clone)]
@@ -150,7 +151,7 @@ fn confirms_east(confirm: ConfirmButton, pad: Glyphs) -> bool {
     }
 }
 
-pub const ACCENTS: [(&str, u32); 7] = [
+pub const ACCENTS: [(&str, u32); 8] = [
     ("white", 0xeef2f7),
     ("game", 0xeef2f7),
     ("ice", 0xa5dceb),
@@ -158,6 +159,7 @@ pub const ACCENTS: [(&str, u32); 7] = [
     ("amber", 0xf7c46c),
     ("pink", 0xf49ac1),
     ("violet", 0xb9a4fb),
+    ("ocean", 0x84b5c5),
 ];
 
 /// The console's dark ink: the text of a light console theme, and what the surfaces' faint fills, tints and inked logos use there.
@@ -319,10 +321,10 @@ pub struct ClockParts {
 impl ClockParts {
     pub fn at(now: chrono::DateTime<chrono::Local>) -> Option<Self> {
         let t = theme();
-        Self::format(now.naive_local(), t.interface.clock, t.interface.date, heronite_i18n::clock_24h())
+        Self::format(now.naive_local(), t.interface.clock, t.interface.date.then(DateLocale::current), heronite_i18n::clock_24h())
     }
 
-    fn format(now: chrono::NaiveDateTime, clock: Clock, date: bool, h24: bool) -> Option<Self> {
+    fn format(now: chrono::NaiveDateTime, clock: Clock, date: Option<DateLocale>, h24: bool) -> Option<Self> {
         if clock == Clock::Off {
             return None;
         }
@@ -330,7 +332,7 @@ impl ClockParts {
         Some(Self {
             time: now.format(format).to_string(),
             period: (!h24).then(|| now.format("%p").to_string()),
-            date: date.then(|| now.format("%d/%m").to_string()),
+            date: date.map(|locale| locale.short(now.date())),
         })
     }
 
@@ -359,8 +361,14 @@ mod tests {
     #[test]
     fn stacked_and_inline_clocks_share_the_general_time_format_and_theme_switches() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
-        let at = |hour, h24, date| ClockParts::format(day.and_hms_opt(hour, 4, 0).unwrap(), Clock::On, date, h24);
-        assert!(ClockParts::format(day.and_hms_opt(21, 4, 0).unwrap(), Clock::Off, true, false).is_none());
+        let at = |hour, h24, date: bool| {
+            ClockParts::format(day.and_hms_opt(hour, 4, 0).unwrap(), Clock::On, date.then_some(DateLocale::DayFirst('/')), h24)
+        };
+        assert!(ClockParts::format(day.and_hms_opt(21, 4, 0).unwrap(), Clock::Off, Some(DateLocale::MonthFirst), false).is_none());
+        let locale = |date| ClockParts::format(day.and_hms_opt(21, 4, 0).unwrap(), Clock::On, Some(date), false).unwrap();
+        assert_eq!(locale(DateLocale::MonthFirst).inline(), "09/07  9:04 PM");
+        assert_eq!(locale(DateLocale::DayFirst('.')).date.as_deref(), Some("07.09"));
+        assert_eq!(locale(DateLocale::YearFirst('-')).date.as_deref(), Some("09-07"));
         let plain = at(7, true, false).unwrap();
         assert!(plain.date.is_none() && plain.period.is_none());
         assert_eq!(plain.inline(), "07:04");

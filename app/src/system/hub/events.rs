@@ -261,7 +261,10 @@ fn take_screenshot(cx: &mut App) {
             // The service shows what it saved and why a capture failed.
             CaptureOutcome::Saved(_) | CaptureOutcome::Failed(_) | CaptureOutcome::Skipped(SkipReason::Busy) => {}
             CaptureOutcome::Skipped(SkipReason::FolderNotConfigured) => {
-                crate::system::notify::send("Heronite", tr!("Choose a screenshots folder in Settings → Screenshots"));
+                crate::system::notify::send(
+                    "Heronite",
+                    tr!("Choose a screenshots folder in {place}", place = crate::pages::settings::Section::Screenshots.place()),
+                );
             }
             CaptureOutcome::Skipped(_) => crate::system::notify::send("Heronite", tr!("No game to capture")),
         }
@@ -282,8 +285,13 @@ pub(super) fn on_message(cx: &mut App, msg: Message) {
         return;
     }
     // The activation token is a credential: logged only as there or not.
+    // OAuthCallback also redacts its fields when formatted.
     let logged = Message { activation_token: msg.activation_token.as_ref().map(|_| "…".into()), ..msg.clone() };
     log::info!("request from another invocation: {logged:?}");
+    if let Some(callback) = msg.itch_oauth.clone() {
+        let downloads = crate::services::downloads(cx);
+        downloads.update(cx, |service, cx| service.itch_oauth_callback(callback, cx));
+    }
     if let Some(req) = &msg.stop {
         stop_game(cx, req);
         if msg.launch.is_none() {

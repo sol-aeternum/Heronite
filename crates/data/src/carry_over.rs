@@ -19,17 +19,19 @@ pub fn carry_over(paths: &DataPaths, from: &str, to: &str) -> Result<()> {
     // A pair found earlier may be stale: never carry onto a game that is gone.
     let metas: LocalMetaFile = json_store::read(&paths.local_meta())?;
     if !metas.games.contains_key(to) {
-        anyhow::bail!(tr!("The game to merge into is no longer in your Collection. Look again in Settings → Other launchers."));
+        anyhow::bail!(tr!("The game to merge into is no longer in your Collection. Look again in Settings → Connected apps."));
     }
     let (from_key, to_key) = (format!("{RUNNER}_{from}"), format!("{RUNNER}_{to}"));
     meta(paths, from, to)?;
     sessions(paths, from, to)?;
     by_key(&paths.status_history(), "changes", from, to, Merge::Concat("at"))?;
     by_key(&paths.ratings(), "ratings", &from_key, &to_key, Merge::KeepTheirs)?;
+    by_key(&paths.custom_fields(), "games", &from_key, &to_key, Merge::Fields)?;
     by_key(&paths.journal(), "entries", &from_key, &to_key, Merge::Concat("at"))?;
     by_key(&paths.journal(), "leftOff", &from_key, &to_key, Merge::Latest("at"))?;
     by_key(&paths.added(), "added", &from_key, &to_key, Merge::Earliest)?;
     by_key(&paths.game_actions(), "games", &from_key, &to_key, Merge::Concat(""))?;
+    by_key(&paths.game_actions(), "tracking", &from_key, &to_key, Merge::KeepTheirs)?;
     store_lists(paths, from, to)?;
     images(&paths.art(), &paths.art_dir(), "art", from, to)?;
     images(&paths.metadata(), &paths.metadata_art_dir(), "metadata-art", from, to)?;
@@ -45,6 +47,8 @@ enum Merge {
     Latest(&'static str),
     Earliest,
     KeepTheirs,
+    /// Objects joined key by key; `to`'s own stay.
+    Fields,
 }
 
 fn merged(mine: Value, theirs: Option<Value>, how: Merge) -> Value {
@@ -74,6 +78,13 @@ fn merged(mine: Value, theirs: Option<Value>, how: Merge) -> Value {
             _ => theirs,
         },
         Merge::KeepTheirs => theirs,
+        Merge::Fields => {
+            let (Value::Object(mut a), Value::Object(b)) = (theirs.clone(), mine) else { return theirs };
+            for (key, value) in b {
+                a.entry(key).or_insert(value);
+            }
+            Value::Object(a)
+        }
     }
 }
 
@@ -347,6 +358,7 @@ mod tests {
             }),
         );
         write(&p.ratings(), json!({"ratings": {"sideload_mine": 5}}));
+        write(&p.custom_fields(), json!({"games": {"sideload_mine": {"a": "1", "b": "2"}, "sideload_lutris_7": {"b": "3"}}}));
         write(
             &p.journal(),
             json!({"entries": {"sideload_mine": [{"id": "1", "at": "2026-01-03T00:00:00Z", "text": "Castle"}]},
@@ -388,6 +400,7 @@ mod tests {
         assert_eq!(t["lastPlayed"], "2026-03-01T00:00:00Z");
 
         assert_eq!(read(&p.ratings())["ratings"]["sideload_lutris_7"], 5);
+        assert_eq!(read(&p.custom_fields())["games"]["sideload_lutris_7"], json!({"a": "1", "b": "3"}));
         let journal = read(&p.journal());
         assert_eq!(journal["entries"]["sideload_lutris_7"][0]["text"], "Castle");
         assert_eq!(journal["leftOff"]["sideload_lutris_7"]["text"], "Day 3");

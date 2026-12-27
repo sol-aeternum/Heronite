@@ -208,6 +208,8 @@ pub struct Appearance {
     /// What shows behind the Collection while no game is selected.
     pub home_background: HomeBackground,
     pub animated_backgrounds: bool,
+    /// Covers that are a video or an animated picture play.
+    pub animated_covers: bool,
     pub motion: Motion,
     pub start_view: StartView,
     pub open_with_game: bool,
@@ -216,6 +218,8 @@ pub struct Appearance {
     pub quick_toolbar_controls: bool,
     /// How the header's tabs look.
     pub tab_style: TabStyle,
+    /// Minimize, maximize and close in the top bar. Off, the desktop's own title bar or shortcuts do it.
+    pub window_buttons: bool,
     pub sections: Sections,
     /// How the "DLC" section shows, when it does.
     pub dlc_view: DlcView,
@@ -258,12 +262,14 @@ impl Appearance {
         background_slideshow: false,
         home_background: HomeBackground::DEFAULT,
         animated_backgrounds: false,
+        animated_covers: false,
         motion: Motion::DEFAULT,
         start_view: StartView::DEFAULT,
         open_with_game: true,
         auto_view: AutoView::DEFAULT,
         quick_toolbar_controls: false,
         tab_style: TabStyle::DEFAULT,
+        window_buttons: true,
         sections: Sections::DEFAULT,
         dlc_view: DlcView::DEFAULT,
     };
@@ -319,6 +325,7 @@ impl Appearance {
             interface_scale: other.interface_scale,
             quick_toolbar_controls: other.quick_toolbar_controls,
             tab_style: other.tab_style,
+            window_buttons: other.window_buttons,
             theme: other.theme,
             custom: other.custom,
             ..self
@@ -368,12 +375,14 @@ impl Appearance {
             background_slideshow: flag("backgroundSlideshow", d.background_slideshow),
             home_background: name("homeBackground").and_then(HomeBackground::parse).unwrap_or_default(),
             animated_backgrounds: flag("animatedBackgrounds", d.animated_backgrounds),
+            animated_covers: flag("animatedCovers", d.animated_covers),
             motion: name("motion").and_then(Motion::parse).unwrap_or_default(),
             start_view: name("startView").and_then(StartView::parse).unwrap_or_default(),
             open_with_game: flag("openWithGame", d.open_with_game),
             auto_view: AutoView { on: flag("autoView", d.auto_view.on), width: num("autoViewWidth", d.auto_view.width) },
             quick_toolbar_controls: flag("quickToolbarControls", d.quick_toolbar_controls),
             tab_style: name("tabStyle").and_then(TabStyle::parse).unwrap_or_default(),
+            window_buttons: flag("windowButtons", d.window_buttons),
             sections: Sections::from_names(names("sections"), names("hiddenSections")),
             dlc_view: name("dlcView").and_then(DlcView::parse).unwrap_or_default(),
         }
@@ -413,6 +422,7 @@ impl Appearance {
             "backgroundSlideshow": self.background_slideshow,
             "homeBackground": self.home_background.as_str(),
             "animatedBackgrounds": self.animated_backgrounds,
+            "animatedCovers": self.animated_covers,
             "motion": self.motion.as_str(),
             "startView": self.start_view.as_str(),
             "openWithGame": self.open_with_game,
@@ -420,6 +430,7 @@ impl Appearance {
             "autoViewWidth": self.auto_view.width,
             "quickToolbarControls": self.quick_toolbar_controls,
             "tabStyle": self.tab_style.as_str(),
+            "windowButtons": self.window_buttons,
             "sections": self.sections.order().iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "hiddenSections": self.sections.hidden_names(),
             "dlcView": self.dlc_view.as_str(),
@@ -520,12 +531,14 @@ mod tests {
             background_slideshow: true,
             home_background: HomeBackground::RandomScreenshot,
             animated_backgrounds: true,
+            animated_covers: true,
             motion: Motion::Reduced,
             start_view: StartView::Grid,
             open_with_game: false,
             auto_view: AutoView { on: true, width: 1600. },
             quick_toolbar_controls: true,
-            tab_style: TabStyle::Icons,
+            tab_style: TabStyle::Labels,
+            window_buttons: false,
             sections: Sections::DEFAULT.moved(Section::Related, -10).toggled(Section::Timeline).toggled(Section::Media),
             dlc_view: DlcView::Card,
         };
@@ -535,13 +548,16 @@ mod tests {
         assert_eq!(on_disk["future"], json!([1]));
         assert_eq!(on_disk["interfaceMode"], "solid");
         assert_eq!(on_disk["animatedBackgrounds"], true);
+        assert_eq!(on_disk["animatedCovers"], true);
         const { assert!(!Appearance::DEFAULT.animated_backgrounds, "off unless turned on") };
+        const { assert!(!Appearance::DEFAULT.animated_covers, "off unless turned on") };
         assert_eq!(on_disk["interfaceSolidTint"], "midnight");
         assert_eq!(on_disk["interfaceSolidTintLight"], "frost");
         assert_eq!(on_disk["theme"], "system");
         assert_eq!(on_disk["customPalette"]["accent"], "#010203");
         assert_eq!(on_disk["homeBackground"], "random-screenshot");
-        assert_eq!(on_disk["tabStyle"], "icons");
+        assert_eq!(on_disk["tabStyle"], "labels");
+        assert_eq!(on_disk["windowButtons"], false);
         assert_eq!(on_disk["openWithGame"], false);
         assert_eq!(on_disk["interfaceSolidColour"], "#280a14");
         assert_eq!(on_disk["interfaceSolidColourLight"], Value::Null);
@@ -572,5 +588,6 @@ mod tests {
         assert_eq!(a.sections, Sections::DEFAULT);
         assert_eq!(a.dlc_view, DlcView::Line);
         assert_eq!(a.motion, Motion::Full);
+        assert!(a.window_buttons);
     }
 }

@@ -619,7 +619,7 @@ impl OverlayService {
         }
         let service = cx.entity().downgrade();
         let controllers = self.controllers.clone();
-        let (paths, step) = (self.data_paths.clone(), self.prefs.volume_step);
+        let (paths, prefs) = (self.data_paths.clone(), self.prefs.clone());
         let display = window::Display::current(cx, self.game_pid());
         let scale = display.scale();
         match window::open_panel(cx, display, self.prefs.side, layer, keyboard, move |window, cx| {
@@ -633,7 +633,7 @@ impl OverlayService {
                     false
                 });
             }
-            cx.new(|cx| OverlayPanel::new(service, paths, step, game, controllers, keyboard, scale, window, cx))
+            cx.new(|cx| OverlayPanel::new(service, paths, &prefs, game, controllers, keyboard, scale, window, cx))
         }) {
             Ok(opened) => {
                 self.panel = Some(opened.handle);
@@ -735,9 +735,11 @@ impl OverlayService {
             let outcome = cx.background_spawn(async move { capture.capture_quiet() }).await;
             let notice = match outcome {
                 CaptureOutcome::Saved(_) => Notice::text(Icon::PhotoCamera, tr!("Screenshot saved"), false).sub(title),
-                CaptureOutcome::Skipped(SkipReason::FolderNotConfigured) => {
-                    Notice::text(Icon::PhotoCamera, tr!("Choose a screenshots folder in Settings → Screenshots"), true)
-                }
+                CaptureOutcome::Skipped(SkipReason::FolderNotConfigured) => Notice::text(
+                    Icon::PhotoCamera,
+                    tr!("Choose a screenshots folder in {place}", place = crate::pages::settings::Section::Screenshots.place()),
+                    true,
+                ),
                 CaptureOutcome::Skipped(SkipReason::Busy) => return,
                 CaptureOutcome::Skipped(_) => Notice::text(Icon::PhotoCamera, tr!("No game to capture"), true),
                 CaptureOutcome::Failed(e) => Notice::text(Icon::PhotoCamera, tr!("Screenshot failed"), true).sub(e),

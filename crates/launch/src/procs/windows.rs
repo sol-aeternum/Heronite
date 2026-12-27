@@ -16,6 +16,16 @@ pub fn boot_ticks_now() -> u64 {
     (since_1970 + EPOCH_1601_MS).saturating_sub(1000)
 }
 
+/// How long ago a process with this [`Procs::start_ticks`] started.
+pub fn ticks_age(ticks: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((boot_ticks_now() + 1000).saturating_sub(ticks))
+}
+
+/// The [`Procs::start_ticks`] of a process that started `ago`.
+pub fn ticks_ago(ago: std::time::Duration) -> u64 {
+    boot_ticks_now().saturating_sub(ago.as_millis() as u64)
+}
+
 /// Our processes started at or after `since` (see [`boot_ticks_now`]) whose program
 /// [`program_matches`] `pattern`.
 pub fn processes_matching(pattern: &str, since: u64) -> Vec<u32> {
@@ -67,6 +77,11 @@ impl Procs for SystemProcs {
             || os::snapshot().iter().any(|p| p.name.eq_ignore_ascii_case("steam.exe"))
     }
 
+    fn steam_running_app(&self) -> Option<u32> {
+        use heronite_platform::registry::{dword, Hive};
+        dword(Hive::CurrentUser, r"Software\Valve\Steam", "RunningAppID").filter(|id| *id != 0)
+    }
+
     fn is_alive(&self, pid: u32) -> bool {
         pid > 1 && os::is_alive(pid)
     }
@@ -96,10 +111,6 @@ impl Procs for SystemProcs {
         }
     }
 
-    fn windows_programs(&self, _prefix: &str) -> Vec<String> {
-        Vec::new()
-    }
-
     fn start_ticks(&self, pid: u32) -> Option<u64> {
         os::start_time(pid)
     }
@@ -108,12 +119,24 @@ impl Procs for SystemProcs {
         os::group_alive(pgid)
     }
 
+    fn group_pids(&self, pgid: u32) -> Vec<u32> {
+        os::group_pids(pgid)
+    }
+
+    fn program_path(&self, pid: u32) -> Option<String> {
+        os::exe_path(pid).map(|p| p.to_string_lossy().into_owned())
+    }
+
     fn signal_group(&self, pgid: u32, s: Sig) {
         os::signal_group(pgid, sig(s));
     }
 
     fn pgid(&self, pid: u32) -> Option<u32> {
         os::group_of(pid)
+    }
+
+    fn started_here(&self, pid: u32) -> bool {
+        os::in_tracked_group(pid)
     }
 
     fn boot_id(&self) -> Option<String> {
@@ -130,6 +153,22 @@ impl Procs for SystemProcs {
             .into_iter()
             .filter(|p| p.pid > 4 && p.pid != me)
             .filter(|p| os::exe_path(p.pid).is_some_and(|exe| under_any(&exe, &folders)))
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    fn chosen_pids(&self, target: &Path) -> Vec<u32> {
+        if target.is_dir() {
+            return self.game_pids(None, Some(&target.to_string_lossy()));
+        }
+        let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Vec::new() };
+        let paths = folder_and_real(&target.to_string_lossy());
+        let me = std::process::id();
+        os::snapshot()
+            .into_iter()
+            .filter(|p| p.pid > 4 && p.pid != me && p.name.eq_ignore_ascii_case(&name))
+            // A program that hides its path is told by its name.
+            .filter(|p| os::exe_path(p.pid).is_none_or(|exe| under_any(&exe, &paths)))
             .map(|p| p.pid)
             .collect()
     }
@@ -196,6 +235,28 @@ mod tests {
         assert!(found, "found from the link's folder");
         assert!(from_folder);
         assert!(!packaged);
+    }
+
+    #[test]
+    fn a_program_still_names_its_parent_after_that_one_ended() {
+        let mut parent = std::process::Command::new("cmd")
+            .args(["/C", "start", "/B", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let id = parent.id();
+        let born = SystemProcs.start_ticks(id);
+        parent.wait().unwrap();
+        let parent_alive = SystemProcs.is_alive(id);
+        let mut left: Vec<u32> = SystemProcs.parents().into_iter().filter(|(_, p)| *p == id).map(|(pid, _)| pid).collect();
+        left.retain(|pid| SystemProcs.comm(*pid).is_some_and(|name| name.eq_ignore_ascii_case("ping.exe")));
+        let started: Vec<Option<u64>> = left.iter().map(|pid| SystemProcs.start_ticks(*pid)).collect();
+        for pid in &left {
+            SystemProcs.signal(*pid, Sig::Kill);
+        }
+        assert!(!parent_alive);
+        assert_eq!(left.len(), 1, "ping is found by its parent's id");
+        assert!(born.is_some() && started[0] >= born, "{started:?} after {born:?}");
     }
 
     #[test]

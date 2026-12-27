@@ -5,21 +5,22 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use heronite_data::game_actions::{TrackBy, Tracking};
 use heronite_data::models::SessionsFile;
 use heronite_data::{json_store, DataPaths};
 use heronite_launch::gpu::preference::{FakeRegistry, Preference};
 use heronite_launch::net::FakeNet;
 use heronite_launch::plan::SteamExtras;
 use heronite_launch::plan::{CloudSaves, CompanionPlan, Handoff, PrepSpec};
-use heronite_launch::playtime_watch::SteamWaitConfig;
+use heronite_launch::playtime_watch::{RunningApp, SteamWaitConfig};
 use heronite_launch::prepare::CloudSync;
 use heronite_launch::probe::SystemProbe;
 use heronite_launch::procs::{FakeProcs, Procs, SystemProcs};
 use heronite_launch::runtime::{FakeSpawner, PrepServices};
 use heronite_launch::steam::SteamLocator;
 use heronite_launch::{
-    Command, HandoffConfig, LaunchError, LaunchEvent, LaunchPlan, LaunchRequest, Launcher, LauncherConfig, ProcessPlan, StopSpec,
-    SystemSpawner,
+    AdoptedGame, Command, HandoffConfig, LaunchError, LaunchEvent, LaunchPlan, LaunchRequest, Launcher, LauncherConfig, ProcessPlan,
+    StopSpec, SystemSpawner,
 };
 
 fn fast_cfg() -> LauncherConfig {
@@ -33,6 +34,12 @@ fn fast_cfg() -> LauncherConfig {
             resolve_interval: Duration::from_millis(20),
             delivery_check: Duration::from_millis(50),
             cold_start_grace: Duration::ZERO,
+            handed_on: true,
+            gone: Duration::from_millis(60),
+            pre_launcher: Duration::from_secs(10),
+            helper: Duration::from_millis(200),
+            launcher_wait: Duration::from_secs(10),
+            chosen: Duration::from_secs(2),
         },
         record: true,
         handoff: HandoffConfig {
@@ -40,6 +47,9 @@ fn fast_cfg() -> LauncherConfig {
             wait: Duration::from_millis(400),
             package_wait: Duration::from_secs(2),
             gone: Duration::from_millis(60),
+            reopened: Duration::from_millis(100),
+            store_wait: Duration::from_secs(4),
+            left_look: Duration::from_millis(20),
             ..Default::default()
         },
         focus: Default::default(),
@@ -56,6 +66,17 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with(fast_cfg())
+}
+
+/// A rig where what ran for longer than 200 ms was the game, not a launcher.
+fn rig_soon_played() -> Rig {
+    let mut cfg = fast_cfg();
+    cfg.steam.pre_launcher = Duration::from_millis(200);
+    rig_with(cfg)
+}
+
+fn rig_with(cfg: LauncherConfig) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let paths = DataPaths::at(dir.path().join("heroic"));
     let home = dir.path().join("home");
@@ -68,7 +89,7 @@ fn rig() -> Rig {
     let (tx, rx) = channel();
     let spawner = Arc::new(FakeSpawner::new());
     let procs = Arc::new(FakeProcs::new());
-    let launcher = Launcher::new(paths.clone(), steam, spawner.clone(), procs.clone(), fast_cfg(), tx);
+    let launcher = Launcher::new(paths.clone(), steam, spawner.clone(), procs.clone(), cfg, tx);
     Rig { _dir: dir, paths, launcher, rx, spawner, procs }
 }
 
@@ -176,7 +197,7 @@ fn a_game_another_launcher_hands_to_its_open_window_is_followed() {
     assert!(r.launcher.is_running("lutris_12"), "the game is followed past the wait for it");
     r.procs.exit(900);
     let LaunchEvent::Exited { elapsed, .. } = next(&r.rx) else { panic!() };
-    assert!(elapsed >= Duration::from_millis(600));
+    assert!(elapsed >= Duration::from_millis(450), "without the wait for it: {elapsed:?}");
 
     r.launcher.launch(request("lutris_12", LaunchPlan::Native(plan.clone()))).unwrap();
     assert_eq!(next(&r.rx), LaunchEvent::Launching { app_name: "lutris_12".into() });
@@ -196,6 +217,222 @@ fn a_game_another_launcher_hands_to_its_open_window_is_followed() {
     r.spawner.finish(2, 1);
     assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
     assert!(!r.launcher.is_running("lutris_12"));
+}
+
+/// A program of `folder` that started after the launch.
+fn start_in(r: &Rig, folder: &str, pid: u32, name: &str) {
+    r.procs.start(pid, name, None);
+    r.procs.set_start_ticks(pid, u64::MAX / 2);
+    r.procs.add_game_pid_in(folder, pid);
+}
+
+/// Assassin's Creed Syndicate: its program closes, whatever its exit code, and Ubisoft Connect starts
+/// it again from the same folder some time later.
+#[test]
+fn a_game_its_store_starts_again_is_followed_and_the_wait_is_not_play_time() {
+    let r = rig();
+    let mut plan = process_plan("ACS.exe", &[]);
+    plan.game_folder = Some("/games/AC".into());
+    plan.reopened_by_store = true;
+    r.launcher.launch(request("ac", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    // A mod tool open since before, and another game's program.
+    r.procs.start(800, "ModTool.exe", None);
+    r.procs.add_game_pid_in("/games/AC", 800);
+    start_in(&r, "/games/AC2", 801, "AC2.exe");
+    r.spawner.finish(0, 7);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(r.launcher.is_running("ac"));
+    let (played, _) = r.launcher.played("ac").unwrap();
+    assert!(played < Duration::from_millis(400), "{played:?}");
+    start_in(&r, "/games/AC/bin", 900, "ACS.exe");
+    wait_until("the game", || r.launcher.pid_of("ac") == Some(900));
+    std::thread::sleep(Duration::from_millis(300));
+    r.procs.exit(900);
+    let LaunchEvent::Exited { elapsed, exit, .. } = next(&r.rx) else { panic!() };
+    assert_eq!(exit, None, "the first program's exit code is not the game's");
+    assert!(elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(900), "{elapsed:?}");
+}
+
+/// Whoever starts the game: what it leaves open beside it does not keep the session, nor makes the
+/// next run of the app follow it.
+#[test]
+fn what_a_game_leaves_open_does_not_keep_the_session() {
+    // Another launcher (Lutris) asked for the game leaves its crash reporter in the folder, and a
+    // browser in the prefix.
+    let r = rig();
+    let mut plan = process_plan("lutris", &[]);
+    plan.handoff = Some(Handoff { folder: Some("/games/G".into()), ..Default::default() });
+    let mut wait = process_plan("wineserver", &["--wait"]).command;
+    wait.env.insert("WINEPREFIX".into(), "/pfx".into());
+    plan.wait_after_exit = Some(wait);
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    start_in(&r, "/games/G", 900, "game.exe");
+    start_in(&r, "/games/G", 901, "UnityCrashHandler64.exe");
+    start_in(&r, "/games/G", 903, "GameUpdater.exe");
+    r.procs.start(902, "chrome.exe", None);
+    r.procs.set_prefix_programs(&[(902, "chrome.exe")]);
+    r.spawner.finish(0, 0);
+    wait_until("the game", || r.launcher.pid_of("g") == Some(900));
+    r.procs.exit(900);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+    assert_eq!(r.spawner.spawned().len(), 1, "the prefix is not waited for");
+
+    // Heronite starts the game, which leaves a browser in its group.
+    let r = rig();
+    r.procs.start(40_001, "game.exe", None);
+    r.launcher.launch(request("g", LaunchPlan::Native(process_plan("game.exe", &[])))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 40_001, .. }));
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    r.procs.start(902, "chrome.exe", None);
+    r.procs.set_group(902, 40_001);
+    let saved = fs::read(r.paths.local_library().join("running.json")).unwrap();
+    r.procs.exit(40_001);
+    assert!(matches!(next(&rx), LaunchEvent::Exited { .. }));
+    // The game ended while the app was closed: the hours since are not play time.
+    fs::write(r.paths.local_library().join("running.json"), saved).unwrap();
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0);
+}
+
+/// After the game, only what it started goes on: not the mod editor the user opened from its folder.
+#[test]
+fn a_mod_editor_opened_beside_a_game_does_not_go_on_after_it() {
+    let r = rig_soon_played();
+    let mut plan = process_plan("game.exe", &[]);
+    plan.game_folder = Some("/games/G".into());
+    r.procs.start(40_001, "game.exe", None);
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    for (pid, name, parent) in [(900, "editor.exe", None), (901, "game-dx12.exe", Some(40_001))] {
+        r.procs.start(pid, name, parent);
+        r.procs.add_game_pid_in("/games/G", pid);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    r.procs.exit(40_001);
+    r.spawner.finish(0, 0);
+    wait_until("the game's own process", || r.launcher.pid_of("g") == Some(901));
+    r.procs.exit(901);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+    assert!(r.procs.is_alive(900) && r.procs.signals().is_empty());
+}
+
+/// The same for a game its store started again, which is followed from its folder.
+#[test]
+fn a_mod_editor_opened_beside_a_reopened_game_does_not_go_on_after_it() {
+    let r = rig_soon_played();
+    let mut plan = process_plan("ACS.exe", &[]);
+    plan.game_folder = Some("/games/AC".into());
+    plan.reopened_by_store = true;
+    // Ticks before now, for programs that started a while ago.
+    let ago = |ticks: u64| heronite_launch::procs::boot_ticks_now().saturating_sub(ticks);
+    r.procs.start(40_001, "ACS.exe", None);
+    r.procs.set_start_ticks(40_001, ago(200_000));
+    r.launcher.launch(request("ac", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    r.procs.exit(40_001);
+    r.spawner.finish(0, 7);
+    start_in(&r, "/games/AC", 900, "ACS.exe");
+    wait_until("the game", || r.launcher.pid_of("ac") == Some(900));
+    std::thread::sleep(Duration::from_millis(400));
+    // Open for long when the game ends.
+    r.procs.start(901, "editor.exe", None);
+    r.procs.set_start_ticks(901, ago(100_000));
+    r.procs.add_game_pid_in("/games/AC", 901);
+    r.procs.exit(900);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+    assert!(r.procs.is_alive(901) && r.procs.signals().is_empty());
+}
+
+/// Ubisoft Connect left open in the prefix does not keep a game that a trainer runs with.
+#[test]
+fn a_store_client_left_open_does_not_keep_a_game_with_companions() {
+    let r = rig();
+    let trainer = r._dir.path().join("trainer.exe");
+    fs::write(&trainer, "").unwrap();
+    let trainer = trainer.to_string_lossy().into_owned();
+    let mut plan = process_plan("umu-run", &["game.exe"]);
+    plan.prep.wine = Some(heronite_launch::settings::GameSettings { wine_prefix: "/pfx".into(), ..Default::default() });
+    plan.companions = vec![CompanionPlan {
+        path: trainer.clone(),
+        command: Command { program: trainer, ..Default::default() },
+        delay: Duration::ZERO,
+        ..Default::default()
+    }];
+    r.procs.start(900, "game.exe", None);
+    r.procs.start(901, "upc.exe", None);
+    r.procs.set_program_path(901, r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe");
+    r.procs.set_prefix_programs(&[(900, "game.exe"), (901, "upc.exe")]);
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    wait_until("the trainer", || r.spawner.spawned().len() == 2);
+    r.procs.exit(900);
+    r.spawner.finish(0, 0);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+}
+
+#[test]
+fn a_game_that_just_ends_is_not_waited_for() {
+    // Closed well: a moment for a launcher that asked something else to start the game. Failed: none.
+    for code in [0, 1] {
+        let mut cfg = fast_cfg();
+        if code != 0 {
+            // A failed launch must skip this wait entirely.
+            cfg.handoff.reopened = Duration::from_secs(10);
+        }
+        let wait = if code == 0 { cfg.handoff.reopened } else { Duration::ZERO };
+        let r = rig_with(cfg);
+        let mut plan = process_plan("game.exe", &[]);
+        plan.game_folder = Some("/games/Game".into());
+        r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+        start_in(&r, "/games/Game", 900, "UnityCrashHandler64.exe");
+        let ended = Instant::now();
+        let (played, _) = r.launcher.played("g").unwrap();
+        r.spawner.finish(0, code);
+        let LaunchEvent::Exited { exit, elapsed, .. } = next(&r.rx) else { panic!() };
+        assert_eq!(exit.unwrap().code, Some(code));
+        let after = ended.elapsed();
+        assert!(after >= wait && after < Duration::from_secs(2), "{after:?}");
+        // Time already played before finish includes writing the launch to disk.
+        assert!(elapsed <= played + (after - wait), "{elapsed:?} with {played:?} before exit and {after:?} after");
+    }
+}
+
+#[test]
+fn a_reopened_game_is_followed_after_a_restart_and_stopped_alone() {
+    let r = rig();
+    let mut plan = process_plan("launcher.exe", &[]);
+    plan.game_folder = Some("/games/Game".into());
+    // The fake spawner's first process.
+    r.procs.start(40_001, "launcher.exe", None);
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    let LaunchEvent::Running { pid, .. } = next(&r.rx) else { panic!() };
+    assert_eq!(pid, 40_001);
+    r.spawner.finish(0, 0);
+    start_in(&r, "/games/Game", 900, "game.exe");
+    wait_until("the game", || r.launcher.pid_of("g") == Some(900));
+    let (again, rx) = restarted(&r);
+    if again.adopt(&mut |_| {}) == 0 {
+        panic!("not picked up: {}", running_file(&r.paths));
+    }
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    r.procs.exit(pid);
+    wait_until("the game again", || again.pid_of("g") == Some(900));
+    r.procs.start(950, "other.exe", None);
+    assert!(again.stop("g"));
+    wait_until("the game asked to close", || r.procs.signals().iter().any(|(pid, _)| *pid == 900));
+    assert!(r.procs.signals().iter().all(|(pid, _)| *pid != 950));
 }
 
 #[test]
@@ -262,6 +499,404 @@ fn steam_games_are_found_through_the_log_and_followed_until_exit() {
     assert!(record.unwrap().session_recorded);
     let ts: serde_json::Value = json_store::read_value(&r.paths.timestamps()).unwrap();
     assert!(ts["steam_400"]["firstPlayed"].is_string());
+}
+
+const WITCHER_FOLDER: &str = "home/.steam/steam/steamapps/common/The Witcher 3";
+
+/// Asks for The Witcher 3 on Steam; its log says nothing yet.
+fn install_witcher(r: &Rig) {
+    fs::create_dir_all(r._dir.path().join(WITCHER_FOLDER)).unwrap();
+    let manifest = r._dir.path().join("home/.steam/steam/steamapps/appmanifest_292030.acf");
+    fs::write(manifest, "\"AppState\" { \"installdir\" \"The Witcher 3\" }").unwrap();
+}
+
+fn launch_witcher(r: &Rig) -> std::path::PathBuf {
+    launch_witcher_after(r, "")
+}
+
+/// The same with a log that already says `before`.
+fn launch_witcher_after(r: &Rig, before: &str) -> std::path::PathBuf {
+    let log = write_steam_log(r, before);
+    install_witcher(r);
+    let plan = LaunchPlan::SteamUri { app_id: "292030".into(), uri: "steam://rungameid/292030".into(), extras: Default::default() };
+    r.launcher.launch(request("steam_292030", plan)).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    // Steam writes to its log once it is asked.
+    wait_until("Steam asked", || !r.spawner.uris().is_empty());
+    log
+}
+
+fn steam_names(log: &std::path::Path, pid: u32) {
+    let line = format!("Game process added : AppID 292030 \"x\" ProcID {pid}\n");
+    fs::OpenOptions::new().append(true).open(log).unwrap().write_all(line.as_bytes()).unwrap();
+}
+
+/// witcher3.exe (4400), run by `parent` from the game's folder.
+fn start_witcher(r: &Rig, parent: u32) {
+    r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).join("bin").to_string_lossy(), 4400);
+    r.procs.start(4400, "witcher3.exe", Some(parent));
+}
+
+/// The Witcher 3 on Windows: the program Steam starts (4242) opened a launcher outside the game's
+/// folder (4300) and ended, and the user has been there for a while. Returns when it all started.
+fn in_a_steam_games_own_launcher(r: &Rig) -> Instant {
+    let log = launch_witcher(r);
+    r.procs.start(4242, "REDprelauncher.exe", None);
+    r.procs.start(4300, "REDlauncher.exe", Some(4242));
+    let started = Instant::now();
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    std::thread::sleep(Duration::from_millis(50));
+    r.procs.exit(4242);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(r.launcher.is_running("steam_292030"));
+    started
+}
+
+#[test]
+fn stop_closes_the_launcher_a_steam_game_opened_and_its_time_is_not_play_time() {
+    use heronite_launch::runtime::StopOptions;
+    let r = rig();
+    let started = in_a_steam_games_own_launcher(&r);
+    let (played, _) = r.launcher.played("steam_292030").unwrap();
+    assert!(played + Duration::from_millis(300) < started.elapsed(), "{played:?} so far");
+    // A page the user opened from the launcher stays open.
+    r.procs.start(4310, "chrome.exe", Some(4300));
+    r.procs.start(4311, "chrome.exe", Some(4310));
+    r.launcher.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+    let LaunchEvent::Exited { elapsed, stopped, .. } = next(&r.rx) else { panic!() };
+    assert!(stopped);
+    assert!(elapsed + Duration::from_millis(300) < started.elapsed(), "{elapsed:?}");
+    assert_eq!(r.procs.signals().into_iter().map(|(pid, _)| pid).collect::<Vec<_>>(), [4300]);
+}
+
+#[test]
+fn a_steam_game_started_from_its_own_launcher_is_found_after_a_restart_too() {
+    let r = rig();
+    let started = in_a_steam_games_own_launcher(&r);
+    // Known without a checkpoint: this run of the app may crash.
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4300, .. }));
+    std::thread::sleep(Duration::from_millis(300));
+    let (played, _) = again.played("steam_292030").unwrap();
+    assert!(played + Duration::from_millis(700) < started.elapsed(), "still in the launcher: {played:?}");
+    start_witcher(&r, 4300);
+    wait_until("the game", || again.pid_of("steam_292030") == Some(4400));
+    r.procs.exit(4300);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(again.is_running("steam_292030"));
+    r.procs.exit(4400);
+    let LaunchEvent::Exited { elapsed, .. } = next(&rx) else { panic!() };
+    assert!(elapsed >= Duration::from_millis(400), "the game: {elapsed:?}");
+    assert!(elapsed + Duration::from_millis(700) < started.elapsed(), "without the launcher: {elapsed:?}");
+}
+
+#[test]
+fn a_program_of_steams_that_ended_before_it_was_seen_still_leads_to_the_game() {
+    // It left the launcher open; or that was open before, and only Steam says there is a game to wait for.
+    for launcher_parent in [Some(4242), None] {
+        let r = rig();
+        let log = launch_witcher(&r);
+        r.procs.start(4300, "REDlauncher.exe", launcher_parent);
+        if launcher_parent.is_some() {
+            r.procs.set_start_ticks(4300, u64::MAX / 4);
+        }
+        r.procs.set_steam_running_app(Some(292030));
+        steam_names(&log, 4242);
+        // Longer than a game Steam does not start gets.
+        std::thread::sleep(Duration::from_millis(900));
+        r.procs.set_start_ticks(4400, u64::MAX / 2);
+        start_witcher(&r, 4300);
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+        wait_until("the game", || r.launcher.pid_of("steam_292030") == Some(4400));
+        r.procs.exit(4400);
+        r.procs.set_steam_running_app(None);
+        r.procs.exit(4300);
+        let LaunchEvent::Exited { elapsed, .. } = next(&r.rx) else { panic!() };
+        assert!(elapsed < Duration::from_millis(700), "without the wait: {elapsed:?}");
+    }
+}
+
+#[test]
+fn a_game_already_running_when_its_first_program_ends_is_what_a_restart_follows() {
+    let r = rig();
+    let log = launch_witcher(&r);
+    r.procs.start(4242, "REDprelauncher.exe", None);
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    start_witcher(&r, 4242);
+    r.procs.exit(4242);
+    wait_until("the game", || r.launcher.pid_of("steam_292030") == Some(4400));
+    wait_until("the game written down", || running_file(&r.paths)["sessions"]["steam_292030"]["tracked"]["pids"][0][0] == 4400);
+}
+
+#[test]
+fn a_game_started_from_its_launcher_while_the_app_was_closed_is_followed() {
+    let r = rig();
+    in_a_steam_games_own_launcher(&r);
+    let saved = fs::read(r.paths.local_library().join("running.json")).unwrap();
+    closed(&r, &r.launcher);
+    let waiting = |r: &Rig| {
+        fs::write(r.paths.local_library().join("running.json"), &saved).unwrap();
+        restarted(r)
+    };
+    // It started the game, and closed or stays open.
+    start_witcher(&r, 4300);
+    for launcher_closes in [false, true] {
+        if launcher_closes {
+            r.procs.exit(4300);
+        }
+        let (again, rx) = waiting(&r);
+        assert_eq!(again.adopt(&mut |_| {}), 1);
+        assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4400, .. }));
+        closed(&r, &again);
+    }
+    // The app closed while the first program ran: it did not see the launcher.
+    let mut first: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let tracked = &mut first["sessions"]["steam_292030"]["tracked"];
+    tracked["pids"] = serde_json::json!([[4242, 0]]);
+    tracked["handOn"].as_object_mut().unwrap().retain(|key, _| key != "launcher" && key != "goneMs");
+    fs::write(r.paths.local_library().join("running.json"), first.to_string()).unwrap();
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4400, .. }));
+    closed(&r, &again);
+    // Or it saw the launcher, and the game started long after it stopped waiting for it.
+    let long_ago = |ms: u64| {
+        let mut entry = serde_json::from_slice::<serde_json::Value>(&saved).unwrap();
+        let session = &mut entry["sessions"]["steam_292030"];
+        for at in ["/tracked/handOn/goneMs", "/monoStartMs"] {
+            let value = session.pointer_mut(at).unwrap();
+            *value = (value.as_u64().unwrap() - ms).into();
+        }
+        fs::write(r.paths.local_library().join("running.json"), entry.to_string()).unwrap();
+        restarted(&r)
+    };
+    r.procs.set_start_ticks(4300, 0);
+    r.procs.start(4300, "REDlauncher.exe", None);
+    r.procs.set_start_ticks(4400, heronite_launch::procs::boot_ticks_now());
+    assert_eq!(long_ago(60_000).0.adopt(&mut |_| {}), 0, "the open launcher alone says nothing by now");
+    r.procs.set_start_ticks(4400, 0);
+    r.procs.exit(4300);
+    // After the computer started again nothing of it is left, whatever runs.
+    let mut before = serde_json::from_slice::<serde_json::Value>(&saved).unwrap();
+    before["sessions"]["steam_292030"]["startedAt"] = "2026-10-07T12:00:00.000Z".into();
+    fs::write(r.paths.local_library().join("running.json"), before.to_string()).unwrap();
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0);
+    // Neither runs: only what Steam says keeps it.
+    r.procs.exit(4400);
+    for (says, adopted) in [(None, 0), (Some(292030), 1)] {
+        r.procs.set_steam_running_app(says);
+        let (again, _rx) = waiting(&r);
+        assert_eq!(again.adopt(&mut |_| {}), adopted, "{says:?}");
+        closed(&r, &again);
+    }
+}
+
+/// The app closed before the first program opened the launcher, and Steam no longer names the game.
+#[test]
+fn a_launcher_opened_while_the_app_was_closed_is_found() {
+    let r = rig();
+    let log = launch_witcher(&r);
+    r.procs.start(4242, "REDprelauncher.exe", None);
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    wait_until("the game written down", || running_file(&r.paths)["sessions"].get("steam_292030").is_some());
+    let saved = fs::read(r.paths.local_library().join("running.json")).unwrap();
+    closed(&r, &r.launcher);
+    r.procs.start(4300, "REDlauncher.exe", Some(4242));
+    r.procs.start(4301, "chrome.exe", Some(4242));
+    r.procs.exit(4242);
+    fs::write(r.paths.local_library().join("running.json"), &saved).unwrap();
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4300, .. }));
+    start_witcher(&r, 4300);
+    wait_until("the game", || again.pid_of("steam_292030") == Some(4400));
+    std::thread::sleep(Duration::from_millis(300));
+    // It crashes, and leaves its crash reporter open in its folder.
+    r.procs.start(4500, "CrashReportClient.exe", Some(4400));
+    r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).to_string_lossy(), 4500);
+    r.procs.exit(4400);
+    assert!(matches!(next(&rx), LaunchEvent::Exited { .. }));
+}
+
+/// The app closed right after the game did, while a mod editor of its folder stays open.
+#[test]
+fn a_mod_editor_left_open_after_the_game_is_not_followed_after_a_restart() {
+    let r = rig();
+    in_a_steam_games_own_launcher(&r);
+    start_witcher(&r, 4300);
+    wait_until("the game written down", || running_file(&r.paths)["sessions"]["steam_292030"]["tracked"]["pids"][0][0] == 4400);
+    r.procs.start(4500, "editor.exe", None);
+    r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).to_string_lossy(), 4500);
+    let mut saved = running_file(&r.paths);
+    closed(&r, &r.launcher);
+    r.procs.exit(4400);
+    r.procs.exit(4300);
+    // Played for a minute, and gone for a second.
+    let session = &mut saved["sessions"]["steam_292030"];
+    let now = heronite_launch::procs::monotonic_ms();
+    session["monoStartMs"] = (now - 61_000).into();
+    session["tracked"]["handOn"]["goneMs"] = (now - 1_000).into();
+    fs::write(r.paths.local_library().join("running.json"), saved.to_string()).unwrap();
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0);
+}
+
+/// An old line of Steam's log names a process that ended; its id is another program's now.
+#[test]
+fn a_process_steam_said_ended_is_not_the_game_whatever_has_its_id() {
+    let r = rig();
+    r.procs.start(4242, "backup.exe", None);
+    r.procs.start(4243, "backup-worker.exe", Some(4242));
+    let before = "Game process added : AppID 292030 \"x\" ProcID 4242\nGame process removed: AppID 292030 \"x\" ProcID 4242\n";
+    let log = launch_witcher_after(&r, before);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.launcher.pid_of("steam_292030"), None);
+    r.procs.start(4300, "witcher3.exe", None);
+    steam_names(&log, 4300);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4300, .. }));
+    r.procs.exit(4300);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_ne!(r.launcher.pid_of("steam_292030"), Some(4243));
+}
+
+#[test]
+fn another_program_with_the_id_of_a_games_process_is_never_followed_nor_stopped() {
+    use heronite_launch::runtime::StopOptions;
+    let r = rig();
+    let log = launch_witcher(&r);
+    for pid in [4242, 4243] {
+        r.procs.start(pid, "witcher3.exe", None);
+        r.procs.set_start_ticks(pid, 100);
+        steam_names(&log, pid);
+    }
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    wait_until("both", || running_file(&r.paths)["sessions"]["steam_292030"]["tracked"]["pids"].as_array().is_some_and(|p| p.len() == 2));
+    r.procs.set_start_ticks(4242, 500);
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4243, .. }));
+    std::thread::sleep(Duration::from_millis(100));
+    for launcher in [&r.launcher, &again] {
+        launcher.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+    }
+    assert!(r.procs.signals().iter().all(|(pid, _)| *pid == 4243), "{:?}", r.procs.signals());
+}
+
+/// The same three steps with real programs (copies of Windows' own): the one Steam names is gone at
+/// once, the launcher it leaves open runs from another folder, and the game from its own. Each goes
+/// on when the test says so.
+#[cfg(windows)]
+#[test]
+fn real_programs_of_a_steam_games_own_launcher_are_followed_to_the_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let steam_path = dir.path().join("Steam");
+    // `cmd` reads a `/` in a path as an option.
+    let (game, elsewhere) = (steam_path.join(r"steamapps\common\The Witcher 3"), dir.path().join(r"Local\REDlauncher"));
+    for folder in [game.join("bin"), elsewhere.clone(), steam_path.join("logs")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(steam_path.join("steamapps/appmanifest_292030.acf"), "\"AppState\" { \"installdir\" \"The Witcher 3\" }").unwrap();
+    let log = steam_path.join("logs/console_log.txt");
+    fs::write(&log, "").unwrap();
+    let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+    let (prelauncher, launcher_exe, game_exe) =
+        (game.join("REDprelauncher.exe"), elsewhere.join("REDlauncher.exe"), game.join(r"bin\witcher3.exe"));
+    for exe in [&prelauncher, &launcher_exe, &game_exe] {
+        fs::copy(&cmd, exe).unwrap();
+    }
+    // Each waits for a file of its own, for a minute at most.
+    let go = |name: &str| dir.path().join(name);
+    let wait =
+        |file: &std::path::Path| format!("@for /L %%i in (1,1,60) do @if not exist \"{}\" ping -n 2 127.0.0.1 >nul\r\n", file.display());
+    let script = |path: std::path::PathBuf, text: String| {
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let play = script(game.join(r"bin\play.bat"), wait(&go("quit")));
+    let run_game = format!("@\"{}\" /C \"{}\"\r\n", game_exe.display(), play.display());
+    let launcher_bat = script(elsewhere.join("launcher.bat"), wait(&go("play")) + &run_game + &wait(&go("close")));
+    let open = format!("@start \"\" /B \"{}\" /C \"{}\"\r\n", launcher_exe.display(), launcher_bat.display());
+    let open = script(game.join("open.bat"), open + &wait(&go("opened")));
+
+    let locator =
+        SteamLocator { home: dir.path().into(), steam_path: steam_path.clone(), system_roots: vec![], platform_roots: vec![steam_path] };
+    let (tx, rx) = channel();
+    let cfg = SteamWaitConfig { gone: Duration::from_secs(2), helper: Duration::from_secs(1), ..Default::default() };
+    let cfg = LauncherConfig { steam: cfg, min_session_seconds: 0, ..Default::default() };
+    let paths = DataPaths::at(dir.path().join("data"));
+    let launcher = Launcher::new(paths, locator, Arc::new(FakeSpawner::new()), Arc::new(SystemProcs), cfg, tx);
+    let plan = LaunchPlan::SteamUri { app_id: "292030".into(), uri: "steam://rungameid/292030".into(), extras: Default::default() };
+    launcher.launch(request("steam_292030", plan)).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+
+    let comm = |pid: u32| SystemProcs.comm(pid).unwrap_or_default().to_lowercase();
+    let runs = |name: &str| SystemProcs.prefix_programs("", None).iter().any(|p| p.name == name);
+    let long = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut first = std::process::Command::new(&prelauncher).arg("/C").arg(&open).stdin(std::process::Stdio::null()).spawn().unwrap();
+    steam_names(&log, first.id());
+    let LaunchEvent::Running { pid, .. } = next_within(&rx, Duration::from_secs(30)) else { panic!() };
+    assert_eq!(pid, first.id());
+    long("the launcher", &|| runs("redlauncher.exe"));
+    fs::write(go("opened"), "").unwrap();
+    first.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(launcher.is_running("steam_292030"), "the user is in the launcher");
+    let (before, _) = launcher.played("steam_292030").unwrap();
+
+    fs::write(go("play"), "").unwrap();
+    long("the game", &|| launcher.pid_of("steam_292030").is_some_and(|pid| comm(pid) == "witcher3.exe"));
+    let (at_game, _) = launcher.played("steam_292030").unwrap();
+    assert!(at_game < before + Duration::from_secs(3), "the launcher's time is not play time: {before:?}, {at_game:?}");
+    let playing = Instant::now();
+    std::thread::sleep(Duration::from_secs(4));
+    fs::write(go("quit"), "").unwrap();
+    // The launcher is still open.
+    let LaunchEvent::Exited { elapsed, .. } = next_within(&rx, Duration::from_secs(30)) else { panic!() };
+    assert!(runs("redlauncher.exe") && !runs("witcher3.exe"));
+    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+    assert!(elapsed <= at_game + playing.elapsed(), "{elapsed:?} of {at_game:?} and {:?}", playing.elapsed());
+    fs::write(go("close"), "").unwrap();
+}
+
+/// Asked to close Steam after the game, Heronite does not while Steam says a game runs (Windows,
+/// where no `reaper` shows it).
+#[test]
+fn steam_stays_open_after_the_game_while_it_says_another_one_runs() {
+    for (running, closed) in [(None, true), (Some(620), false)] {
+        let r = rig();
+        let log = write_steam_log(&r, "");
+        let closes = serde_json::json!({ "defaultSettings": { heronite_launch::steam::KEY_CLOSE_AFTER_GAME: true } });
+        fs::create_dir_all(r.paths.global_config().parent().unwrap()).unwrap();
+        fs::write(r.paths.global_config(), closes.to_string()).unwrap();
+        let plan = LaunchPlan::SteamUri { app_id: "400".into(), uri: "steam://rungameid/400".into(), extras: Default::default() };
+        r.launcher.launch(request("steam_400", plan)).unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+        r.procs.start(4242, "game.exe", None);
+        fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"Game process added : AppID 400 \"x\" ProcID 4242\n").unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+        // Steam opened with the launch: it runs from here.
+        r.procs.start(77, if cfg!(windows) { "steam.exe" } else { "steam" }, None);
+        fs::write(r._dir.path().join("home/.steam/steam.pid"), "77").unwrap();
+        r.procs.set_steam_running_app(running);
+        r.procs.exit(4242);
+        assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+        let asked = || r.spawner.uris().iter().any(|u| u == "steam://exit");
+        if closed {
+            wait_until("Steam asked to close", asked);
+        } else {
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!asked(), "Steam runs {running:?}");
+        }
+    }
 }
 
 /// A Flatpak Steam's log names the game by its pid in the sandbox, and Flatpak's portal starts the
@@ -391,7 +1026,10 @@ fn steam_extras_run_around_the_game_steam_starts() {
         SteamLocator { home: home.clone(), steam_path: steam_path.clone(), system_roots: vec![], platform_roots: vec![steam_path.clone()] };
     let (tx, rx) = channel();
     let (spawner, procs) = (Arc::new(FakeSpawner::new()), Arc::new(FakeProcs::new()));
-    let launcher = Launcher::new(paths.clone(), steam, spawner.clone(), procs.clone(), fast_cfg(), tx);
+    // As on Linux, where nothing is waited for once the game is gone.
+    let mut cfg = fast_cfg();
+    cfg.steam.handed_on = false;
+    let launcher = Launcher::new(paths.clone(), steam, spawner.clone(), procs.clone(), cfg, tx);
     let r = Rig { _dir: dir, paths, launcher, rx, spawner, procs };
     let log = write_steam_log(&r, "");
     let file = |name: &str| {
@@ -409,6 +1047,7 @@ fn steam_extras_run_around_the_game_steam_starts() {
             delay: Duration::ZERO,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let plan = LaunchPlan::SteamUri { app_id: "400".into(), uri: "steam://rungameid/400".into(), extras };
     r.launcher.launch(request("steam_400", plan)).unwrap();
@@ -429,9 +1068,17 @@ fn steam_extras_run_around_the_game_steam_starts() {
     wait_until("script after", || r.spawner.spawned().len() == 3);
     assert!(r.spawner.handle(1).unwrap().lock().unwrap().terminated, "the trainer closed with the game");
     assert_eq!(r.spawner.spawned()[2].program, after);
+    // Played again from Steam meanwhile: this session does not take it in, the next one can.
+    r.procs.start(7778, "reaper", None);
+    let app = RunningApp { app_id: "400".into(), pids: [7778].into(), ..Default::default() };
+    let follow = || r.launcher.follow_outside(&outside("steam_400"), &app, &Tracking::default(), &mut |_| {});
+    assert!(!follow());
     r.spawner.finish(2, 0);
     let LaunchEvent::Exited { record, .. } = next(&r.rx) else { panic!() };
     assert!(record.unwrap().session_recorded);
+    wait_until("the session over", || !r.launcher.is_running("steam_400"));
+    assert!(follow());
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 7778, .. }));
 }
 
 #[test]
@@ -539,6 +1186,623 @@ fn real_stop_kills_the_whole_tree() {
     assert!(matches!(next(&rx), LaunchEvent::Exited { .. }));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     wait_until("both dead", || !procs.is_alive(pid) && !procs.is_alive(grandchild));
+}
+
+fn outside(app_name: &str) -> AdoptedGame {
+    AdoptedGame { app_name: app_name.into(), runner: "steam".into(), title: "Portal".into(), outside: true }
+}
+
+/// A game the user started from Steam: its session is one like the others, with where it came from, and
+/// goes on after the app starts again.
+#[test]
+fn a_steam_game_started_outside_has_a_session_from_when_it_was_seen() {
+    let r = rig();
+    fs::create_dir_all(r.paths.timestamps().parent().unwrap()).unwrap();
+    fs::write(r.paths.timestamps(), r#"{"steam_400": {"firstPlayed": "", "lastPlayed": "", "totalPlayed": 90}}"#).unwrap();
+    r.procs.start(500, "hl2.exe", None);
+    let mut told = Vec::new();
+    let app = RunningApp { app_id: "400".into(), pids: [500].into(), ..Default::default() };
+    let mut follow =
+        |launcher: &Launcher| launcher.follow_outside(&outside("steam_400"), &app, &Tracking::default(), &mut |g| told.push(g.clone()));
+    assert!(follow(&r.launcher));
+    assert_eq!(next(&r.rx), LaunchEvent::Running { app_name: "steam_400".into(), pid: 500 });
+    assert!(follow(&r.launcher));
+    assert!(r.rx.recv_timeout(Duration::from_millis(100)).is_err(), "followed already");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.launcher.checkpoint_all(), 1);
+
+    let saved = fs::read(r.paths.local_library().join("running.json")).unwrap();
+    count_outside(&r, true);
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |g| assert!(g.outside)), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 500, .. }));
+    r.procs.exit(500);
+    let LaunchEvent::Exited { elapsed, stopped, .. } = next(&rx) else { panic!() };
+    assert!(!stopped && elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    let file: SessionsFile = json_store::read(&r.paths.sessions()).unwrap();
+    let sessions = &file.sessions["steam_400"];
+    assert_eq!(sessions.iter().map(|s| s.source.as_str()).collect::<Vec<_>>(), ["outside"], "one session, not two");
+    let total = json_store::read_value(&r.paths.timestamps()).unwrap();
+    assert_eq!(total["steam_400"]["totalPlayed"], 90, "less than a minute more");
+    assert_eq!(told, [outside("steam_400")]);
+
+    // Turned off while the app was closed: it is not followed again.
+    r.procs.start(500, "hl2.exe", None);
+    fs::write(r.paths.local_library().join("running.json"), saved).unwrap();
+    count_outside(&r, false);
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0);
+}
+
+fn count_outside(r: &Rig, on: bool) {
+    let settings = serde_json::json!({ "defaultSettings": { heronite_launch::KEY_OUTSIDE_GAMES: on } });
+    fs::write(r.paths.global_config(), settings.to_string()).unwrap();
+}
+
+/// The Witcher 3 started from Steam on Windows: what Steam started opened the launcher and ended before
+/// it was looked at.
+#[test]
+fn a_game_started_outside_is_followed_from_its_own_launcher() {
+    let r = rig();
+    install_witcher(&r);
+    let app = RunningApp { app_id: "292030".into(), ended: [4242].into(), since: 100, ..Default::default() };
+    let follow = || r.launcher.follow_outside(&outside("steam_292030"), &app, &Tracking::default(), &mut |_| {});
+    // Of the game's folder and open since before it: 4242 was running when it was seen, and is not now.
+    open_mod_tool(&r, 50);
+    let seen = RunningApp { app_id: "292030".into(), pids: [4242].into(), since: 100, named: 100, ..Default::default() };
+    let follow_seen = || r.launcher.follow_outside(&outside("steam_292030"), &seen, &Tracking::default(), &mut |_| {});
+    assert!(!follow() && !follow_seen(), "nothing of it runs yet");
+    assert!(!r.launcher.is_running("steam_292030"));
+    r.procs.start(4300, "REDlauncher.exe", Some(4242));
+    r.procs.set_start_ticks(4300, 200);
+    assert!(follow_seen());
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4300, .. }));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.launcher.played("steam_292030").unwrap().0 < Duration::from_millis(200), "the launcher is not play time");
+    assert!(!follow() && !follow_seen(), "the session may end before another launch of the game shows up");
+    r.procs.set_start_ticks(4400, 300);
+    start_witcher(&r, 4300);
+    wait_until("the game", || r.launcher.pid_of("steam_292030") == Some(4400));
+    wait_until("the launch taken in", follow);
+    r.procs.exit(4400);
+    r.procs.exit(4300);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+}
+
+/// Windows would close it at once, with what the user has open. On Linux all that Steam's own process
+/// holds has to close, or the game goes on for Steam.
+#[test]
+fn stop_leaves_a_browser_the_game_opened_alone_where_steam_does_not_wait_for_it() {
+    use heronite_launch::runtime::StopOptions;
+    for (handed_on, closed) in [(true, vec![4242]), (false, vec![4242, 4300, 4301])] {
+        let mut cfg = fast_cfg();
+        cfg.steam.handed_on = handed_on;
+        let r = rig_with(cfg);
+        let log = launch_witcher(&r);
+        r.procs.start(4242, "witcher3.exe", None);
+        steam_names(&log, 4242);
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+        // One that Steam names, and one that it does not.
+        r.procs.start(4300, "chrome.exe", None);
+        r.procs.start(4301, "msedge.exe", Some(4242));
+        steam_names(&log, 4300);
+        std::thread::sleep(Duration::from_millis(100));
+        r.launcher.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+        assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+        let signals: std::collections::BTreeSet<u32> = r.procs.signals().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(signals.into_iter().collect::<Vec<_>>(), closed);
+    }
+}
+
+/// "Back to game" looks for its window from the session's process.
+#[test]
+fn a_browser_the_launcher_left_beside_the_game_is_not_the_process_of_the_session() {
+    let r = rig();
+    let log = launch_witcher(&r);
+    r.procs.start(4242, "launcher.exe", None);
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    r.procs.start(5200, "chrome.exe", Some(4242));
+    r.procs.start(7200, "witcher3.exe", Some(4242));
+    steam_names(&log, 5200);
+    steam_names(&log, 7200);
+    std::thread::sleep(Duration::from_millis(100));
+    r.procs.exit(4242);
+    wait_until("the game", || r.launcher.pid_of("steam_292030") == Some(7200));
+}
+
+/// Its id is the lowest: the app follows the game again, or saw both of them at once.
+#[test]
+fn stop_leaves_a_browser_or_store_client_open_that_was_there_from_the_first_look() {
+    use heronite_launch::runtime::StopOptions;
+    for restarts in [false, true] {
+        let r = rig();
+        let log = launch_witcher(&r);
+        r.procs.start(3100, if restarts { "chrome.exe" } else { "upc.exe" }, None);
+        if !restarts {
+            r.procs.set_program_path(3100, r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe");
+        }
+        r.procs.start(6000, "witcher3.exe", None);
+        let line = |pid: u32| format!("Game process added : AppID 292030 \"x\" ProcID {pid}\n");
+        fs::OpenOptions::new().append(true).open(&log).unwrap().write_all((line(3100) + &line(6000)).as_bytes()).unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+        std::thread::sleep(Duration::from_millis(100));
+        let stop = |app: &Launcher, rx: &Receiver<LaunchEvent>| {
+            app.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+            assert!(matches!(next(rx), LaunchEvent::Exited { .. }));
+        };
+        if restarts {
+            r.launcher.checkpoint_all();
+            let file = r.paths.local_library().join("running.json");
+            let left = fs::read(&file).unwrap();
+            closed(&r, &r.launcher);
+            fs::write(&file, left).unwrap();
+            let (again, rx) = restarted(&r);
+            assert_eq!(again.adopt(&mut |_| {}), 1);
+            assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+            std::thread::sleep(Duration::from_millis(100));
+            stop(&again, &rx);
+        } else {
+            stop(&r.launcher, &r.rx);
+        }
+        assert_eq!(r.procs.signals().into_iter().map(|(pid, _)| pid).collect::<Vec<_>>(), [6000]);
+    }
+}
+
+/// The launcher closed, and only a browser it opened is left of what Steam named.
+#[test]
+fn stop_leaves_a_browser_open_while_the_chosen_program_is_waited_for_and_closes_that_one_whatever_its_name() {
+    use heronite_launch::runtime::StopOptions;
+    for chosen_runs in [false, true] {
+        let mut cfg = fast_cfg();
+        cfg.steam.chosen = Duration::from_secs(30);
+        let r = rig_with(cfg);
+        let log = write_steam_log(&r, "");
+        let extras = SteamExtras { tracking: chosen("/games/zen/zen.exe"), ..Default::default() };
+        let plan = LaunchPlan::SteamUri { app_id: "292030".into(), uri: "steam://rungameid/292030".into(), extras };
+        r.launcher.launch(request("steam_292030", plan)).unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+        wait_until("Steam asked", || !r.spawner.uris().is_empty());
+        r.procs.start(4242, "launcher.exe", None);
+        steam_names(&log, 4242);
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+        r.procs.start(4300, "chrome.exe", None);
+        steam_names(&log, 4300);
+        std::thread::sleep(Duration::from_millis(100));
+        r.procs.exit(4242);
+        if chosen_runs {
+            start_at(&r, 4400, "/games/zen/zen.exe");
+            wait_until("the chosen program", || r.launcher.pid_of("steam_292030") == Some(4400));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        r.launcher.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+        assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+        let signals: Vec<u32> = r.procs.signals().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(signals, if chosen_runs { vec![4400] } else { Vec::new() });
+    }
+}
+
+/// ScriptMerger.exe (3000), run from the game's folder by the user.
+fn open_mod_tool(r: &Rig, ticks: u64) {
+    r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).to_string_lossy(), 3000);
+    r.procs.start(3000, "ScriptMerger.exe", None);
+    r.procs.set_start_ticks(3000, ticks);
+}
+
+/// All of what Steam named ended before it was looked at, so when it started is only roughly known.
+#[test]
+fn a_program_opened_about_when_a_missed_launch_began_is_only_the_game_when_that_started_it() {
+    use heronite_launch::runtime::StopOptions;
+    for (pid, name) in [(4300, "REDlauncher.exe"), (4400, "witcher3.exe")] {
+        let r = rig();
+        install_witcher(&r);
+        open_mod_tool(&r, 145);
+        let app = RunningApp { app_id: "292030".into(), ended: [4242].into(), since: 100, named: 150, ..Default::default() };
+        let follow = |tracking: &Tracking| r.launcher.follow_outside(&outside("steam_292030"), &app, tracking, &mut |_| {});
+        assert!(!follow(&Tracking::default()));
+        let only_started = Tracking { by: TrackBy::Started, ..Default::default() };
+        assert!(follow(&only_started) && !r.launcher.is_running("steam_292030"), "the program that is the game is over");
+        r.procs.start(pid, name, Some(4242));
+        r.procs.set_start_ticks(pid, 140);
+        if name == "witcher3.exe" {
+            r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).to_string_lossy(), pid);
+        }
+        assert!(follow(&Tracking::default()));
+        assert_eq!(next(&r.rx), LaunchEvent::Running { app_name: "steam_292030".into(), pid });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.launcher.pid_of("steam_292030"), Some(pid));
+        // Closed by the user, or soon by itself: the mod tool is not what it became.
+        let stopped = name == "REDlauncher.exe";
+        if stopped {
+            r.launcher.stop_with("steam_292030", StopOptions { kill_steam_processes: true });
+        } else {
+            r.procs.exit(pid);
+        }
+        assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+        let signals: Vec<u32> = r.procs.signals().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(signals, if stopped { vec![pid] } else { Vec::new() });
+    }
+}
+
+/// Played, closed and started again from Steam at once: its launcher is open when the app closes.
+#[test]
+fn a_second_launch_in_a_session_goes_on_after_a_restart_without_what_was_opened_before_it() {
+    let mut cfg = fast_cfg();
+    cfg.steam.pre_launcher = Duration::from_millis(100);
+    cfg.steam.gone = Duration::from_secs(2);
+    let r = rig_with(cfg);
+    let log = launch_witcher(&r);
+    let start = |pid: u32, name: &str, parent: Option<u32>, ticks: u64| {
+        r.procs.start(pid, name, parent);
+        r.procs.set_start_ticks(pid, ticks);
+    };
+    start(4242, "witcher3.exe", None, 100);
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    open_mod_tool(&r, 150);
+    std::thread::sleep(Duration::from_millis(300));
+    r.procs.exit(4242);
+    start(4500, "REDprelauncher.exe", None, 200);
+    start(4501, "REDlauncher.exe", Some(4500), 210);
+    steam_names(&log, 4500);
+    let saved = |what: &str| running_file(&r.paths)["sessions"]["steam_292030"]["tracked"]["handOn"][what].clone();
+    wait_until("the second launch", || saved("since") == 200);
+    r.procs.exit(4500);
+    wait_until("its launcher", || saved("launcher") == serde_json::json!([[4501, 210]]));
+    let file = r.paths.local_library().join("running.json");
+    let left = fs::read(&file).unwrap();
+    closed(&r, &r.launcher);
+    fs::write(&file, left).unwrap();
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { pid: 4501, .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(again.pid_of("steam_292030"), Some(4501));
+    start(4400, "witcher3.exe", Some(4501), 220);
+    r.procs.add_game_pid_in(&r._dir.path().join(WITCHER_FOLDER).to_string_lossy(), 4400);
+    wait_until("the game", || again.pid_of("steam_292030") == Some(4400));
+}
+
+/// On Linux too: Steam's process lasts until the launcher closes, long after the program that is the game.
+#[test]
+fn a_session_that_waits_for_the_chosen_program_takes_in_the_launch_it_waits_in() {
+    let mut cfg = fast_cfg();
+    cfg.steam.handed_on = false;
+    let r = rig_with(cfg);
+    let log = write_steam_log(&r, "");
+    let extras = SteamExtras { tracking: chosen("/games/w3/witcher3.exe"), ..Default::default() };
+    let plan = LaunchPlan::SteamUri { app_id: "292030".into(), uri: "steam://rungameid/292030".into(), extras };
+    r.launcher.launch(request("steam_292030", plan)).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    wait_until("Steam asked", || !r.spawner.uris().is_empty());
+    r.procs.start(4242, "reaper", None);
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    std::thread::sleep(Duration::from_millis(100));
+    let takes_in = |pid: u32| r.launcher.takes_in(&RunningApp { app_id: "292030".into(), pids: [pid].into(), ..Default::default() });
+    assert_eq!((takes_in(4242), takes_in(4243)), (Some(true), Some(false)));
+    start_at(&r, 4400, "/games/w3/witcher3.exe");
+    wait_until("the game", || r.launcher.pid_of("steam_292030") == Some(4400));
+    r.procs.exit(4400);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }));
+}
+
+#[test]
+fn a_steam_game_heronite_started_is_not_followed_a_second_time() {
+    let r = rig();
+    let log = launch_witcher(&r);
+    r.procs.start(4242, "witcher3.exe", None);
+    let app = RunningApp { app_id: "292030".into(), pids: [4242].into(), ..Default::default() };
+    // Before Heronite itself saw it run, and under another entry of the same Steam copy.
+    for app_name in ["steam_292030", "gog_1207664663"] {
+        assert!(r.launcher.follow_outside(&outside(app_name), &app, &Tracking::default(), &mut |_| panic!()));
+    }
+    steam_names(&log, 4242);
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { pid: 4242, .. }));
+    assert_eq!(r.launcher.running_apps(), ["steam_292030"]);
+}
+
+fn chosen(target: &str) -> Tracking {
+    Tracking { by: TrackBy::Chosen, target: target.into() }
+}
+
+/// A process running from `path`, wherever it came from.
+fn start_at(r: &Rig, pid: u32, path: &str) {
+    r.procs.start(pid, path.rsplit('/').next().unwrap(), None);
+    r.procs.set_program_path(pid, path);
+}
+
+#[test]
+fn the_program_the_user_chose_is_the_session_whatever_the_launcher_does() {
+    for launcher_closes in [false, true] {
+        let r = rig();
+        let mut plan = process_plan("launcher.exe", &[]);
+        plan.game_folder = Some("/games/G".into());
+        plan.tracking = chosen("/elsewhere/game.exe");
+        plan.wait_after_exit = Some(process_plan("wineserver", &["--wait"]).command);
+        r.procs.start(40_001, "launcher.exe", None);
+        r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+        assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+        assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+        // Of the game's folder, but not the program chosen.
+        start_in(&r, "/games/G", 890, "tool.exe");
+        if launcher_closes {
+            r.procs.exit(40_001);
+            r.spawner.finish(0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let (played, _) = r.launcher.played("g").unwrap();
+        assert_eq!(played, Duration::ZERO, "waiting is not play time");
+        start_at(&r, 900, "/elsewhere/game.exe");
+        wait_until("the game", || r.launcher.pid_of("g") == Some(900));
+        std::thread::sleep(Duration::from_millis(300));
+        r.procs.exit(900);
+        let LaunchEvent::Exited { elapsed, stopped, .. } = next(&r.rx) else { panic!() };
+        assert!(!stopped && elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(700), "{elapsed:?}");
+        let launcher = r.spawner.handle(0).unwrap();
+        assert!(!launcher.lock().unwrap().terminated, "the launcher is left alone");
+        assert!(r.procs.signals().is_empty());
+    }
+}
+
+#[test]
+fn a_chosen_program_that_never_runs_ends_the_session_and_says_so() {
+    let r = rig();
+    let mut plan = process_plan("launcher.exe", &[]);
+    plan.tracking = chosen("/games/G/gone.exe");
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    r.spawner.finish(0, 0);
+    assert!(matches!(next(&r.rx), LaunchEvent::Status { warning: true, .. }));
+    let LaunchEvent::Exited { elapsed, .. } = next(&r.rx) else { panic!() };
+    assert_eq!(elapsed, Duration::ZERO);
+}
+
+#[test]
+fn a_chosen_program_is_followed_after_a_restart_and_stopped_wherever_it_runs() {
+    let r = rig();
+    r.procs.start(40_001, "launcher.exe", None);
+    let mut plan = process_plan("launcher.exe", &[]);
+    plan.tracking = chosen("/elsewhere");
+    let trainer = "/elsewhere/Trainer.exe".to_string();
+    // Not due before the test ends.
+    plan.companions = vec![CompanionPlan { path: trainer, delay: Duration::from_secs(60), ..Default::default() }];
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    // The launcher is open for a while: the next run of the app does not count it either.
+    let session = &running_file(&r.paths)["sessions"]["g"];
+    assert_eq!(session["tracked"]["goneMs"], session["monoStartMs"]);
+    std::thread::sleep(Duration::from_millis(400));
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    let (played, _) = again.played("g").unwrap();
+    assert!(played < Duration::from_millis(300), "{played:?}");
+    start_at(&r, 900, "/elsewhere/bin/game.exe");
+    start_at(&r, 901, "/elsewhere/bin/UnityCrashHandler64.exe");
+    start_at(&r, 902, "/elsewhere/Trainer.exe");
+    wait_until("the game", || r.launcher.pid_of("g") == Some(900));
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    // The launcher closing says nothing: the game goes on.
+    r.procs.exit(40_001);
+    wait_until("the game again", || again.pid_of("g") == Some(900));
+    assert!(again.stop("g"));
+    wait_until("the game asked to close", || r.procs.signals().iter().any(|(pid, _)| *pid == 900));
+    assert!(r.procs.signals().iter().all(|(pid, _)| *pid != 901 && *pid != 902));
+    r.procs.exit(900);
+    assert!(matches!(next(&rx), LaunchEvent::Exited { stopped: true, .. }));
+}
+
+/// The game was played and closed while the app was closed; its launcher, still open hours later, does
+/// not bring the session back.
+#[test]
+fn a_launcher_left_open_does_not_bring_back_the_program_the_user_chose() {
+    let r = rig();
+    r.procs.start(40_001, "launcher.exe", None);
+    let mut plan = process_plan("launcher.exe", &[]);
+    plan.tracking = chosen("/elsewhere/game.exe");
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    start_at(&r, 900, "/elsewhere/game.exe");
+    wait_until("the game written down", || running_file(&r.paths)["sessions"]["g"]["tracked"]["found"][0][0] == 900);
+    r.procs.exit(900);
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0);
+}
+
+/// Lutris hands the game to its open window and ends: that was the program Heronite started.
+#[test]
+fn only_the_program_started_is_not_what_it_hands_the_game_to() {
+    let r = rig();
+    let mut plan = process_plan("lutris", &[]);
+    plan.handoff = Some(Handoff { folder: Some("/games/G".into()), exit_ignored: true, ..Default::default() });
+    plan.tracking = Tracking { by: TrackBy::Started, target: String::new() };
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    start_in(&r, "/games/G", 900, "game.exe");
+    r.spawner.finish(0, 0);
+    assert!(matches!(next(&r.rx), LaunchEvent::Exited { .. }), "nothing is waited for, nor missed");
+}
+
+#[test]
+fn only_the_program_started_is_followed_after_a_restart_too() {
+    let r = rig();
+    r.procs.start(40_001, "game.exe", None);
+    let mut plan = process_plan("game.exe", &[]);
+    plan.tracking = Tracking { by: TrackBy::Started, target: String::new() };
+    plan.wait_after_exit = Some(process_plan("wineserver", &["--wait"]).command);
+    r.launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&r.rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&r.rx), LaunchEvent::Running { .. }));
+    r.procs.start(900, "launcher.exe", None);
+    r.procs.set_group(900, 40_001);
+    let (again, rx) = restarted(&r);
+    assert_eq!(again.adopt(&mut |_| {}), 1);
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    r.procs.exit(40_001);
+    assert!(matches!(next(&rx), LaunchEvent::Exited { .. }));
+    assert_eq!(restarted(&r).0.adopt(&mut |_| {}), 0, "what it left open is not the game");
+}
+
+/// "Only the program Heronite starts": what it leaves running, of its own folder or not, is not waited
+/// for.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_program_alone_is_the_session_when_the_user_says_so() {
+    let (dir, _paths, launcher, rx) = real_rig();
+    let (left, pipe) = waiting_program(dir.path(), "left-open");
+    let start = format!("'{}' -c 'read x < {}' & sleep 0.3", left.display(), pipe.display());
+    let mut plan = process_plan("sh", &["-c", &start]);
+    plan.game_folder = Some(dir.path().display().to_string());
+    plan.tracking = Tracking { by: TrackBy::Started, target: String::new() };
+    launcher.launch(request("g", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    let LaunchEvent::Exited { elapsed, exit, .. } = next(&rx) else { panic!() };
+    assert!(elapsed >= Duration::from_millis(300) && exit.unwrap().code == Some(0), "{elapsed:?}");
+    fs::write(&pipe, "\n").unwrap();
+}
+
+/// A program and a script chosen by their paths are found among the real processes; a folder too.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_chosen_programs_are_found_by_their_path() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (program, pipe) = waiting_program(dir.path(), "game");
+    let read = format!("read x < '{}'", pipe.display());
+    let script = dir.path().join("start.sh");
+    fs::write(&script, format!("#!/bin/sh\n{read}\n")).unwrap();
+    // As Wine names a Windows program: drive Z is the root.
+    let windows = dir.path().join("Game.exe");
+    let as_wine = format!("Z:{}", windows.display().to_string().replace('/', "\\"));
+    let mut commands = [std::process::Command::new(&program), std::process::Command::new("/bin/sh"), std::process::Command::new("/bin/sh")];
+    commands[0].args(["-c", &read]);
+    commands[1].arg(&script);
+    commands[2].arg0(&as_wine).args(["-c", &read]);
+    let mut children: Vec<_> = commands.iter_mut().map(|c| c.spawn().unwrap()).collect();
+    for (child, target) in children.iter().zip([&program, &script, &windows]) {
+        wait_until(&target.display().to_string(), || SystemProcs.chosen_pids(target) == [child.id()]);
+    }
+    assert!(SystemProcs.chosen_pids(&dir.path().join("other/Game.exe")).is_empty(), "another game's program of the same name");
+    // An editor with the script open.
+    let mut editor = std::process::Command::new("/bin/sh").arg0("vim").arg(&script).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(SystemProcs.chosen_pids(&script), [children[1].id()]);
+    editor.kill().unwrap();
+    editor.wait().unwrap();
+    for child in &mut children {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+/// A copy of the shell called `name`, which waits until the test writes to a pipe.
+#[cfg(target_os = "linux")]
+fn waiting_program(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (program, pipe) = (dir.join(name), dir.join(format!("{name}.pipe")));
+    fs::copy("/bin/sh", &program).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    (program, pipe)
+}
+
+/// Hookshot: its launcher starts the game from another folder, in a session of its own, and closes.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_game_a_launcher_starts_apart_and_leaves_is_followed() {
+    let (dir, _paths, launcher, rx) = real_rig();
+    let (game, pipe) = waiting_program(dir.path(), "hookshot");
+    let start = format!("setsid '{}' -c 'read x < {}' & exit 3", game.display(), pipe.display());
+    launcher.launch(request("zelda", LaunchPlan::Native(process_plan("sh", &["-c", &start])))).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    let LaunchEvent::Running { pid: first, .. } = next(&rx) else { panic!() };
+    wait_until("the game", || {
+        launcher.pid_of("zelda").is_some_and(|pid| pid != first && SystemProcs.program_path(pid) == Some(game.display().to_string()))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(launcher.is_running("zelda"));
+    fs::write(&pipe, "\n").unwrap();
+    let LaunchEvent::Exited { elapsed, exit, .. } = next(&rx) else { panic!() };
+    assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+    assert_eq!(exit, None);
+}
+
+/// A browser the game opened, in its own process group, does not keep the session.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_browser_a_game_leaves_open_does_not_keep_the_session() {
+    let (dir, _paths, launcher, rx) = real_rig();
+    let (browser, pipe) = waiting_program(dir.path(), "firefox");
+    let start = format!("'{}' -c 'read x < {}' & sleep 0.3", browser.display(), pipe.display());
+    launcher.launch(request("g", LaunchPlan::Native(process_plan("sh", &["-c", &start])))).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    let LaunchEvent::Exited { exit, .. } = next(&rx) else { panic!() };
+    assert_eq!(exit.unwrap().code, Some(0));
+    // It is left alone: it still reads the pipe.
+    fs::write(&pipe, "\n").unwrap();
+}
+
+/// A copy of `cmd` in `dir` called `name`, and a script with which it waits until `release` exists.
+#[cfg(windows)]
+fn waiting_program(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    fs::create_dir_all(dir).unwrap();
+    let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+    let (program, script, release) = (dir.join(name), dir.join(format!("{name}.bat")), dir.join(format!("{name}.release")));
+    fs::copy(cmd, &program).unwrap();
+    let wait = format!("@for /L %%i in (1,1,60) do @if not exist \"{}\" ping -n 2 127.0.0.1 >nul\r\n", release.display());
+    fs::write(&script, wait).unwrap();
+    (program, script, release)
+}
+
+/// Ubisoft Connect, a program of its own, starts the game again after the one Heronite started closed.
+#[cfg(windows)]
+#[test]
+fn real_game_its_store_starts_again_is_followed() {
+    let (dir, _paths, launcher, rx) = real_rig();
+    let folder = dir.path().join("Assassin's Creed Syndicate");
+    let (game, script, release) = waiting_program(&folder, "ACS.exe");
+    let mut plan = process_plan(&game.to_string_lossy(), &["/C", "exit", "5"]);
+    plan.game_folder = Some(folder.to_string_lossy().into_owned());
+    plan.reopened_by_store = true;
+    launcher.launch(request("ac", LaunchPlan::Native(plan))).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    let LaunchEvent::Running { pid: first, .. } = next(&rx) else { panic!() };
+    wait_until("the first one gone", || !SystemProcs.is_alive(first));
+    let mut again = std::process::Command::new(&game).arg("/C").arg(&script).stdin(std::process::Stdio::null()).spawn().unwrap();
+    wait_until("the game", || launcher.pid_of("ac") == Some(again.id()));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(launcher.is_running("ac"));
+    fs::write(release, "").unwrap();
+    again.wait().unwrap();
+    let LaunchEvent::Exited { elapsed, exit, .. } = next_within(&rx, Duration::from_secs(20)) else { panic!() };
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(exit, None);
+}
+
+/// What a game leaves open in its job (a browser, Ubisoft Connect in the tray) does not keep the
+/// session.
+#[cfg(windows)]
+#[test]
+fn real_client_a_game_leaves_open_does_not_keep_the_session() {
+    let (dir, _paths, launcher, rx) = real_rig();
+    let folder = dir.path().join("Ubisoft Game Launcher");
+    fs::create_dir_all(&folder).unwrap();
+    // Runs for some 14 s alone.
+    let client = folder.join("upc.exe");
+    fs::copy(std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("ping.exe"), &client).unwrap();
+    let start = dir.path().join("game.bat");
+    fs::write(&start, format!("@start \"\" /B \"{}\" -n 15 127.0.0.1\r\n@ping -n 2 127.0.0.1 >nul\r\n", client.display())).unwrap();
+    launcher.launch(request("g", LaunchPlan::Native(process_plan(&start.to_string_lossy(), &[])))).unwrap();
+    assert!(matches!(next(&rx), LaunchEvent::Launching { .. }));
+    assert!(matches!(next(&rx), LaunchEvent::Running { .. }));
+    let LaunchEvent::Exited { .. } = next_within(&rx, Duration::from_secs(20)) else { panic!() };
+    assert!(SystemProcs.prefix_programs("", None).iter().any(|p| p.name == "upc.exe"), "it is left alone, and was not waited for");
 }
 
 #[test]
@@ -686,6 +1950,12 @@ fn restarted(r: &Rig) -> (Launcher, Receiver<LaunchEvent>) {
     };
     let (tx, rx) = channel();
     (Launcher::new(r.paths.clone(), steam, Arc::new(FakeSpawner::new()), r.procs.clone(), fast_cfg(), tx), rx)
+}
+
+/// The app is gone, also from the file the next one reads.
+fn closed(r: &Rig, app: &Launcher) {
+    app.force_clear("steam_292030");
+    wait_until("the app to let go", || running_file(&r.paths)["sessions"].get("steam_292030").is_none());
 }
 
 fn running_file(paths: &DataPaths) -> serde_json::Value {

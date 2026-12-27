@@ -1,3 +1,5 @@
+mod tabs;
+
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::overlay_prefs::{
@@ -8,11 +10,13 @@ use heronite_overlay::input::Controller;
 use heronite_platform::{supported, Feature};
 
 use super::shortcuts::{self, Shortcut};
+use super::topics::Topic;
 use super::SettingsPage;
+use crate::icons::Icon;
 use crate::overlay::{labels, HotkeyState};
 use crate::pages::PageCtx;
 use crate::theme;
-use crate::ui::controls::{caption, card, row, tabs, toggle_row, with_sub_rows};
+use crate::ui::controls::{caption, card, icon_badge, row, row_lead, tabs as seg_tabs, toggle, toggle_row, with_sub_rows};
 use crate::ui::fields::{hotkey_box, hotkey_press, labeled, meta_text, needs_modifier_text, select_field, HotkeyPress};
 
 pub struct State {
@@ -23,6 +27,7 @@ pub struct State {
     button_open: bool,
     pad_open_menu: bool,
     record: Record,
+    panel: tabs::State,
 }
 
 /// Recording a custom combination from the controller (Windows only).
@@ -77,6 +82,7 @@ impl State {
             button_open: false,
             pad_open_menu: false,
             record: Record::Idle,
+            panel: tabs::State::default(),
         }
     }
 }
@@ -502,14 +508,9 @@ pub(super) fn pad_shot_card(d: &SettingsPage, cx: &mut Context<SettingsPage>) ->
         },
     );
     card([with_sub_rows(
-        toggle_row(
-            "overlay-shot",
-            shot_title(p),
-            Some(tr!("Saved in the game's folder of Settings → Screenshots, with a notice in the corner.")),
-            p.screenshot_shortcut,
-        )
-        .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.screenshot_shortcut = !p.screenshot_shortcut)))
-        .into_any_element(),
+        toggle_row("overlay-shot", shot_title(p), Some(&shot_desc(d)), p.screenshot_shortcut)
+            .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.screenshot_shortcut = !p.screenshot_shortcut)))
+            .into_any_element(),
         vec![row(
             labels::button_held(),
             Some(if screenshot_button(p) != p.screenshot_button { reserved_note(p) } else { labels::screenshot_button_desc() }.as_str()),
@@ -528,20 +529,32 @@ fn moment_desc(p: &OverlayPrefs) -> String {
     }
 }
 
-fn replay_desc(p: &OverlayPrefs) -> String {
+/// Where Guide + RB puts the screenshot: said without its settings on their page.
+fn shot_desc(d: &SettingsPage) -> String {
+    let own = super::Section::Screenshots;
+    if d.section == own {
+        return tr!("Saved in the game's folder, with a notice in the corner.").into();
+    }
+    tr!("Saved in the game's folder of {place}, with a notice in the corner.", place = own.place())
+}
+
+fn replay_desc(d: &SettingsPage) -> String {
+    let (p, own) = (&d.overlay.prefs, super::Section::Replay);
     if p.screenshot_shortcut && p.screenshot_button == ChordButton::X {
         tr!("Off while Guide + X takes the screenshot: pick another button for it.").into()
     } else if !p.enabled {
         tr!("Needs the overlay: turn it on in Settings → Overlay.").into()
+    } else if d.section == own {
+        tr!("Saves the replay and marks it as a moment in the game's journal.").into()
     } else {
-        tr!("Saves the replay (Settings → Replay) and marks it as a moment in the game's journal.").into()
+        tr!("Saves the replay ({place}) and marks it as a moment in the game's journal.", place = own.place())
     }
 }
 
 /// The Guide + X toggle, here and in Settings → Replay.
 pub(super) fn replay_shortcut_row(d: &SettingsPage, cx: &mut Context<SettingsPage>) -> AnyElement {
     let p = &d.overlay.prefs;
-    toggle_row("overlay-replay", labels::replay(), Some(replay_desc(p).as_str()), p.replay_shortcut)
+    toggle_row("overlay-replay", labels::replay(), Some(replay_desc(d).as_str()), p.replay_shortcut)
         .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.replay_shortcut = !p.replay_shortcut)))
         .into_any_element()
 }
@@ -557,7 +570,7 @@ pub(super) fn console_replay_rows(d: &SettingsPage) -> Vec<crate::console::list:
         return Vec::new();
     }
     let p = &d.overlay.prefs;
-    vec![crate::console::list::Row::toggle("pad-replay", labels::replay(), p.replay_shortcut).desc(replay_desc(p))]
+    vec![crate::console::list::Row::toggle("pad-replay", labels::replay(), p.replay_shortcut).desc(replay_desc(d))]
 }
 
 /// Applies a change of [`console_replay_rows`]; `false` when it is not one.
@@ -598,13 +611,13 @@ pub fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<Settin
     let steps: Vec<(u8, &'static str)> = VOLUME_STEPS.iter().map(|s| (*s, step_label(*s))).collect();
     let step_tabs = {
         let page = cx.entity().downgrade();
-        tabs("overlay-step", &steps, p.volume_step, move |v, _, cx| {
+        seg_tabs("overlay-step", &steps, p.volume_step, move |v, _, cx| {
             page.update(cx, |d, cx| update(d, cx, |p| p.volume_step = v)).ok();
         })
     };
     let side_tabs = {
         let page = cx.entity().downgrade();
-        tabs("overlay-side", &[(Side::Left, tr!("Left")), (Side::Right, tr!("Right"))], p.side, move |v, _, cx| {
+        seg_tabs("overlay-side", &[(Side::Left, tr!("Left")), (Side::Right, tr!("Right"))], p.side, move |v, _, cx| {
             page.update(cx, |d, cx| update(d, cx, |p| p.side = v)).ok();
         })
     };
@@ -615,20 +628,16 @@ pub fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<Settin
     let controllers = overlay_controllers(d);
     let found = controllers.as_ref().is_none_or(|l| !l.is_empty());
 
-    let main = card([with_sub_rows(
-        toggle_row("overlay-enabled", tr!("Turn on the overlay"), Some(labels::turn_on_desc().as_str()), p.enabled)
-            .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.enabled = !p.enabled)))
-            .into_any_element(),
-        vec![toggle_row(
-            "overlay-without-game",
-            tr!("Open it without a game too"),
-            Some(labels::without_game_desc().as_str()),
-            p.without_game,
-        )
-        .when(!p.enabled, |r| r.opacity(0.5))
-        .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.without_game = !p.without_game)))
-        .into_any_element()],
-    )]);
+    let switch = row_lead(
+        icon_badge(Icon::ViewSidebar),
+        tr!("Turn on the overlay"),
+        Some(labels::turn_on_desc().as_str()),
+        toggle("overlay-enabled-sw", p.enabled, false),
+    )
+    .id("overlay-enabled")
+    .cursor_pointer()
+    .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.enabled = !p.enabled)));
+    let main = card([switch.into_any_element()]);
 
     let pad_open = pad_choosable().then(|| pad_open_card(d, cx));
 
@@ -705,7 +714,12 @@ pub fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<Settin
         .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.moment_shortcut = !p.moment_shortcut)))
         .into_any_element()]);
 
-    let look = card([row(tr!("Side of the screen"), None, side_tabs).into_any_element()]);
+    let look = card([
+        row(tr!("Side of the screen"), None, side_tabs).into_any_element(),
+        toggle_row("overlay-without-game", tr!("Open it without a game too"), Some(labels::without_game_desc().as_str()), p.without_game)
+            .on_click(cx.listener(|d, _, _, cx| update(d, cx, |p| p.without_game = !p.without_game)))
+            .into_any_element(),
+    ]);
 
     let status = card([
         row(tr!("Desktop"), None, status_line(desktop, desktop_ok)).into_any_element(),
@@ -728,33 +742,35 @@ pub fn render(d: &mut SettingsPage, window: &mut Window, cx: &mut Context<Settin
                 )))
         });
 
-    let dim = |enabled: bool, el: Div| div().when(!enabled, |d| d.opacity(0.5)).child(el);
-    div()
-        .flex()
-        .flex_col()
-        .child(caption(tr!("Overlay")))
-        .child(main)
-        .when_some(pad_open, |col, card| col.child(caption(tr!("Controller"))).child(dim(p.enabled, card)))
-        .child(caption(tr!("Keyboard")))
-        .child(dim(p.enabled, keyboard))
-        .child(caption(tr!("Shortcuts without opening it")))
-        .child(dim(
-            p.enabled,
-            div()
+    let dim = |el: Div| div().when(!p.enabled, |d| d.opacity(0.5)).child(el);
+    let page = div().flex().flex_col();
+    if d.topic == Some(Topic::Shortcuts) {
+        return page
+            // Off, nothing here does anything yet: its switch comes along.
+            .when(!p.enabled, |col| col.child(div().mt(px(8.)).child(main)))
+            .when_some(pad_open, |col, card| col.child(caption(tr!("Controller"))).child(dim(card)))
+            .child(caption(tr!("Keyboard")))
+            .child(dim(keyboard))
+            .child(caption(tr!("Shortcuts without opening it")))
+            .child(dim(div()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
                 .child(shot)
                 .child(volume)
                 .child(moment)
-                .when(supported(Feature::Replay), |col| col.child(replay_shortcut_card(d, cx))),
-        ))
-        .child(caption(tr!("Position")))
-        .child(dim(p.enabled, look))
+                .when(supported(Feature::Replay), |col| col.child(replay_shortcut_card(d, cx)))))
+            .child(caption(tr!("Good to know")))
+            .child(notes)
+            .into_any_element();
+    }
+    page.child(div().mt(px(8.)).child(main))
+        .child(caption(tr!("Tabs of the panel")))
+        .child(dim(tabs::content(d, window, cx)))
+        .child(caption(tr!("Opening it")))
+        .child(dim(look))
         .child(caption(tr!("Status")))
         .child(status)
-        .child(caption(tr!("Good to know")))
-        .child(notes)
         .into_any_element()
 }
 
@@ -829,6 +845,7 @@ pub(super) fn console_rows(d: &SettingsPage, cx: &App) -> Vec<crate::console::li
             .desc(labels::without_game_short())
             .child_of("enabled"),
     ];
+    rows.extend(tabs::console_rows(d));
     if pad_choosable() {
         let current = p.pad();
         rows.extend([
@@ -876,7 +893,20 @@ pub(super) fn console_rows(d: &SettingsPage, cx: &App) -> Vec<crate::console::li
     rows
 }
 
-pub(super) fn console_apply(d: &mut SettingsPage, outcome: crate::console::list::Outcome, cx: &mut Context<SettingsPage>) {
+/// Applies a change; the row that keeps the focus when the rows change places.
+pub(super) fn console_apply(
+    d: &mut SettingsPage,
+    outcome: crate::console::list::Outcome,
+    cx: &mut Context<SettingsPage>,
+) -> Option<SharedString> {
+    let moved = tabs::console_apply(d, &outcome, cx);
+    if moved.is_none() {
+        console_change(d, outcome, cx);
+    }
+    moved
+}
+
+fn console_change(d: &mut SettingsPage, outcome: crate::console::list::Outcome, cx: &mut Context<SettingsPage>) {
     use crate::console::list::{Outcome, Value};
     if console_apply_pad_shot(d, &outcome, cx) || console_apply_replay(d, &outcome, cx) {
         return;

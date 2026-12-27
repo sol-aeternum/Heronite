@@ -346,6 +346,10 @@ mod tests {
         assert_ne!(plain, b.texture_id(&key, 400, 120, None));
         assert_ne!(plain, a.texture_id(&key, 400, 120, Some([21, 25, 31])));
         assert_ne!(plain, a.texture_id(&key, 800, 240, None));
+        let ink = [21, 25, 31];
+        let desktop = a.theme_texture_id(&key, 400, 120, ink);
+        assert_ne!(desktop, a.texture_id(&key, 400, 120, Some(ink)));
+        assert_ne!(desktop, b.theme_texture_id(&key, 400, 120, ink));
     }
 
     #[test]

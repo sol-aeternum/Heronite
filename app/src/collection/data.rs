@@ -90,7 +90,7 @@ fn caption(g: &CollectionGame, sort: SortMode, o: &Organize, locale: DateLocale)
 
 fn chosen_caption(g: &CollectionGame, lib: &Library, ui: &UiState, o: &Organize) -> Option<Caption> {
     match theme::appearance().cover_label {
-        CoverLabel::Auto => caption(g, ui.sort, o, lib.date_locale),
+        CoverLabel::Auto => caption(g, ui.sort, o, DateLocale::current()),
         CoverLabel::Playtime | CoverLabel::Title | CoverLabel::Nothing => None,
         CoverLabel::LastPlayed => Some(match g.last_played.as_deref().and_then(days_since) {
             Some(days) => Caption { icon: Icon::History, text: days_ago(days).into(), muted: false, rating: None, tint: None },
@@ -303,6 +303,18 @@ pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, syst
     if !boards.is_empty() {
         rows.push(DetailRow { field: DetailField::AgeRating, label: tr!("Age rating").into(), value: chips(&boards, None), split: true });
     }
+    for (i, (field, value)) in lib.custom_fields.of_game(&g.key).enumerate() {
+        rows.push(DetailRow {
+            field: DetailField::Custom,
+            label: field.name.clone().into(),
+            value: DetailValue::Custom {
+                id: field.id.clone(),
+                value: value.to_owned().into(),
+                filter: heronite_data::custom_fields::filter_value(&field.id, value).map(Into::into),
+            },
+            split: i == 0,
+        });
+    }
     if let Some(notes) = d.notes.as_ref().filter(|n| !n.is_empty()) {
         rows.push(DetailRow { field: DetailField::Notes, label: tr!("Notes").into(), value: text(notes), split: true });
     }
@@ -321,12 +333,17 @@ pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, syst
         .collect();
 
     let overview = if !d.description.trim().is_empty() { Some(d.description.clone().into()) } else { None };
-    let overview_html = d.description_html.as_deref().map(super::html::parse).filter(|b| !b.is_empty()).map(Arc::new);
+    let overview_html = d
+        .description_rich
+        .clone()
+        .or_else(|| d.description_html.as_deref().map(super::html::parse))
+        .filter(|b| !b.is_empty())
+        .map(Arc::new);
 
     FocusVm {
         key: g.key.clone().into(),
         title: g.title.clone().into(),
-        meta_line: focus_meta_line(d.release_date.as_deref(), system.unwrap_or_default(), &d.genres, lib.date_locale).into(),
+        meta_line: focus_meta_line(d.release_date.as_deref(), system.unwrap_or_default(), &d.genres, DateLocale::current()).into(),
         cover_key: g.key.clone().into(),
         overview,
         overview_html,
