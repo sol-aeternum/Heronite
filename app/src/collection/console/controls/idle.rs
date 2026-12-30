@@ -14,7 +14,9 @@ use crate::console::kit::{self, u};
 use crate::console::{look, motion, themes};
 use crate::theme;
 
+mod round;
 mod showcase;
+use round::Round;
 use showcase::Showcase;
 
 /// The zoom moves a few pixels a second (under half a pixel a frame at 15):
@@ -25,7 +27,7 @@ const MAX_SLIDES: usize = 60;
 
 pub(super) struct Idle {
     mode: IdleMode,
-    layout: IdleLayout,
+    showcase: Option<Round>,
     slides: Slides,
     slide: Duration,
     _timer: Option<Task<()>>,
@@ -56,10 +58,10 @@ struct Slide {
     showcase: Option<Showcase>,
 }
 
-enum Art {
+enum Art<T = Arc<RenderImage>> {
     Loading,
     Missing,
-    Ready(Arc<RenderImage>),
+    Ready(T),
 }
 
 impl Slides {
@@ -67,27 +69,6 @@ impl Slides {
         if !self.order.is_empty() {
             self.at = (self.at + 1) % self.order.len();
             self.turn = self.turn.wrapping_add(1);
-        }
-    }
-
-    /// While a backdrop loads, the requested key is itself the next slide.
-    /// Never look past it, or prefetch before the first picture commits.
-    fn next_showcase_key(&self, available: impl Fn(&SharedString) -> bool) -> Option<&SharedString> {
-        let current = &self.cur.as_ref()?.key;
-        let requested = self.order.get(self.at)?;
-        if requested != current {
-            return available(requested).then_some(requested);
-        }
-        // Skip known misses without fetching any backdrops or changing the queue.
-        (1..self.order.len()).map(|offset| &self.order[(self.at + offset) % self.order.len()]).find(|key| available(key))
-    }
-
-    /// A logo (plain or composite) can arrive after the slide changed.
-    /// Never update the held, outgoing caption or the next queued game.
-    fn update_showcase(&mut self, key: &SharedString, logo: Option<ImageSource>, make: impl FnOnce(SharedString) -> Showcase) {
-        if let Some(slide) = self.cur.as_mut().filter(|s| &s.key == key) {
-            let caption = slide.showcase.get_or_insert_with(|| make(slide.title.clone()));
-            caption.logo = logo;
         }
     }
 
@@ -151,18 +132,23 @@ fn clock_corner(turns: usize) -> (bool, bool) {
 
 /// `keys` in a random order for `seed` (xorshift Fisher-Yates), at most `MAX_SLIDES`.
 fn shuffled(mut keys: Vec<SharedString>, seed: u64) -> Vec<SharedString> {
-    let mut x = seed | 1;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    for i in (1..keys.len()).rev() {
-        keys.swap(i, (next() % (i as u64 + 1)) as usize);
-    }
+    let mut state = seed | 1;
+    shuffle(&mut keys, &mut state);
     keys.truncate(MAX_SLIDES);
     keys
+}
+
+fn shuffle(keys: &mut [SharedString], state: &mut u64) {
+    for i in (1..keys.len()).rev() {
+        keys.swap(i, random_index(state, i + 1));
+    }
+}
+
+fn random_index(state: &mut u64, len: usize) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state % len as u64) as usize
 }
 
 impl CollectionView {
@@ -172,56 +158,72 @@ impl CollectionView {
             return;
         }
         let (games, slide) = themes::read(&self.app_paths, |p| (p.idle_games, p.idle_slide()));
-        let order = if mode == IdleMode::Attract { self.idle_order(games) } else { Vec::new() };
+        let mut order = if mode == IdleMode::Attract { self.idle_keys(games, layout) } else { Vec::new() };
         let mode = if order.is_empty() { IdleMode::Dim } else { mode };
-        let timer = cx.spawn(async move |this, cx| {
-            // Dim has nothing to advance.
-            if mode == IdleMode::Dim {
-                return;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
+        let showcase = match layout {
+            IdleLayout::Showcase => Some(Round::new(std::mem::take(&mut order), seed)),
+            IdleLayout::Classic => {
+                order.sort();
+                order = shuffled(order, seed);
+                None
             }
-            loop {
-                cx.background_executor().timer(slide).await;
-                if this.update(cx, |this, cx| this.next_slide(cx)).is_err() {
-                    break;
-                }
-            }
-        });
+        };
+        let timer = (mode == IdleMode::Attract).then(|| Self::slide_timer(slide, cx));
         let slides = Slides { order, ..Default::default() };
-        self.console.controls.idle = Some(Idle { mode, layout, slides, slide, _timer: Some(timer) });
+        self.console.controls.idle = Some(Idle { mode, showcase, slides, slide, _timer: timer });
         cx.notify();
+    }
+
+    fn slide_timer(slide: Duration, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(slide).await;
+            if this.update(cx, |this, cx| this.next_slide(cx)).is_err() {
+                break;
+            }
+        })
     }
 
     /// Cancel on input: the next idle tick can reshuffle before the next draw.
     pub(super) fn wake_idle(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.console.controls.idle.take().is_none() {
-            return false;
+        let Some(idle) = self.console.controls.idle.take() else { return false };
+        if let Some(id) = idle.showcase.and_then(Round::pending_stage) {
+            self.images.cancel_pending(&id);
         }
         self.images.keep_physical_preload(None, None);
         cx.notify();
         true
     }
 
-    /// The games of `games` that have art, shuffled.
-    fn idle_order(&self, games: IdleGames) -> Vec<SharedString> {
-        let mut keys: Vec<SharedString> = self
-            .console_games(games.as_str())
+    /// Only inspect metadata across the whole Showcase selection. Resolve files lazily.
+    fn idle_keys(&self, games: IdleGames, layout: IdleLayout) -> Vec<SharedString> {
+        self.console_games(games.as_str())
             .iter()
+            .filter(|g| match layout {
+                IdleLayout::Classic => self.art.has_stage(&g.key),
+                IdleLayout::Showcase => heronite_data::console_art::has_logo_source(g),
+            })
             .map(|g| SharedString::from(g.key.clone()))
-            .filter(|k| self.art.has_stage(k))
-            .collect();
-        keys.sort();
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
-        shuffled(keys, seed)
+            .collect()
     }
 
     fn next_slide(&mut self, cx: &mut Context<Self>) {
         let Some(idle) = self.console.controls.idle.as_mut() else { return };
-        idle.slides.advance();
+        if let Some(round) = &mut idle.showcase {
+            round.advance();
+        } else {
+            idle.slides.advance();
+        }
         cx.notify();
     }
 
-    fn prepare_idle_art(&mut self, window: &Window) {
-        let Some(idle) = self.console.controls.idle.as_mut().filter(|i| i.mode == IdleMode::Attract) else { return };
+    fn prepare_idle_art(&mut self, idle: &mut Idle, window: &mut Window, cx: &mut Context<Self>) {
+        if idle.mode != IdleMode::Attract {
+            return;
+        }
+        if idle.showcase.is_some() {
+            return self.prepare_showcase(idle, window, cx);
+        }
         let (pw, ph) = backdrop_size(window);
         let art = &self.art;
         let lib = self.lib.as_ref();
@@ -240,41 +242,21 @@ impl CollectionView {
             idle.mode = IdleMode::Dim;
             idle._timer = None;
         }
-        if idle.layout == IdleLayout::Showcase {
-            let Some(current) = idle.slides.cur.as_ref() else {
-                self.images.keep_physical_preload(None, None);
-                return;
-            };
-            let key = current.key.clone();
-            let next = if self.console.media.enabled() {
-                idle.slides
-                    .next_showcase_key(|k| art.has_stage(k) && !self.images.is_failed(&backdrop_id(Some(k), "art", (pw, ph), 0.)))
-                    .cloned()
-            } else {
-                None
-            };
-            let logo = self.showcase_logo(&key, next.as_ref(), Showcase::size(), window);
-            if let Some(idle) = self.console.controls.idle.as_mut() {
-                idle.slides.update_showcase(&key, logo, |title| {
-                    let game = self.lib.as_ref().and_then(|l| l.get(&key)).map(AsRef::as_ref);
-                    let organize = heronite_data::organize::Organize { extras: Some(&self.game_extras), ..Default::default() };
-                    Showcase::new(title, game, game.and_then(|g| organize.copy_system(g)))
-                });
-            }
-        }
     }
 
     /// The idle layer, drawn over everything while it shows.
     pub(in super::super) fn render_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.prepare_idle_art(window);
-        let idle = self.console.controls.idle.as_ref()?;
+        let mut idle = self.console.controls.idle.take()?;
+        self.prepare_idle_art(&mut idle, window, cx);
+        let idle = self.console.controls.idle.insert(idle);
         let mode = idle.mode;
+        let waiting = idle.showcase.is_some() && idle.slides.cur.is_none();
         let layer = div()
             .id("console-idle")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(theme::black_a(if mode == IdleMode::Dim { 0.92 } else { 1. }))
+            .bg(theme::black_a(if mode == IdleMode::Dim || waiting { 0.92 } else { 1. }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.console_pointer_used(cx)))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| this.console_pointer_moved(e.position, cx)));
         let layer = match mode {
@@ -289,9 +271,10 @@ impl CollectionView {
         let slides = &idle.slides;
         let slide = idle.slide;
         let Some(Slide { key, title, image, turn, zoom, showcase }) = slides.cur.clone() else {
-            return match idle.layout {
-                IdleLayout::Classic => Self::idle_clock(SharedString::default(), 0).into_any_element(),
-                IdleLayout::Showcase => Showcase::default().into_any_element(),
+            return if idle.showcase.is_some() {
+                showcase::waiting().into_any_element()
+            } else {
+                Self::idle_clock(SharedString::default(), 0).into_any_element()
             };
         };
         let size = crate::ui::content_size(window);
@@ -322,6 +305,7 @@ impl CollectionView {
         };
         let previous = slides.prev.as_ref().map(|s| (s.title.clone(), s.turn));
         let previous_showcase = slides.prev.as_ref().and_then(|s| s.showcase.clone());
+        let first_showcase = showcase.is_some() && previous_showcase.is_none();
         let base =
             div().absolute().inset_0().overflow_hidden().children(slides.prev.as_ref().map(|s| picture(s.image.clone(), s.zoom.get())));
         let tag = SharedString::from(format!("idle-slide-{key}"));
@@ -335,11 +319,11 @@ impl CollectionView {
                 linear_color_stop(theme::black_a(0.), 0.5),
             )));
             match &showcase {
-                Some(current) => layer.child(caption(previous_showcase.clone(), current.clone(), opacity)),
+                Some(current) => layer.children(caption(previous_showcase.clone().map(Some), Some(current.clone()), opacity)),
                 None => layer.child(Self::idle_clock(label, shown)),
             }
         };
-        if !motion::on() {
+        if !motion::on() || first_showcase {
             return draw(base, 1.).into_any_element();
         }
         let fade = Animation::new(Duration::from_millis(1600)).with_easing(ease_out_quint());
@@ -409,64 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn showcase_warms_only_the_successor_even_while_the_next_backdrop_loads() {
-        let games = keys(4);
-        let mut slides = Slides { order: games.clone(), ..Default::default() };
-        assert_eq!(slides.next_showcase_key(|_| true), None);
-        slides.resolve(|_| Art::Ready(pic()), title);
-        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[1]));
-        assert_eq!(slides.next_showcase_key(|key| key != &games[1]), Some(&games[2]));
-        assert_eq!(slides.next_showcase_key(|_| false), None);
-        slides.advance();
-        slides.resolve(|_| Art::Loading, title);
-        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[1]));
-        assert_eq!(slides.next_showcase_key(|key| key != &games[1]), None, "do not warm a removed or failed pending stage");
-        slides.resolve(|key| if key == &games[1] { Art::Missing } else { Art::Loading }, title);
-        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[2]));
-        slides.resolve(|_| Art::Ready(pic()), title);
-        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[3]));
-        slides.advance();
-        slides.resolve(|_| Art::Ready(pic()), title);
-        assert_eq!(slides.next_showcase_key(|_| true), Some(&games[0]));
-    }
-
-    #[test]
-    fn showcase_tracks_only_committed_slides_and_holds_one_outgoing_logo() {
-        use super::Showcase;
-        use gpui_kit::ImageSource;
-        let games = keys(3);
-        let mut s = Slides { order: games.clone(), ..Default::default() };
-        let info = |name| Showcase::new(name, None, None);
-        let logo = pic();
-        s.update_showcase(&games[0], None, |_| panic!("no committed art"));
-        s.resolve(|_| Art::Ready(pic()), title);
-        s.update_showcase(&games[0], None, info);
-        s.advance();
-        s.resolve(|_| Art::Loading, title);
-        s.update_showcase(&games[1], None, |_| panic!("art still loading"));
-        s.update_showcase(&games[0], Some(ImageSource::Render(logo.clone())), |_| panic!("rebuilt metadata"));
-        assert!(s.cur.as_ref().unwrap().showcase.as_ref().unwrap().logo.is_some());
-        s.advance();
-        s.resolve(|_| Art::Ready(pic()), title);
-        s.update_showcase(&games[1], Some(ImageSource::Render(pic())), |_| panic!("obsolete slide"));
-        s.update_showcase(&games[0], None, |_| panic!("outgoing slide"));
-        assert!(s.cur.as_ref().unwrap().showcase.is_none());
-        s.update_showcase(&games[2], None, info);
-        let incoming = s.cur.as_ref().unwrap().showcase.clone().unwrap();
-        let outgoing = s.prev.as_ref().unwrap().showcase.clone();
-        assert!(
-            matches!(caption(outgoing.clone(), incoming.clone(), 0.49).logo, Some(ImageSource::Render(ref p)) if Arc::ptr_eq(p, &logo))
-        );
-        assert!(caption(outgoing, incoming, 0.5).logo.is_none());
-        s.resolve(|_| Art::Ready(pic()), title);
-        assert_eq!(Arc::strong_count(&logo), 2, "same-key resize keeps the outgoing layer");
-        s.advance();
-        s.resolve(|_| Art::Ready(pic()), title);
-        assert_eq!(Arc::strong_count(&logo), 1);
-        assert!(s.cur.as_ref().unwrap().showcase.is_none(), "a repeated key starts fresh");
-    }
-
-    #[test]
     fn late_completions_are_ignored_and_missing_art_is_skipped_once() {
         let mut s = Slides { order: keys(4), ..Default::default() };
         s.resolve(|_| Art::Ready(pic()), title);
@@ -502,7 +428,6 @@ mod tests {
         s.advance();
         s.resolve(load, title);
         assert_eq!(s.order.len(), 1);
-        assert_eq!(s.next_showcase_key(|_| true), None);
         assert_eq!(s.at, 0);
         let cur = s.cur.as_ref().unwrap();
         assert_eq!(cur.title.as_ref(), "Game g1");
@@ -525,7 +450,6 @@ mod tests {
         );
         assert_eq!(count, MAX_SLIDES);
         assert!(s.order.is_empty() && s.cur.is_none() && s.prev.is_none());
-        assert_eq!(s.next_showcase_key(|_| true), None);
         s.advance();
         s.resolve(|_| panic!("retries an exhausted round"), title);
     }

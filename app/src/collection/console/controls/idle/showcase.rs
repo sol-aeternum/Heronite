@@ -1,27 +1,39 @@
-//! Optional Attract caption. Keep the title and metadata on the committed
-//! slide so the cross-fade chooses the whole caption in one step.
+//! A committed Showcase slide always has a decoded logo. Extra facts are optional.
+
+use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::CollectionGame;
 
-use super::super::super::hero::{fit_words, fitted_title, logo_element};
+use super::super::super::hero::logo_element;
 use crate::console::kit::{self, u};
 use crate::console::look;
 use crate::theme;
 
-#[derive(Clone, Default, IntoElement)]
+#[derive(Clone, IntoElement)]
 pub(super) struct Showcase {
-    title: SharedString,
     system: Option<SharedString>,
     genre: Option<SharedString>,
-    pub(super) logo: Option<ImageSource>,
+    logo: Arc<RenderImage>,
 }
 
 impl Showcase {
-    pub(super) fn new(title: SharedString, game: Option<&CollectionGame>, system: Option<String>) -> Self {
+    pub(super) fn new(logo: Arc<RenderImage>, game: Option<&CollectionGame>, system: Option<String>) -> Self {
         let genre = game.and_then(|g| first_label(g.genres()));
-        Self { title, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()), logo: None }
+        Self { logo, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()) }
+    }
+
+    // Fit keeps the transparent canvas. Use the same alpha floor as logo trimming.
+    pub(super) fn visible(logo: &RenderImage) -> bool {
+        logo.as_bytes(0).is_some_and(|px| px.as_chunks::<4>().0.iter().any(|p| p[3] >= 5))
+    }
+
+    pub(super) fn refresh(&mut self, logo: Option<ImageSource>) {
+        let Some(ImageSource::Render(frame)) = logo else { return };
+        if !Arc::ptr_eq(&frame, &self.logo) && Self::visible(&frame) {
+            self.logo = frame;
+        }
     }
 
     pub(super) fn size() -> (f32, f32) {
@@ -33,20 +45,18 @@ impl Showcase {
 impl RenderOnce for Showcase {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let side = u(kit::vw() * 0.063);
-        let mut caption = div().absolute().left(side).right(side).bottom(relative(0.096)).flex().flex_col().items_start().gap(u(8.));
-        if !self.title.is_empty() || self.logo.is_some() {
-            let (width, height) = Self::size();
-            let name = match self.logo {
-                Some(src) => logo_element(src, width, height, window),
-                None => {
-                    let size = fitted_title(54., self.title.chars().count());
-                    let limit = u(width * 1.35);
-                    let title = fit_words(&self.title, 2, limit, u(size), look::fonts().0, window);
-                    kit::title(title, size).text_color(white()).max_w(limit).line_clamp(2).into_any_element()
-                }
-            };
-            caption = caption.child(name).children(showcase_facts(self.system.as_deref(), self.genre.as_deref()));
-        }
+        let (width, height) = Self::size();
+        let caption = div()
+            .absolute()
+            .left(side)
+            .right(side)
+            .bottom(relative(0.096))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(u(8.))
+            .child(logo_element(ImageSource::Render(self.logo), width, height, window))
+            .children(showcase_facts(self.system.as_deref(), self.genre.as_deref()));
         div()
             .absolute()
             .inset_0()
@@ -54,6 +64,10 @@ impl RenderOnce for Showcase {
             .child(caption)
             .children(showcase_clock(side))
     }
+}
+
+pub(super) fn waiting() -> Div {
+    div().absolute().inset_0().children(showcase_clock(u(kit::vw() * 0.063)))
 }
 
 fn showcase_clock(side: Pixels) -> Option<Div> {
@@ -133,6 +147,25 @@ fn showcase_facts(system: Option<&str>, genre: Option<&str>) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_physical_art_only_replaces_the_visible_mark_and_never_clears_it() {
+        use super::{Arc, ImageSource, RenderImage, Showcase};
+        let logo = |alpha| {
+            let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([220, 40, 120, alpha]));
+            Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)]))
+        };
+        let plain = logo(255);
+        let composite = logo(255);
+        let mut current = Showcase::new(plain.clone(), None, None);
+        let outgoing = current.clone();
+        current.refresh(None);
+        assert!(Arc::ptr_eq(&plain, &current.logo));
+        current.refresh(Some(ImageSource::Render(composite.clone())));
+        current.refresh(Some(ImageSource::Render(logo(0))));
+        assert!(Arc::ptr_eq(&composite, &current.logo));
+        assert!(Arc::ptr_eq(&plain, &outgoing.logo));
+    }
+
     #[test]
     fn showcase_skips_empty_metadata() {
         assert_eq!(super::first_label(["  ", " Arcade ", "PC"]), Some("Arcade"));

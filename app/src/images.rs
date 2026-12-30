@@ -506,6 +506,13 @@ impl ImageStore {
         self.invalidate_matching(|k| prefixes.iter().any(|p| k.starts_with(p.as_str())));
     }
 
+    /// Stop only an outstanding request. Keep a result that already entered the cache.
+    pub(crate) fn cancel_pending(&mut self, id: &SharedString) {
+        if self.pending.contains_key(id) {
+            self.invalidate_matching(|k| k == id);
+        }
+    }
+
     fn invalidate_matching(&mut self, hit: impl Fn(&SharedString) -> bool) {
         self.adaptive_sizes.retain(|(id, _)| !hit(id));
         let ids: Vec<SharedString> = self.ready.keys().filter(|k| hit(k)).cloned().collect();
@@ -720,6 +727,23 @@ mod tests {
             *GATE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             GATE.1.notify_all();
         }
+    }
+
+    #[test]
+    fn cancelled_showcase_load_cannot_replace_a_new_session_or_drop_cached_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut images, mut rx) = store(dir.path());
+        let id: SharedString = "s:a:showcase:10x10:0:console".into();
+        request(&mut images, dir.path(), &id);
+        let late = futures::executor::block_on(rx.next()).unwrap();
+        images.cancel_pending(&id);
+        assert!(!images.pending.contains_key(&id));
+        ready(&mut images, &id, 400);
+        let current = images.loaded(&id).unwrap();
+        images.on_loaded(late);
+        images.cancel_pending(&id);
+        assert!(!images.is_failed(&id));
+        assert!(Arc::ptr_eq(&current, &images.loaded(&id).unwrap()));
     }
 
     #[test]

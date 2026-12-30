@@ -18,6 +18,7 @@ use crate::images::{ImageStore, LogoSources};
 enum Slot {
     Badge,
     Title { display_width: f32 },
+    Mark { upcoming: bool },
     Showcase,
     Preload { compose: bool },
 }
@@ -25,9 +26,9 @@ enum Slot {
 /// A plain logo can already be drawable while its media lookup runs.
 /// Wait only for the visible request's prerequisites, never for a download.
 #[derive(Default)]
-struct Logo {
-    image: Option<ImageSource>,
-    waiting: bool,
+pub(super) struct Logo {
+    pub(super) image: Option<ImageSource>,
+    pub(super) waiting: bool,
 }
 
 /// Request priority of a logo: above the covers around it, below the hero art.
@@ -116,6 +117,11 @@ impl CollectionView {
         self.logo_for_slot(key, (w, h), on_art, Slot::Title { display_width: w }, window).image
     }
 
+    /// Check the ordinary, cache-only mark before requesting a backdrop or optional media.
+    pub(super) fn showcase_mark(&mut self, key: &SharedString, size: (f32, f32), upcoming: bool, window: &Window) -> Logo {
+        self.logo_for_slot(key, size, true, Slot::Mark { upcoming }, window)
+    }
+
     pub(super) fn showcase_logo(
         &mut self,
         key: &SharedString,
@@ -154,7 +160,7 @@ impl CollectionView {
         if stale {
             self.images.invalidate(&[format!("l:{key}:")]);
         }
-        let idle = matches!(slot, Slot::Showcase | Slot::Preload { .. });
+        let idle = matches!(slot, Slot::Mark { .. } | Slot::Showcase | Slot::Preload { .. });
         let sources = if idle {
             let Some(entry) = self.console.logos.games.get_mut(key) else { return Logo::default() };
             entry.for_idle(|| paths.images_cache_dir())
@@ -171,7 +177,7 @@ impl CollectionView {
         let id = sources.texture_id(key, pw, ph, ink);
         let variant = Variant::Fit { ink };
         let preload = matches!(slot, Slot::Preload { .. });
-        let priority = if preload { 0 } else { LOGO_PRIORITY };
+        let priority = if preload || matches!(slot, Slot::Mark { upcoming: true }) { 0 } else { LOGO_PRIORITY };
         let logo = self.images.get_or_request(&id, || chain.to_vec(), pw, ph, variant, priority);
         if logo.is_none() && self.images.is_failed(&id) {
             if matches!(slot, Slot::Title { .. }) {
@@ -183,6 +189,9 @@ impl CollectionView {
         // Prefer the last compatible composite during revalidation; otherwise
         // show the plain logo while the physical art is pending.
         let display_width = match slot {
+            Slot::Mark { .. } => {
+                return Logo { waiting: logo.is_none(), image: logo.map(ImageSource::Render) };
+            }
             Slot::Badge => return Logo { image: logo.map(ImageSource::Render), waiting: false },
             Slot::Title { display_width } => display_width,
             Slot::Showcase | Slot::Preload { .. } => w,

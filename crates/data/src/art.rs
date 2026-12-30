@@ -225,10 +225,24 @@ pub fn card_cover(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> 
     chain
 }
 
-/// Stage / hero chain (`collectionStageArt`, which in the TS picks the first
-/// hit and keeps only the Steam hero as fallback; here every step is kept), in
-/// order:
+/// Backgrounds, followed by cover fallbacks for layouts that accept them.
 pub fn stage_art(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
+    let mut chain = stage_backdrops(ctx, game);
+    let covers = [
+        present(game.overrides.as_ref().and_then(|o| o.art_cover.as_deref())),
+        present(game.game.art_cover.as_deref()),
+        present(game.game.art_square.as_deref()),
+    ];
+    for value in covers.into_iter().flatten().filter(|v| !is_managed_art(v)) {
+        if let Some(item) = ctx.resolve(value) {
+            push_unique(&mut chain, item);
+        }
+    }
+    chain
+}
+
+/// Only hero and background sources. Showcase requires a backdrop of its own.
+pub fn stage_backdrops(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
     let info = &game.game;
     let mut chain = Vec::new();
 
@@ -256,12 +270,7 @@ pub fn stage_art(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
     let steam_id = game.steam_app_id.as_deref().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
     let steam_hero = steam_id.map(steam_hero_download_urls);
     let steam_hero = steam_hero.iter().flat_map(|urls| urls[..4].iter().map(|u| Some(u.as_str())));
-    let covers = [
-        present(game.overrides.as_ref().and_then(|o| o.art_cover.as_deref())),
-        present(info.art_cover.as_deref()),
-        present(info.art_square.as_deref()),
-    ];
-    for value in background.into_iter().chain(steam_hero).chain(covers).flatten().filter(|v| !is_managed_art(v)) {
+    for value in background.into_iter().chain(steam_hero).flatten().filter(|v| !is_managed_art(v)) {
         if let Some(item) = ctx.resolve(value) {
             push_unique(&mut chain, item);
         }
@@ -629,6 +638,11 @@ mod tests {
         );
         let bare = game_with("y", "sideload", |_, _, _, _, _| {});
         assert!(stage_art(&ctx, &bare).is_empty());
+        let cover = game_with("cover", "sideload", |info, _, _, _, _| info.art_cover = Some("https://cdn/cover.jpg".into()));
+        assert!(has_stage_art(&ctx, &cover));
+        assert!(stage_backdrops(&ctx, &cover).is_empty());
+        let stage = stage_art(&ctx, &g);
+        assert_eq!(stage_backdrops(&ctx, &g), &stage[..stage.len() - 2]);
         let hashed = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/43/18dc125/library_hero_2x.jpg";
         let listed = game_with("z", "sideload", |_, _, metadata, meta, _| {
             meta.steam_app_id = Some("43".into());

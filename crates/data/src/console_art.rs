@@ -52,6 +52,11 @@ fn source_of(paths: &DataPaths, screenshots: Option<&Path>, value: &str) -> Opti
     }
 }
 
+/// Whether there is any source to try, without searching Steam or touching files.
+pub fn has_logo_source(game: &CollectionGame) -> bool {
+    custom_logo(game).is_some() || store_logo(game).is_some() || game.tag_steam_id().is_some() || fetched_logo(game).is_some()
+}
+
 /// Every place to look for `game`'s logo, best first: the logo the user set,
 /// then [`default_logo_sources`]. Empty when the game has none of them
 /// (callers show the title).
@@ -128,6 +133,8 @@ mod tests {
     #[test]
     fn local_references_and_placeholders() {
         let paths = DataPaths::at("/data");
+        assert!(!has_logo_source(&game(None, Some("fallback"), None)));
+        assert!(has_logo_source(&game(None, None, Some("570"))));
         let g = game(Some("file:///tmp/my%20logo.png"), Some("fallback"), None);
         assert_eq!(sources(&g, None), vec![LogoSource::File(PathBuf::from("/tmp/my logo.png"))]);
 
