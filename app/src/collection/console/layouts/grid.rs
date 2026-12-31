@@ -628,7 +628,12 @@ impl CollectionView {
                 .pt(u(top))
                 .when(packed.is_some(), |line| line.items_end().pb(u(line_h - height - top)));
             if near || r.abs_diff(focus_row) <= 1 {
-                let range = packed.as_ref().map_or_else(|| r * cols..((r + 1) * cols).min(keys.len()), |p| p.rows[r].clone());
+                let range = if let Some(p) = &packed {
+                    line = line.pl(u(PAD + p.row_inset(r)));
+                    p.rows[r].clone()
+                } else {
+                    r * cols..((r + 1) * cols).min(keys.len())
+                };
                 for j in range {
                     let key = &keys[j];
                     let click = self.cover_click(move |this| {

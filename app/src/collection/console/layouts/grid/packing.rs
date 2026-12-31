@@ -40,7 +40,7 @@ pub(super) struct Cell {
     pub w: f32,
     pub h: f32,
     pub row: usize,
-    centre: f32,
+    centre: f32, // Relative to the start of the row.
 }
 
 pub(in crate::collection::console) struct Packing {
@@ -79,6 +79,17 @@ impl Packing {
         Self { space, rows, cells, keys: keys.to_vec(), revision }
     }
 
+    /// Rendering and vertical navigation share the same origin inside the usable grid.
+    pub(super) fn row_inset(&self, row: usize) -> f32 {
+        let range = &self.rows[row];
+        let last = &self.cells[range.end - 1];
+        let used = last.centre + last.w * 0.5;
+        if range.len() == 1 || (range.end == self.cells.len() && used < self.space.room * 0.5) {
+            return 0.;
+        }
+        (self.space.room - used).max(0.) * 0.5
+    }
+
     /// Keep a visible game at the same screen height as covers arrive. All distances are
     /// scroll pixels. The handle still has the previous frame's child bounds and scroll limit.
     pub(super) fn anchored_offset(&self, old: &Self, focus: usize, offset: f32, view: f32, pitch: f32, bottom: f32) -> Option<f32> {
@@ -103,9 +114,10 @@ impl Packing {
     pub(super) fn vertical(&self, i: usize, delta: isize, aim: &mut Option<(usize, f32)>) -> usize {
         let Some(cell) = self.cells.get(i) else { return i };
         // Keep the starting column through uneven rows. A pointer or letter jump can change i between presses.
-        let x = aim.filter(|(at, _)| *at == i).map_or(cell.centre, |(_, x)| x);
+        let x = aim.filter(|(at, _)| *at == i).map_or_else(|| self.row_inset(cell.row) + cell.centre, |(_, x)| x);
         let row = cell.row.saturating_add_signed(delta).min(self.rows.len() - 1);
-        let distance = |j: usize| (self.cells[j].centre - x).abs();
+        let inset = self.row_inset(row);
+        let distance = |j: usize| (inset + self.cells[j].centre - x).abs();
         let next = self.rows[row].clone().min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap_or(i);
         *aim = Some((next, x));
         next
@@ -244,6 +256,35 @@ mod tests {
     }
 
     #[test]
+    fn rows_split_the_slack_except_for_single_games_and_sparse_tails() {
+        // Three portraits use 486 px. The last two narrow fronts use 244 px.
+        let pack = |room| Packing::new(&games(5), Space { room, ..SPACE }, 0, |key| Some(if key.as_ref() < "3" { (2, 3) } else { (1, 2) }));
+        let wide = pack(520.);
+        assert_eq!(wide.rows, [0..3, 3..5]);
+        assert_eq!(wide.row_inset(0), 17.);
+        assert_eq!(wide.row_inset(1), 0.);
+        let narrow = pack(488.);
+        assert_eq!(narrow.rows, wide.rows);
+        assert_eq!(narrow.row_inset(1), 122.); // Exactly half full.
+        let one = Packing::new(&games(1), Space { room: 240., ..SPACE }, 0, |_| None);
+        assert_eq!(one.row_inset(0), 0.);
+    }
+
+    #[test]
+    fn vertical_moves_compare_centres_in_grid_coordinates() {
+        // Three portraits above a wide front and a portrait. The middle game
+        // lines up closer to the wide front only after both rows are centred.
+        let plan = Packing::new(&games(20), SPACE, 0, |key| Some(if key.parse::<usize>().unwrap() % 5 == 3 { (7, 5) } else { (2, 3) }));
+        for (step, expected) in [(1, 8), (3, 13)] {
+            let mut aim = None;
+            let next = plan.vertical(6, step, &mut aim);
+            assert_eq!(next, expected);
+            assert_eq!(aim, Some((next, 260.)));
+            assert_eq!(plan.vertical(next, -step, &mut aim), 6);
+        }
+    }
+
+    #[test]
     fn mixed_fronts_use_the_available_width_in_order_at_fractional_scale() {
         let keys = games(10_000);
         for (width, scale) in [(1920., 1.35), (3840., 2.7), (1536., 1.25)] {
@@ -251,12 +292,13 @@ mod tests {
                 let space = Space { room: width / scale - 92., strips, scale, ..SPACE };
                 let p = Packing::new(&keys, space, 0, mixed);
                 assert!(p.rows.iter().cloned().flatten().eq(0..keys.len()));
-                for row in &p.rows {
+                for (r, row) in p.rows.iter().enumerate() {
                     let cells = &p.cells[row.clone()];
                     let used = cells.iter().map(|c| c.w + GAP).sum::<f32>() - GAP;
                     assert!(used <= space.room + 0.001);
                     if let Some(next) = p.cells.get(row.end) {
                         assert!(used + GAP + next.w > space.room);
+                        assert!((used + 2. * p.row_inset(r) - space.room).abs() < 0.001);
                     }
                     for c in cells {
                         for v in [c.w, c.h - strips] {
