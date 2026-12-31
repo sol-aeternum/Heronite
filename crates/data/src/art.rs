@@ -227,7 +227,7 @@ pub fn card_cover(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> 
 
 /// Backgrounds, followed by cover fallbacks for layouts that accept them.
 pub fn stage_art(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
-    let mut chain = stage_backdrops(ctx, game);
+    let mut chain = backdrop_chain(ctx, game, game.metadata.as_deref().and_then(|m| m.hero_url.as_deref()));
     let covers = [
         present(game.overrides.as_ref().and_then(|o| o.art_cover.as_deref())),
         present(game.game.art_cover.as_deref()),
@@ -243,10 +243,15 @@ pub fn stage_art(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
 
 /// Only hero and background sources. Showcase requires a backdrop of its own.
 pub fn stage_backdrops(ctx: &ArtContext<'_>, game: &CollectionGame) -> Vec<ImageRef> {
+    // Some stores copy the square cover URL to the metadata hero. A manual
+    // hero is an explicit choice and still takes priority, even at that URL.
+    let hero = game.metadata.as_deref().and_then(|m| m.hero_url.as_deref()).filter(|url| Some(*url) != game.game.art_square.as_deref());
+    backdrop_chain(ctx, game, hero)
+}
+
+fn backdrop_chain(ctx: &ArtContext<'_>, game: &CollectionGame, hero: Option<&str>) -> Vec<ImageRef> {
     let info = &game.game;
     let mut chain = Vec::new();
-
-    let hero = game.metadata.as_deref().and_then(|m| m.hero_url.as_deref());
     let fallback = gamedb_original_fallback(game, "hero", hero, "720p");
     let managed = [game.art.as_deref().and_then(|a| a.hero_url.as_deref()), hero, fallback.as_deref()];
     for value in managed.into_iter().flatten().filter(|v| !v.is_empty()) {
@@ -531,6 +536,7 @@ mod tests {
                 ImageRef::Url("https://cdn/store".into()),
             ]
         );
+        assert_eq!(stage_backdrops(&ctx, &g), stage_art(&ctx, &g)[..2]);
         let manual = game_with("y", "sideload", |_, _, md, _, _| {
             md.cover_url = Some(format!("{cdn}t_original/co1.jpg"));
             md.hero_url = Some(format!("{cdn}t_original/ar1.jpg"));
@@ -604,6 +610,50 @@ mod tests {
         let fallback = ImageRef::Url(format!("{cdn}t_cover_big_2x/co1.jpg"));
         assert_eq!(sources(false), [store.clone(), original.clone(), fallback.clone(), ImageRef::Fallback]);
         assert_eq!(sources(true), [original, fallback, store, ImageRef::Fallback]);
+    }
+
+    #[test]
+    fn covers_alone_do_not_qualify_for_showcase() {
+        let (_d, paths) = setup();
+        let ctx = ArtContext::new(&paths, None);
+        let cover = "https://example.org/portrait.png";
+        for index in 0..3 {
+            let game = game_with("x", "sideload", |info, _, _, _, overrides| match index {
+                0 => overrides.art_cover = Some(cover.into()),
+                1 => info.art_cover = Some(cover.into()),
+                _ => info.art_square = Some(cover.into()),
+            });
+            assert!(has_stage_art(&ctx, &game));
+            assert_eq!(stage_art(&ctx, &game), [ImageRef::Url(cover.into())]);
+            assert!(stage_backdrops(&ctx, &game).is_empty());
+        }
+    }
+
+    #[test]
+    fn showcase_skips_a_square_reused_as_a_metadata_hero_but_keeps_a_custom_one() {
+        let (_d, paths) = setup();
+        let ctx = ArtContext::new(&paths, None);
+        let square = "https://cdn/square.jpg";
+        let hero = "https://cdn/hero.jpg";
+        let cover = "https://cdn/override.jpg";
+        let urls = |values: &[&str]| values.iter().map(|s| ImageRef::Url((*s).into())).collect::<Vec<_>>();
+        for (custom, fetched, showcase, classic) in [
+            (None, square, urls(&[]), urls(&[square, cover])),
+            (None, hero, urls(&[hero]), urls(&[hero, cover, square])),
+            (Some(square), square, urls(&[square]), urls(&[square, cover])),
+            (Some(square), hero, urls(&[square, hero]), urls(&[square, hero, cover])),
+        ] {
+            let game = game_with("x", "legendary", |info, art, metadata, _, overrides| {
+                info.art_square = Some(square.into());
+                info.art_cover = Some(square.into());
+                overrides.art_cover = Some(cover.into());
+                art.hero_url = custom.map(str::to_owned);
+                metadata.hero_url = Some(fetched.into());
+            });
+            assert!(has_stage_art(&ctx, &game));
+            assert_eq!(stage_art(&ctx, &game), classic);
+            assert_eq!(stage_backdrops(&ctx, &game), showcase);
+        }
     }
 
     #[test]

@@ -394,6 +394,9 @@ impl ImageStore {
             if bytes <= MAX_BYTES {
                 break;
             }
+            if self.ready.get(&entry.id).is_some_and(|(image, _)| self.displayed(image)) {
+                continue;
+            }
             if let Some((old, size)) = self.ready.remove(&entry.id) {
                 bytes -= size;
                 self.bytes -= size;

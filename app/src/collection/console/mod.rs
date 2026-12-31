@@ -191,6 +191,7 @@ impl CollectionView {
             pointer::clear_router(window);
             look::clear();
             console::themes::forget();
+            self.images.pin_showcase([], []);
             self.console = ConsoleUi::default();
             // Textures only console mode draws: logos, wide covers and reflections.
             self.images.clear_physical_logos();

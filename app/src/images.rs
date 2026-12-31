@@ -188,6 +188,10 @@ pub struct ImageStore {
     failed: HashSet<SharedString>,
     failed_logos: VecDeque<SharedString>,
     evicted: Vec<Arc<RenderImage>>,
+    // Only the two displayed Showcase pairs and their one successor.
+    showcase: Vec<SharedString>,
+    // A physical logo can be replaced under the same ID during revalidation.
+    displayed: Vec<std::sync::Weak<RenderImage>>,
     adaptive_sizes: VecDeque<(SharedString, Size<DevicePixels>)>,
     /// When each ready texture was last asked for.
     used: HashMap<SharedString, Instant>,
@@ -219,6 +223,8 @@ impl ImageStore {
             failed: HashSet::new(),
             failed_logos: VecDeque::new(),
             evicted: Vec::new(),
+            showcase: Vec::new(),
+            displayed: Vec::new(),
             adaptive_sizes: VecDeque::new(),
             used: HashMap::new(),
             sources: HashMap::new(),
@@ -429,14 +435,48 @@ impl ImageStore {
         }
     }
 
+    /// Showcase owns these request IDs. Discard just the IDs leaving the three
+    /// slots, never a regular texture or another consumer of a shared loader job.
+    pub(crate) fn pin_showcase<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a SharedString>,
+        displayed: impl IntoIterator<Item = &'a Arc<RenderImage>>,
+    ) {
+        self.displayed.clear();
+        self.displayed.extend(displayed.into_iter().map(Arc::downgrade));
+        let ids = ids.into_iter();
+        let mut next = smallvec::SmallVec::<[SharedString; 6]>::new();
+        next.extend(ids.cloned());
+        if self.showcase == next.as_slice() {
+            return;
+        }
+        let mut old = std::mem::take(&mut self.showcase);
+        old.retain(|id| !next.contains(id));
+        if !old.is_empty() {
+            self.invalidate_matching(|id| old.contains(id));
+        }
+        old.clear();
+        old.extend(next);
+        self.showcase = old;
+    }
+
+    fn displayed(&self, image: &Arc<RenderImage>) -> bool {
+        self.displayed.iter().any(|held| held.as_ptr() == Arc::as_ptr(image))
+    }
+
+    fn in_use(&self, id: &SharedString, now: Instant) -> bool {
+        self.showcase.contains(id)
+            || self.used.get(id).is_some_and(|t| now.duration_since(*t) < IN_USE)
+            || self.ready.get(id).is_some_and(|(image, _)| self.displayed(image))
+    }
+
     /// Drops the oldest textures over [`KEEP_LATEST`], then the oldest of the others over [`BUDGET_BYTES`]; never one still on screen ([`IN_USE`]), and the newest one always stays.
     fn evict(&mut self) {
         let now = Instant::now();
-        let in_use = |s: &Self, id: &SharedString| s.used.get(id).is_some_and(|t| now.duration_since(*t) < IN_USE);
         for (prefix, keep) in KEEP_LATEST {
             let of_kind: Vec<SharedString> = self.order.iter().filter(|k| k.starts_with(prefix)).cloned().collect();
             for id in of_kind.iter().take(of_kind.len().saturating_sub(keep)) {
-                if in_use(self, id) {
+                if self.in_use(id, now) {
                     continue;
                 }
                 self.remove(id);
@@ -447,7 +487,7 @@ impl ImageStore {
         let mut budgeted: usize = self.order.iter().filter(|k| !kept_by_count(k)).map(|k| size(self, k)).sum();
         while budgeted > BUDGET_BYTES {
             let others = self.order.iter().filter(|k| !kept_by_count(k)).count();
-            let Some(at) = self.order.iter().position(|k| !kept_by_count(k) && !in_use(self, k)).filter(|_| others > 1) else { break };
+            let Some(at) = self.order.iter().position(|k| !kept_by_count(k) && !self.in_use(k, now)).filter(|_| others > 1) else { break };
             if let Some(old) = self.order.remove(at) {
                 budgeted -= size(self, &old);
                 if let Some((image, _)) = self.ready.get(&old).filter(|_| old.starts_with("ac:")) {
@@ -470,14 +510,21 @@ impl ImageStore {
 
     /// Frees GPU atlas space of evicted textures (needs the window).
     pub fn drop_evicted(&mut self, window: &mut Window) {
-        for img in self.evicted.drain(..) {
-            let _ = window.drop_image(img);
-        }
+        // A refreshed composite may still be the outgoing caption for one fade.
+        self.evicted.retain(|img| {
+            if self.displayed.iter().any(|held| held.as_ptr() == Arc::as_ptr(img)) {
+                return true;
+            }
+            let _ = window.drop_image(img.clone());
+            false
+        });
     }
 
     /// Takes every texture out of the store, ready and evicted, for the caller to free from the GPU atlas (when the store's owner goes away).
     pub fn drain_all(&mut self) -> Vec<Arc<RenderImage>> {
         self.order.clear();
+        self.showcase.clear();
+        self.displayed.clear();
         self.used.clear();
         self.sources.clear();
         self.recheck.clear();
@@ -494,7 +541,7 @@ impl ImageStore {
 
     /// [`forget_prefix`](Self::forget_prefix) for the ids `hit` says yes to.
     pub fn forget_matching(&mut self, hit: impl Fn(&str) -> bool) {
-        let ids: Vec<SharedString> = self.ready.keys().filter(|k| hit(k)).cloned().collect();
+        let ids: Vec<SharedString> = self.ready.keys().filter(|k| hit(k) && !self.showcase.contains(k)).cloned().collect();
         for id in ids {
             self.remove(&id);
             self.order.retain(|k| k != &id);
@@ -503,7 +550,20 @@ impl ImageStore {
 
     /// Forgets every texture whose id starts with one of `prefixes`: ready, failed and in flight (its result is dropped, and a load not started yet is cancelled so it does not hold up the next ones), so the next request loads the image again.
     pub fn invalidate(&mut self, prefixes: &[String]) {
-        self.invalidate_matching(|k| prefixes.iter().any(|p| k.starts_with(p.as_str())));
+        // A library reload creates a new Showcase generation. Keep the old
+        // slide intact until it leaves the screen, including a fade in progress.
+        let pinned = self.showcase.clone();
+        self.invalidate_matching(|k| !pinned.contains(k) && prefixes.iter().any(|p| k.starts_with(p.as_str())));
+    }
+
+    /// Drop a rejected pair even if it failed synchronously before being pinned.
+    pub(crate) fn reject_showcase(&mut self, ids: &[SharedString; 2]) {
+        for id in ids {
+            self.cancel_pending(id);
+        }
+        if ids.iter().any(|id| self.ready.contains_key(id) || self.failed.contains(id)) {
+            self.invalidate_matching(|k| ids.contains(k));
+        }
     }
 
     /// Stop only an outstanding request. Keep a result that already entered the cache.
@@ -541,7 +601,7 @@ impl ImageStore {
     /// they differ. Textures are keyed by game, not by image, so a reset
     /// custom cover keeps its id while its picture changes.
     pub fn recheck_sources(&mut self) {
-        self.recheck = self.sources.keys().cloned().collect();
+        self.recheck = self.sources.keys().filter(|k| !self.showcase.contains(k)).cloned().collect();
     }
 
     /// The hash of the chain the texture `id` was loaded from: the same for the
@@ -682,6 +742,94 @@ mod tests {
         s.invalidate(&["ac:1:".into()]);
         assert_eq!(s.evicted_adaptive_size(&id), None);
         assert!(s.evicted_adaptive_size(&"ac:2:10x15".into()).is_some());
+    }
+
+    #[test]
+    fn three_showcase_pairs_survive_count_and_byte_pressure_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut images, _rx) = store(dir.path());
+        let ids: Vec<SharedString> =
+            ["s:old:showcase", "l:old:showcase", "s:now:showcase", "l:now:showcase", "s:next:showcase", "l:next:showcase"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        images.pin_showcase(&ids, []);
+        for id in &ids {
+            ready(&mut images, id, 4096);
+        }
+        for i in 0..12 {
+            ready(&mut images, &format!("s:other:{i}"), 4096);
+            ready(&mut images, &format!("ac:other:{i}"), 1 << 20);
+            // Simulate a full Grid without allocating its pixel buffers.
+            let entry = images.ready.get_mut(format!("ac:other:{i}").as_str()).unwrap();
+            images.bytes += (8 << 20) - entry.1;
+            entry.1 = 8 << 20;
+            images.evict();
+            images.evicted.clear();
+            assert!(ids.iter().all(|id| images.ready.contains_key(id)));
+        }
+        images.pin_showcase(&ids[2..], []);
+        assert!(ids[..2].iter().all(|id| !images.ready.contains_key(id)));
+        assert!(ids[2..].iter().all(|id| images.ready.contains_key(id)));
+        images.pin_showcase([], []);
+        assert!(ids.iter().all(|id| !images.ready.contains_key(id)));
+        assert!(images.ready.contains_key("s:other:11"));
+        assert!(images.bytes <= BUDGET_BYTES + 2 * 4096);
+    }
+
+    #[test]
+    fn rotating_showcase_generations_hold_only_three_pairs_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut images, _rx) = store(dir.path());
+        for i in 0..128 {
+            let ids: Vec<SharedString> = (i..i + 3)
+                .flat_map(|n| [format!("s:g:showcase-{n}:3840x2160"), format!("l:g:showcase:{n}:720x480")])
+                .map(Into::into)
+                .collect();
+            images.pin_showcase(&ids, []);
+            for id in &ids {
+                if !images.ready.contains_key(id) {
+                    ready(&mut images, id, 256);
+                    images.sources.insert(id.clone(), 1);
+                }
+            }
+            ready(&mut images, "s:g:normal", 256);
+            images.recheck_sources();
+            images.invalidate(&["s:g:".into(), "l:g:".into()]);
+            assert!(images.recheck.is_empty());
+            assert_eq!(images.ready.len(), 6);
+            assert_eq!(images.sources.len(), 6);
+            assert_eq!(images.bytes, 6 * 256);
+            assert!(ids.iter().all(|k| images.ready.contains_key(k)));
+            assert_eq!(images.evicted.len(), if i == 0 { 1 } else { 3 });
+            images.evicted.clear();
+        }
+        images.pin_showcase([], []);
+        assert_eq!(images.evicted.len(), 6);
+        assert_eq!(images.bytes, 0);
+        assert!(images.sources.is_empty());
+    }
+
+    #[test]
+    fn timeout_and_wake_discard_only_their_exact_pair_including_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut rx) = store(dir.path());
+        let current: [SharedString; 2] = ["s:visible".into(), "l:visible".into()];
+        let next: [SharedString; 2] = ["s:next:1920x1080".into(), "l:next:600x180".into()];
+        s.pin_showcase(current.iter().chain(&next), []);
+        for id in &current {
+            ready(&mut s, id, 400);
+        }
+        ready(&mut s, &next[1], 400);
+        request(&mut s, dir.path(), &next[0]);
+        let late = futures::executor::block_on(rx.next()).unwrap();
+        s.reject_showcase(&next);
+        s.pin_showcase(&current, []);
+        s.on_loaded(late);
+        assert!(next.iter().all(|id| !s.pending.contains_key(id) && !s.is_failed(id) && !s.ready.contains_key(id)));
+        assert!(current.iter().all(|id| s.ready.contains_key(id)));
+        s.pin_showcase([], []);
+        assert!(s.ready.is_empty());
     }
 
     #[test]

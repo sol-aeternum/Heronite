@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -24,6 +24,7 @@ use showcase::Showcase;
 /// saver can stay up.
 const SLIDE_FPS: f32 = 15.;
 const MAX_SLIDES: usize = 60;
+const LAYER_FADE_MS: u64 = 1400;
 
 pub(super) struct Idle {
     mode: IdleMode,
@@ -159,10 +160,15 @@ impl CollectionView {
         }
         let (games, slide) = themes::read(&self.app_paths, |p| (p.idle_games, p.idle_slide()));
         let mut order = if mode == IdleMode::Attract { self.idle_keys(games, layout) } else { Vec::new() };
+        let attract = mode == IdleMode::Attract;
         let mode = if order.is_empty() { IdleMode::Dim } else { mode };
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64);
         let showcase = match layout {
-            IdleLayout::Showcase => Some(Round::new(std::mem::take(&mut order), seed)),
+            IdleLayout::Showcase => attract.then(|| {
+                let mut round = Round::new(std::mem::take(&mut order), seed);
+                round.source = self.art.clone();
+                round
+            }),
             IdleLayout::Classic => {
                 order.sort();
                 order = shuffled(order, seed);
@@ -187,8 +193,8 @@ impl CollectionView {
     /// Cancel on input: the next idle tick can reshuffle before the next draw.
     pub(super) fn wake_idle(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(idle) = self.console.controls.idle.take() else { return false };
-        if let Some(id) = idle.showcase.and_then(Round::pending_stage) {
-            self.images.cancel_pending(&id);
+        if idle.showcase.is_some() {
+            self.images.pin_showcase([], []);
         }
         self.images.keep_physical_preload(None, None);
         cx.notify();
@@ -247,10 +253,20 @@ impl CollectionView {
     /// The idle layer, drawn over everything while it shows.
     pub(in super::super) fn render_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mut idle = self.console.controls.idle.take()?;
+        if idle.showcase.as_ref().is_some_and(|r| !r.source.same_as(&self.art)) {
+            let games = themes::read(&self.app_paths, |p| p.idle_games);
+            let keys = self.idle_keys(games, IdleLayout::Showcase);
+            if idle.reload_showcase(self.art.clone(), keys, &mut self.images) {
+                idle._timer = Some(Self::slide_timer(idle.slide, cx));
+            }
+        }
+        if let Some(round) = &mut idle.showcase {
+            round.start_layer(Instant::now());
+        }
         self.prepare_idle_art(&mut idle, window, cx);
         let idle = self.console.controls.idle.insert(idle);
         let mode = idle.mode;
-        let waiting = idle.showcase.is_some() && idle.slides.cur.is_none();
+        let waiting = idle.showcase.as_ref().is_some_and(|r| idle.slides.cur.is_none() || r.fade_first);
         let layer = div()
             .id("console-idle")
             .absolute()
@@ -263,7 +279,7 @@ impl CollectionView {
             IdleMode::Attract => layer.child(Self::slide(idle, window)),
             _ => layer,
         };
-        Some(motion::fade_in("console-idle", layer, 1400))
+        Some(motion::fade_in("console-idle", layer, LAYER_FADE_MS))
     }
 
     /// One fade drives both the image and its caption. Only Classic changes corners.
@@ -323,6 +339,9 @@ impl CollectionView {
                 None => layer.child(Self::idle_clock(label, shown)),
             }
         };
+        if first_showcase && motion::on() && idle.showcase.as_ref().is_some_and(|r| r.fade_first) {
+            return motion::fade_in("console-showcase-first", draw(base, 1.), 1600);
+        }
         if !motion::on() || first_showcase {
             return draw(base, 1.).into_any_element();
         }

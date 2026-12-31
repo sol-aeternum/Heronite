@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::CollectionGame;
 
+use super::super::super::art::ShowcaseRequest;
 use super::super::super::hero::logo_element;
 use crate::console::kit::{self, u};
 use crate::console::look;
@@ -15,13 +16,14 @@ use crate::theme;
 pub(super) struct Showcase {
     system: Option<SharedString>,
     genre: Option<SharedString>,
-    logo: Arc<RenderImage>,
+    pub(super) logo: Arc<RenderImage>,
+    pub(super) request: ShowcaseRequest,
 }
 
 impl Showcase {
-    pub(super) fn new(logo: Arc<RenderImage>, game: Option<&CollectionGame>, system: Option<String>) -> Self {
+    pub(super) fn new(request: ShowcaseRequest, logo: Arc<RenderImage>, game: Option<&CollectionGame>, system: Option<String>) -> Self {
         let genre = game.and_then(|g| first_label(g.genres()));
-        Self { logo, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()) }
+        Self { request, logo, system: system.map(|s| s.to_uppercase().into()), genre: genre.map(|s| s.to_owned().into()) }
     }
 
     // Fit keeps the transparent canvas. Use the same alpha floor as logo trimming.
@@ -156,7 +158,8 @@ mod tests {
         };
         let plain = logo(255);
         let composite = logo(255);
-        let mut current = Showcase::new(plain.clone(), None, None);
+        let request = super::ShowcaseRequest::new(&"sample".into(), 1, (600, 180), (1920, 1080));
+        let mut current = Showcase::new(request, plain.clone(), None, None);
         let outgoing = current.clone();
         current.refresh(None);
         assert!(Arc::ptr_eq(&plain, &current.logo));
@@ -164,6 +167,42 @@ mod tests {
         current.refresh(Some(ImageSource::Render(logo(0))));
         assert!(Arc::ptr_eq(&composite, &current.logo));
         assert!(Arc::ptr_eq(&plain, &outgoing.logo));
+    }
+
+    #[test]
+    fn showcase_labels_describe_the_installed_copy_and_skip_unknown_emulators() {
+        use super::{Arc, RenderImage, Showcase, ShowcaseRequest};
+        use heronite_data::organize::{GameExtras, Organize};
+        use heronite_data::{json_store, DataPaths, Library};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        json_store::write(&paths.sideload_library(), &json!({"games":[{"app_name":"a","runner":"sideload","title":"A"}]})).unwrap();
+        json_store::write(
+            &paths.metadata(),
+            &json!({"games":{"sideload:a":{"appName":"a","runner":"sideload","platforms":["PlayStation 4", "PC"],"genres":["Racing"]}}}),
+        )
+        .unwrap();
+        let lib = Library::load(&paths).unwrap();
+        let mut game = lib.get("sideload_a").unwrap().as_ref().clone();
+        let mut extras = GameExtras::default();
+        let label = |game: &heronite_data::CollectionGame, extras: &GameExtras| {
+            let org = Organize { extras: Some(extras), ..Default::default() };
+            let mark = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(2, 2))]));
+            let req = ShowcaseRequest::new(&"a".into(), 1, (600, 180), (1920, 1080));
+            Showcase::new(req, mark, Some(game), org.copy_system(game))
+        };
+        Arc::make_mut(&mut game.game).install.platform = Some("linux".into());
+        let linux = label(&game, &extras);
+        assert_eq!(linux.system.as_deref(), Some("LINUX"));
+        assert_eq!(linux.genre.as_deref(), Some("Racing"));
+        game.launch_kind = Some("emulator".into());
+        extras.systems.insert(game.key.clone(), "Saturn".into());
+        assert_eq!(label(&game, &extras).system.as_deref(), Some("SATURN"));
+        extras.systems.insert(game.key.clone(), "Other".into());
+        assert!(label(&game, &extras).system.is_none());
+        assert_eq!(linux.system.as_deref(), Some("LINUX"));
     }
 
     #[test]
