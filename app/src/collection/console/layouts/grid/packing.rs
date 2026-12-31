@@ -81,8 +81,15 @@ impl Packing {
 
     /// Rendering and vertical navigation share the same origin inside the usable grid.
     pub(super) fn row_inset(&self, row: usize) -> f32 {
-        let last = &self.cells[self.rows[row].end - 1];
-        let used = last.centre + last.w * 0.5;
+        let width = |r: usize| {
+            let last = &self.cells[self.rows[r].end - 1];
+            last.centre + last.w * 0.5
+        };
+        let mut used = width(row);
+        if row > 0 && row + 1 == self.rows.len() {
+            // Align a short final row with the row above. A wider one needs its own space.
+            used = used.max(width(row - 1));
+        }
         (self.space.room - used).max(0.) * 0.5
     }
 
@@ -224,6 +231,8 @@ mod tests {
         // down to the first (closer) centre, not the second column.
         let varied = Packing::new(&games(5), SPACE, 0, |key| Some(if key.as_ref() < "3" { (1, 2) } else { (7, 5) }));
         assert_eq!(varied.rows, [0..3, 3..5]);
+        assert_eq!(varied.row_inset(0), 72.5);
+        assert_eq!(varied.row_inset(1), 49.); // A wider final row stays centred.
         assert_eq!(varied.vertical(1, 1, &mut None), 3);
         assert_eq!(varied.vertical(2, 1, &mut None), 4);
         let empty = Packing::new(&[], SPACE, 0, mixed);
@@ -252,29 +261,45 @@ mod tests {
     }
 
     #[test]
-    fn every_row_centres_even_sparse_tails_and_single_covers() {
+    fn a_short_last_row_starts_at_the_left_edge_of_the_row_above() {
         // Three portraits use 486 px. The last two narrow fronts use 244 px.
         let pack = |room| Packing::new(&games(5), Space { room, ..SPACE }, 0, |key| Some(if key.as_ref() < "3" { (2, 3) } else { (1, 2) }));
-        let wide = pack(520.);
-        assert_eq!(wide.rows, [0..3, 3..5]);
-        assert_eq!(wide.row_inset(0), 17.);
-        assert_eq!(wide.row_inset(1), 138.);
-        assert_eq!(wide.vertical(1, 1, &mut None), 3); // Equidistant, so the earlier game wins.
-        let narrow = pack(488.);
-        assert_eq!(narrow.rows, wide.rows);
-        assert_eq!(narrow.row_inset(1), 122.); // Exactly half full.
+        let plan = pack(520.);
+        assert_eq!(plan.rows, [0..3, 3..5]);
+        assert_eq!(plan.row_inset(0), 17.);
+        assert_eq!(plan.row_inset(1), 17.);
+        assert_eq!(plan.vertical(1, 1, &mut None), 4);
+        assert_eq!(plan.vertical(3, -1, &mut None), 0);
+
+        let resized = pack(620.);
+        assert_eq!(resized.rows, [0..4, 4..5]);
+        assert_eq!(resized.row_inset(1), 1.5);
+        let single = pack(788.);
+        assert_eq!(single.rows.len(), 1);
+        assert_eq!(single.row_inset(0), 20.);
+    }
+
+    #[test]
+    fn a_lone_tail_uses_its_drawn_position_and_remembers_the_return_column() {
+        let plan = Packing::new(&games(4), SPACE, 0, |_| None);
+        assert_eq!(plan.row_inset(1), 17.);
+        assert_eq!(plan.vertical(3, -1, &mut None), 0);
+        let mut aim = None;
+        assert_eq!(plan.vertical(2, 1, &mut aim), 3);
+        assert_eq!(plan.vertical(3, -1, &mut aim), 2);
         let one = Packing::new(&games(1), Space { room: 240., ..SPACE }, 0, |_| None);
         assert_eq!(one.row_inset(0), 45.);
     }
 
     #[test]
-    fn a_late_wide_cover_starts_a_centred_row_and_keeps_the_return_column() {
+    fn a_late_wide_cover_aligns_with_the_repacked_row_above() {
         let keys = games(9);
         let cold = Packing::new(&keys, SPACE, 0, |_| None);
         let ready = Packing::new(&keys, SPACE, 1, |key| (key.as_ref() == "8").then_some((7, 5)));
         assert_eq!(cold.rows[2], 6..9);
         assert_eq!(ready.rows[3], 8..9);
-        assert_eq!(ready.row_inset(3), 159.);
+        assert_eq!(ready.row_inset(2), 101.);
+        assert_eq!(ready.row_inset(3), 101.);
         let pitch = SPACE.line_height();
         assert_eq!(ready.anchored_offset(&cold, 8, 2. * pitch, pitch, pitch, 0.), Some(3. * pitch));
 
@@ -309,11 +334,14 @@ mod tests {
                 let space = Space { room: width / scale - 92., strips, scale, ..SPACE };
                 let p = Packing::new(&keys, space, 0, mixed);
                 assert!(p.rows.iter().cloned().flatten().eq(0..keys.len()));
+                let mut previous = 0.;
                 for (r, row) in p.rows.iter().enumerate() {
                     let cells = &p.cells[row.clone()];
                     let used = cells.iter().map(|c| c.w + GAP).sum::<f32>() - GAP;
                     assert!(used <= space.room + 0.001);
-                    assert!((used + 2. * p.row_inset(r) - space.room).abs() < 0.001);
+                    let span = if row.end == keys.len() { used.max(previous) } else { used };
+                    assert!((span + 2. * p.row_inset(r) - space.room).abs() < 0.001);
+                    previous = used;
                     if let Some(next) = p.cells.get(row.end) {
                         assert!(used + GAP + next.w > space.room);
                     }

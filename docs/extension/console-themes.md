@@ -188,7 +188,8 @@ A few options exist for themes that copy a console's look:
 
 - `tiles.compactGrid` defaults to `false`. With `tiles.fit` set to `"whole"`,
   turn it on to align covers along the bottom of each row on Grid tabs.
-  Every row is centered with fixed gaps, even if it has just one cover.
+  Rows are centered with fixed gaps. A narrower final row starts at the
+  left edge of the row above it. A single row stays centered.
   Each front cover sets its own width, so Compact grid ignores Shape
   (`tiles.shape`). Even in Landscape and Square themes, Grid tabs switch
   to front covers. Other layouts still use Shape. The normal cover has priority.
