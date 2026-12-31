@@ -81,12 +81,8 @@ impl Packing {
 
     /// Rendering and vertical navigation share the same origin inside the usable grid.
     pub(super) fn row_inset(&self, row: usize) -> f32 {
-        let range = &self.rows[row];
-        let last = &self.cells[range.end - 1];
+        let last = &self.cells[self.rows[row].end - 1];
         let used = last.centre + last.w * 0.5;
-        if range.len() == 1 || (range.end == self.cells.len() && used < self.space.room * 0.5) {
-            return 0.;
-        }
         (self.space.room - used).max(0.) * 0.5
     }
 
@@ -256,18 +252,39 @@ mod tests {
     }
 
     #[test]
-    fn rows_split_the_slack_except_for_single_games_and_sparse_tails() {
+    fn every_row_centres_even_sparse_tails_and_single_covers() {
         // Three portraits use 486 px. The last two narrow fronts use 244 px.
         let pack = |room| Packing::new(&games(5), Space { room, ..SPACE }, 0, |key| Some(if key.as_ref() < "3" { (2, 3) } else { (1, 2) }));
         let wide = pack(520.);
         assert_eq!(wide.rows, [0..3, 3..5]);
         assert_eq!(wide.row_inset(0), 17.);
-        assert_eq!(wide.row_inset(1), 0.);
+        assert_eq!(wide.row_inset(1), 138.);
+        assert_eq!(wide.vertical(1, 1, &mut None), 3); // Equidistant, so the earlier game wins.
         let narrow = pack(488.);
         assert_eq!(narrow.rows, wide.rows);
         assert_eq!(narrow.row_inset(1), 122.); // Exactly half full.
         let one = Packing::new(&games(1), Space { room: 240., ..SPACE }, 0, |_| None);
-        assert_eq!(one.row_inset(0), 0.);
+        assert_eq!(one.row_inset(0), 45.);
+    }
+
+    #[test]
+    fn a_late_wide_cover_starts_a_centred_row_and_keeps_the_return_column() {
+        let keys = games(9);
+        let cold = Packing::new(&keys, SPACE, 0, |_| None);
+        let ready = Packing::new(&keys, SPACE, 1, |key| (key.as_ref() == "8").then_some((7, 5)));
+        assert_eq!(cold.rows[2], 6..9);
+        assert_eq!(ready.rows[3], 8..9);
+        assert_eq!(ready.row_inset(3), 159.);
+        let pitch = SPACE.line_height();
+        assert_eq!(ready.anchored_offset(&cold, 8, 2. * pitch, pitch, pitch, 0.), Some(3. * pitch));
+
+        // A fresh move starts at the lone cover's centre. A round trip keeps the original column.
+        assert_eq!(ready.vertical(8, -3, &mut None), 1);
+        for (start, step) in [(7, 1), (0, 3)] {
+            let mut aim = None;
+            assert_eq!(ready.vertical(start, step, &mut aim), 8);
+            assert_eq!(ready.vertical(8, -step, &mut aim), start);
+        }
     }
 
     #[test]
@@ -296,9 +313,9 @@ mod tests {
                     let cells = &p.cells[row.clone()];
                     let used = cells.iter().map(|c| c.w + GAP).sum::<f32>() - GAP;
                     assert!(used <= space.room + 0.001);
+                    assert!((used + 2. * p.row_inset(r) - space.room).abs() < 0.001);
                     if let Some(next) = p.cells.get(row.end) {
                         assert!(used + GAP + next.w > space.room);
-                        assert!((used + 2. * p.row_inset(r) - space.room).abs() < 0.001);
                     }
                     for c in cells {
                         for v in [c.w, c.h - strips] {
