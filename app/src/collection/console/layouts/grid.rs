@@ -45,10 +45,9 @@ pub(crate) struct Nav {
     /// The filters changed: back to the top at once.
     pub restart: bool,
     pub cols: usize,
-    /// The last adaptive layout's focused row and geometry, so a reflow
-    /// reveals the same game even when the user didn't press a direction.
-    adaptive_focus: Option<AdaptiveFocus>,
-    adaptive_cache: Option<AdaptiveCache>,
+    // The last rendered geometry, even if input requested a fresher plan between frames.
+    adaptive_cache: Option<Rc<AdaptiveGeometry>>,
+    aim: Option<(usize, f32)>,
 }
 
 impl Default for Nav {
@@ -61,7 +60,7 @@ impl Default for Nav {
             reveal: false,
             restart: false,
             cols: 6,
-            adaptive_focus: None,
+            aim: None,
             adaptive_cache: None,
         }
     }
@@ -77,16 +76,8 @@ struct AdaptiveGeometry {
     gap: f32,
     line_h: f32,
     pad_y: f32,
-    room: f32,
-}
-
-/// Pack only when the order or ratios really change. Checking the current
-/// keys is cheap compared with resolving every game's platform on every
-/// frame of a scroll or focus animation.
-struct AdaptiveCache {
     keys: Vec<SharedString>,
     key: GeometryKey,
-    geometry: Rc<AdaptiveGeometry>,
 }
 
 struct GeometryKey {
@@ -96,35 +87,85 @@ struct GeometryKey {
     row_h: f32,
     header: bool,
     titles: TileTitles,
+    scale: f32,
+    viewport: f32,
 }
 
 impl GeometryKey {
     fn matches(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.library, &other.library)
-            && self.revision == other.revision
-            && self.room == other.room
+        Weak::ptr_eq(&self.library, &other.library) && self.revision == other.revision && self.same_space(other)
+    }
+
+    fn same_space(&self, other: &Self) -> bool {
+        self.room == other.room
+            && self.scale == other.scale
+            && self.viewport == other.viewport
             && self.row_h == other.row_h
             && self.header == other.header
             && self.titles == other.titles
     }
 }
 
-#[derive(Clone, Copy)]
-struct AdaptiveFocus {
-    index: usize,
-    row: usize,
-    line_h: f32,
-    room: f32,
-    viewport_h: f32,
+const TAIL: f32 = 24.;
+
+impl AdaptiveGeometry {
+    /// Shift in scroll pixels before layout. The old handle still describes the previous content height.
+    fn anchored_offset(&self, old: &Self, focus: usize, offset: f32, view: f32, pitch: f32, bottom: f32) -> Option<f32> {
+        if !self.key.same_space(&old.key) || self.keys != old.keys {
+            return None;
+        }
+        let row = old.packed.tile(focus)?.row;
+        let anchor = if (row + 1) as f32 * pitch > offset && (row as f32) * pitch < offset + view {
+            focus
+        } else {
+            // During a long glide the selected game may be several screens away.
+            let first = (offset / pitch).floor().max(0.) as usize;
+            old.packed.row(first.min(old.packed.row_count() - 1)).start
+        };
+        let shift = (self.packed.tile(anchor)?.row as f32 - old.packed.tile(anchor)?.row as f32) * pitch;
+        let max = (self.packed.row_count() as f32 * pitch + bottom - view).max(0.);
+        Some((offset + shift).clamp(0., max))
+    }
 }
 
-impl AdaptiveFocus {
-    fn reflowed(self, old: Self) -> bool {
-        // Moving the mouse to a new index doesn't itself scroll the grid.
-        (self.index == old.index && self.row != old.row)
-            || self.line_h != old.line_h
-            || self.room != old.room
-            || self.viewport_h != old.viewport_h
+impl Nav {
+    fn layout_adaptive(&mut self, geo: &Rc<AdaptiveGeometry>, restarted: bool) {
+        let previous = self.adaptive_cache.replace(geo.clone());
+        if restarted || geo.keys.is_empty() {
+            self.aim = None;
+            self.reveal = false;
+            self.scroll.reset();
+            return;
+        }
+        let Some(tile) = geo.packed.tile(self.index) else { return };
+        let goal =
+            Goal::RevealRange { start: tile.row as f32 * geo.line_h, end: (tile.row + 1) as f32 * geo.line_h, margin: geo.row_h * 0.35 };
+        let handle = self.scroll.handle();
+        let pitch = f32::from(u(geo.line_h));
+        let offset = -f32::from(handle.offset().y);
+        if !previous.as_ref().is_some_and(|old| Rc::ptr_eq(old, geo)) {
+            let measured = f32::from(handle.bounds().size.height);
+            let view = if measured > 0. { measured } else { geo.key.viewport };
+            if let Some(at) = previous.as_ref().and_then(|old| geo.anchored_offset(old, self.index, offset, view, pitch, u(TAIL).into())) {
+                self.scroll.repack(at, goal);
+            } else {
+                self.aim = None;
+                if self.toolbar.is_none() {
+                    self.scroll.jump(goal);
+                    self.reveal = false;
+                    return;
+                }
+            }
+        }
+        if std::mem::take(&mut self.reveal) {
+            // Avoid visiting every intermediate row during a long letter jump.
+            let current = (-f32::from(handle.offset().y) / pitch).max(0.) as usize;
+            if tile.row.abs_diff(current) > 10 || motion::reduced() {
+                self.scroll.jump(goal);
+            } else {
+                self.scroll.go(goal);
+            }
+        }
     }
 }
 
@@ -404,10 +445,12 @@ impl CollectionView {
             row_h,
             header: theme.tiles.header,
             titles: theme.tiles.titles,
+            scale: kit::scale() * window.scale_factor(),
+            viewport: self.adaptive_grid_viewport(window, panel).into(),
         };
         if let Some(cache) = &self.tab_nav(tab).grid.adaptive_cache {
             if cache.key.matches(&key) && cache.keys == keys {
-                return cache.geometry.clone();
+                return cache.clone();
             }
         }
         // Focus Lift can grow the tile by 7% on each side. Leave that
@@ -417,9 +460,7 @@ impl CollectionView {
         let pad_y = (GAP / 2.).max(row_h * 0.08 + 2.);
         let line_h = row_h + 2. * pad_y + label_room();
         let packed = PackedRows::new(keys.iter().map(|key| self.adaptive_tile_size(key, row_h, room)), room, gap, row_h);
-        let geometry = Rc::new(AdaptiveGeometry { packed, row_h, gap, line_h, pad_y, room });
-        self.tab_nav(tab).grid.adaptive_cache = Some(AdaptiveCache { keys: keys.to_vec(), key, geometry: geometry.clone() });
-        geometry
+        Rc::new(AdaptiveGeometry { packed, row_h, gap, line_h, pad_y, keys: keys.to_vec(), key })
     }
 
     pub(super) fn render_grid(&mut self, tab: usize, spec: &TabSpec, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -429,7 +470,6 @@ impl CollectionView {
         let cols = self.grid_cols(window, panel, rail);
         let keys = self.grid_keys(tab, spec);
         let adaptive = self.adaptive_covers_enabled().then(|| self.adaptive_grid_geometry(tab, window, panel, rail, &keys));
-        let viewport_h = adaptive.as_ref().map_or(0., |_| f32::from(self.adaptive_grid_viewport(window, panel)));
         let search = self.console.search.clone();
         let group = self.console.tab_navs.get(tab).map_or(0, |n| n.grid.filters.group);
         let group = group.checked_sub(1).and_then(|i| self.smart_groups.groups.get(i)).map(|g| g.name.clone());
@@ -442,39 +482,17 @@ impl CollectionView {
         nav.index = nav.index.min(keys.len().saturating_sub(1));
         let grid_focus = nav.toolbar.is_none();
         let restarted = std::mem::take(&mut nav.restart);
-        if restarted {
-            nav.scroll.reset();
-        }
         let (_, th) = self.console_tile_size();
         let nav = &mut self.tab_nav(tab).grid;
         if let Some(geo) = adaptive.as_ref() {
-            if let Some(tile) = geo.packed.tile(nav.index) {
-                let focus = AdaptiveFocus { index: nav.index, row: tile.row, room: geo.room, line_h: geo.line_h, viewport_h };
-                let reflow = nav.adaptive_focus.replace(focus).is_none_or(|old| focus.reflowed(old));
-                if nav.reveal || (grid_focus && reflow && !restarted) {
-                    nav.reveal = false;
-                    let goal = Goal::RevealRange {
-                        start: tile.row as f32 * geo.line_h,
-                        end: (tile.row + 1) as f32 * geo.line_h,
-                        margin: geo.row_h * 0.35,
-                    };
-                    let current = (-f32::from(nav.scroll.handle().offset().y) / f32::from(u(geo.line_h))).max(0.) as usize;
-                    // Don't pass thousands of covers (and their lazy image
-                    // requests) on a big letter jump or resize.
-                    if tile.row.abs_diff(current) > 10 {
-                        nav.scroll.jump(goal);
-                    } else {
-                        nav.scroll.go(goal);
-                    }
-                }
-            } else {
-                nav.adaptive_focus = None;
-            }
+            nav.layout_adaptive(geo, restarted);
         } else {
-            // A theme/global preference can change while this tab is open.
+            if restarted {
+                nav.scroll.reset();
+            }
             // The fixed mode's row numbers no longer match its old scroll.
-            let switched = nav.adaptive_focus.take().is_some();
-            nav.adaptive_cache = None;
+            let switched = nav.adaptive_cache.take().is_some_and(|old| !old.keys.is_empty());
+            nav.aim = None;
             nav.reveal |= switched;
             if nav.reveal && !keys.is_empty() {
                 nav.reveal = false;
@@ -640,7 +658,8 @@ impl CollectionView {
                 .flex()
                 .gap(u(geo.gap))
                 .h(u(geo.line_h))
-                .px(u(PAD))
+                .pl(u(PAD + geo.packed.row_inset(r)))
+                .pr(u(PAD))
                 .pt(u(geo.pad_y));
             for j in geo.packed.row(r) {
                 let key = &keys[j];
@@ -663,13 +682,14 @@ impl CollectionView {
             .child(rows)
             // Separate the tail from the virtual row extent; this makes the
             // last focus lift/label fully visible when scrolled to the end.
-            .child(div().flex_none().h(u(24.)))
+            .child(div().flex_none().h(u(TAIL)))
             .child(glide.driver())
     }
 
     fn grid_tile_pointer(&self, tile: Div, tab: usize, j: usize, on: bool) -> Div {
         let click = self.cover_click(move |this| {
             let nav = &mut this.tab_nav(tab).grid;
+            nav.aim = None;
             let moved = nav.toolbar.is_some() || nav.index != j;
             (nav.toolbar, nav.index, nav.reveal) = (None, j, true);
             moved
@@ -682,6 +702,7 @@ impl CollectionView {
             // No reveal: the grid does not scroll under the pointer.
             tile.on_mouse_move(self.cover_hover(move |this| {
                 let nav = &mut this.tab_nav(tab).grid;
+                nav.aim = None;
                 let moved = nav.toolbar.is_some() || nav.index != j;
                 (nav.toolbar, nav.index) = (None, j);
                 moved
@@ -833,21 +854,30 @@ impl CollectionView {
             // All rows keep the original key order, so left/right move
             // through neighbors (including the next/previous row at an
             // edge), retaining the fixed grid's existing wrap convention.
-            Pad::Left | Pad::Right => nav.index = super::step(i, n, pad.dir(), wrap),
+            Pad::Left | Pad::Right => {
+                nav.aim = None;
+                nav.index = super::step(i, n, pad.dir(), wrap);
+            }
             Pad::Up if adaptive.as_ref().map_or(i < cols, |geo| geo.packed.tile(i).is_none_or(|tile| tile.row == 0)) => {
                 nav.toolbar = Some(0);
             }
-            Pad::Up => nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols), |geo| geo.packed.vertical(i, -1)),
-            Pad::Down => nav.index = adaptive.as_ref().map_or_else(|| (i + cols).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 1)),
+            Pad::Up => nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols), |geo| geo.packed.vertical(i, -1, &mut nav.aim)),
+            Pad::Down => {
+                nav.index =
+                    adaptive.as_ref().map_or_else(|| (i + cols).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 1, &mut nav.aim))
+            }
             Pad::RT | Pad::LT if by_letter => {
+                nav.aim = None;
                 let letters: Vec<char> = keys.iter().map(|k| lib.get(k).map_or('#', |g| letter_of(&g.sort_key))).collect();
                 nav.index = jump_letter(&letters, i, pad == Pad::RT);
             }
             Pad::ScrollDown | Pad::RT => {
-                nav.index = adaptive.as_ref().map_or_else(|| (i + cols * 3).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 3));
+                nav.index = adaptive
+                    .as_ref()
+                    .map_or_else(|| (i + cols * 3).min(n.saturating_sub(1)), |geo| geo.packed.vertical(i, 3, &mut nav.aim));
             }
             Pad::ScrollUp | Pad::LT => {
-                nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols * 3), |geo| geo.packed.vertical(i, -3));
+                nav.index = adaptive.as_ref().map_or_else(|| i.saturating_sub(cols * 3), |geo| geo.packed.vertical(i, -3, &mut nav.aim));
             }
             Pad::A | Pad::X => {
                 if let Some(k) = keys.get(i) {
@@ -916,15 +946,72 @@ mod tests {
     // `gpui_kit::*` above brings gpui's own `test` macro.
     use core::prelude::v1::test;
 
+    fn plan(n: usize, width: f32) -> AdaptiveGeometry {
+        let key = GeometryKey {
+            library: Weak::new(),
+            revision: 0,
+            room: 320.,
+            row_h: 180.,
+            header: false,
+            titles: TileTitles::Never,
+            scale: 1.,
+            viewport: 400.,
+        };
+        let packed = PackedRows::new(std::iter::repeat_n((width, 180.), n), key.room, 10., 180.);
+        AdaptiveGeometry {
+            packed,
+            row_h: 180.,
+            gap: 10.,
+            line_h: 200.,
+            pad_y: 10.,
+            keys: (0..n).map(|i| i.to_string().into()).collect(),
+            key,
+        }
+    }
+
     #[test]
-    fn a_reflow_reveals_the_selected_game_but_a_mouse_hover_does_not_scroll() {
-        let old = AdaptiveFocus { index: 5, row: 1, line_h: 220., room: 1000., viewport_h: 600. };
-        assert!(!old.reflowed(old));
-        assert!(!AdaptiveFocus { index: 12, row: 2, ..old }.reflowed(old));
-        assert!(AdaptiveFocus { row: 2, ..old }.reflowed(old));
-        assert!(AdaptiveFocus { room: 800., ..old }.reflowed(old));
-        assert!(AdaptiveFocus { line_h: 260., ..old }.reflowed(old));
-        assert!(AdaptiveFocus { viewport_h: 500., ..old }.reflowed(old));
+    fn loading_anchors_the_visible_focus_or_first_visible_game_even_if_focus_stays_on_row_zero() {
+        let cold = plan(30, 100.);
+        let wide = plan(30, 140.);
+        let at = |i, offset| wide.anchored_offset(&cold, i, offset, 400., 200., 24.);
+        assert_eq!(at(12, 618.), Some(1018.));
+        assert_eq!(at(8, 418.), Some(818.));
+        assert_eq!(at(0, 418.), Some(618.));
+        assert_eq!(at(12, 400.), Some(600.));
+        assert_eq!(at(0, 0.), Some(0.));
+        assert_eq!(at(29, 1624.), Some(2624.));
+    }
+
+    #[test]
+    fn anchor_clamps_to_new_extent_and_ignores_key_or_space_changes() {
+        let wide = plan(30, 140.);
+        let mut narrow = plan(30, 100.);
+        let shift = |new: &AdaptiveGeometry| new.anchored_offset(&wide, 0, 3155., 625., 250., 30.);
+        assert_eq!(shift(&narrow), Some(1905.));
+        narrow.keys.swap(0, 1);
+        assert_eq!(shift(&narrow), None);
+        narrow.keys.swap(0, 1);
+        narrow.key.scale = 1.25;
+        assert_eq!(shift(&narrow), None);
+        narrow.key.scale = 1.;
+        narrow.key.viewport = 550.;
+        assert_eq!(shift(&narrow), None);
+        let empty = plan(0, 140.);
+        assert_eq!(empty.anchored_offset(&empty, 0, 0., 400., 200., 24.), None);
+    }
+
+    #[test]
+    fn repack_before_layout_uses_new_bounds_and_restart_wins() {
+        let mut nav = Nav { index: 0, aim: Some((0, 10.)), adaptive_cache: Some(Rc::new(plan(30, 100.))), ..Default::default() };
+        nav.scroll.handle().set_offset(point(px(0.), -u(1418.)));
+        let wide = Rc::new(plan(30, 140.));
+        nav.layout_adaptive(&wide, false);
+        assert_eq!(nav.scroll.handle().offset().y, -u(2018.));
+        nav.layout_adaptive(&wide, false);
+        assert_eq!(nav.scroll.handle().offset().y, -u(2018.));
+        nav.layout_adaptive(&wide, true);
+        assert_eq!(nav.scroll.handle().offset().y, px(0.));
+        assert_eq!(nav.aim, None);
     }
 
     /// Show, Sort and Favourites outlast console mode; Status, Category,

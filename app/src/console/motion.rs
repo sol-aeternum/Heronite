@@ -103,6 +103,17 @@ impl Glide {
         st.velocity = 0.;
     }
 
+    /// Move with a repacked row before layout, leaving an idle view at its new offset.
+    /// The driver resolves an existing goal against the new child bounds.
+    pub fn repack(&self, offset: f32, goal: Goal) {
+        self.set(offset);
+        let mut st = self.st.borrow_mut();
+        if st.goal.is_some() {
+            st.goal = Some(goal);
+            st.waits = 0;
+        }
+    }
+
     /// Glides `delta` px further (right stick on long text); repeated steps add up to where the last one was heading.
     pub fn by(&self, delta: f32) {
         let from = match self.st.borrow().goal {
@@ -415,7 +426,7 @@ pub fn mix(a: impl Into<Rgba>, b: impl Into<Rgba>, t: f32) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::reveal_range;
+    use super::{reveal_range, Axis, Glide, GlideState, Goal, Instant};
     use core::prelude::v1::test;
 
     #[test]
@@ -430,5 +441,39 @@ mod tests {
         assert_eq!(reveal_range(400., 600., 220., 0., 50.), 390.);
         assert_eq!(reveal_range(400., 600., 220., 500., 50.), 390.);
         assert_eq!(reveal_range(400., 600., 180., 0., 50.), 400.);
+    }
+
+    #[test]
+    fn repacking_retargets_a_moving_glide_without_resetting_its_speed() {
+        let glide = Glide::new(Axis::Y);
+        let last = Instant::now();
+        *glide.st.borrow_mut() =
+            GlideState { goal: Some(Goal::Reveal { ix: 4, margin: 40. }), velocity: 360., last: Some(last), ..Default::default() };
+        let goal = Goal::Reveal { ix: 6, margin: 40. };
+        glide.repack(810., goal);
+        let st = glide.st.borrow();
+        assert_eq!(st.goal, Some(goal));
+        assert_eq!(st.velocity, 360.);
+        assert_eq!(st.last, Some(last));
+        assert!(!st.snap);
+        assert_eq!(f32::from(glide.handle().offset().y), -810.);
+    }
+
+    #[test]
+    fn a_pending_jump_still_snaps_to_the_new_row() {
+        let glide = Glide::new(Axis::Y);
+        glide.jump(Goal::RevealRange { start: 80., end: 100., margin: 40. });
+        let goal = Goal::Reveal { ix: 6, margin: 40. };
+        glide.repack(720., goal);
+        assert!(glide.st.borrow().snap);
+        assert_eq!(glide.st.borrow().goal, Some(goal));
+    }
+
+    #[test]
+    fn repacking_an_idle_view_does_not_reveal_offscreen_focus() {
+        let glide = Glide::new(Axis::Y);
+        glide.repack(747., Goal::Reveal { ix: 0, margin: 40. });
+        assert!(glide.st.borrow().goal.is_none());
+        assert_eq!(f32::from(glide.handle().offset().y), -747.);
     }
 }

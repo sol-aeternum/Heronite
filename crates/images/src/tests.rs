@@ -85,9 +85,11 @@ fn loader_reports_the_successful_candidate_on_decode_and_thumb_hits() {
     let path = dir.path().join("picture.png");
     write_png(&path, 84, 60, |_, _| [1, 2, 3, 255]);
     let image = ImageRef::File(path);
+    let broken = dir.path().join("broken.png");
+    std::fs::write(&broken, b"broken PNG").unwrap();
     let loader = Loader::new(LoaderConfig::new(opts(dir.path())));
     let req = Request {
-        chain: vec![ImageRef::File(dir.path().join("missing.png")), image.clone()],
+        chain: vec![ImageRef::File(dir.path().join("missing.png")), ImageRef::File(broken), image.clone()],
         width: 20,
         height: 20,
         variant: Variant::Fit { ink: None },

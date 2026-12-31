@@ -55,6 +55,19 @@ impl PackedRows {
         if start < packed.tiles.len() {
             packed.rows.push(start..packed.tiles.len());
         }
+        // The last line starts underneath its predecessor unless it needs more room.
+        // Store actual tile positions so focus navigation and hit targets agree.
+        let mut previous = 0.;
+        for range in &packed.rows {
+            let last = packed.tiles[range.end - 1];
+            let width = last.x + last.width;
+            let used = if range.end == packed.tiles.len() { width.max(previous) } else { width };
+            let inset = (room - used).max(0.) * 0.5;
+            for tile in &mut packed.tiles[range.clone()] {
+                tile.x += inset;
+            }
+            previous = width;
+        }
         packed
     }
 
@@ -70,22 +83,29 @@ impl PackedRows {
         self.tiles.get(index).copied()
     }
 
+    pub fn row_inset(&self, row: usize) -> f32 {
+        self.tiles[self.rows[row].start].x
+    }
+
     /// Move to the tile whose center is closest in the row `delta` rows
     /// away. Clamp page movements at the ends; on the last row, Down stays
     /// on the current tile, instead of unexpectedly selecting its last game.
-    pub fn vertical(&self, index: usize, delta: isize) -> usize {
+    pub fn vertical(&self, index: usize, delta: isize, aim: &mut Option<(usize, f32)>) -> usize {
         let Some(tile) = self.tile(index) else { return index };
         let target = tile.row.saturating_add_signed(delta).min(self.rows.len() - 1);
         if target == tile.row {
             return index;
         }
-        let center = tile.center();
-        self.row(target)
+        let center = aim.filter(|(at, _)| *at == index).map_or_else(|| tile.center(), |(_, x)| x);
+        let next = self
+            .row(target)
             .min_by(|&a, &b| {
                 let distance = |i: usize| (self.tiles[i].center() - center).abs();
                 distance(a).total_cmp(&distance(b))
             })
-            .unwrap_or(index)
+            .unwrap_or(index);
+        *aim = Some((next, center));
+        next
     }
 
     /// Real elements are built for only the visible rows (with a little
@@ -125,19 +145,66 @@ mod tests {
         assert_eq!(rows.row_count(), 2);
         assert_eq!(rows.row(0), 0..3);
         assert_eq!(rows.row(1), 3..6);
-        assert_eq!(rows.tile(0), Some(Tile { row: 0, x: 0., width: 100., height: 150., top: 0. }));
-        assert_eq!(rows.tile(1), Some(Tile { row: 0, x: 110., width: 117., height: 117., top: 33. }));
-        assert_eq!(rows.tile(2), Some(Tile { row: 0, x: 237., width: 136., height: 96., top: 54. }));
-        assert_eq!(rows.tile(3).unwrap().x, 0.);
-        assert_eq!(rows.tile(5).unwrap().x, 256.);
+        assert_eq!(rows.tile(0), Some(Tile { row: 0, x: 3.5, width: 100., height: 150., top: 0. }));
+        assert_eq!(rows.tile(1), Some(Tile { row: 0, x: 113.5, width: 117., height: 117., top: 33. }));
+        assert_eq!(rows.tile(2), Some(Tile { row: 0, x: 240.5, width: 136., height: 96., top: 54. }));
+        assert_eq!(rows.tile(3).unwrap().x, 3.5);
+        assert_eq!(rows.tile(5).unwrap().x, 259.5);
         // Shorter tiles still navigate by their actual horizontal centers.
-        assert_eq!(rows.vertical(1, 1), 4);
-        assert_eq!(rows.vertical(2, 1), 5);
-        assert_eq!(rows.vertical(4, -1), 1);
+        assert_eq!(rows.vertical(1, 1, &mut None), 4);
+        assert_eq!(rows.vertical(2, 1, &mut None), 5);
+        assert_eq!(rows.vertical(4, -1, &mut None), 1);
         for i in 0..6 {
             let t = rows.tile(i).unwrap();
             assert_eq!(t.top + t.height, 150., "tile {i} rests on the common baseline");
         }
+    }
+
+    #[test]
+    fn rows_center_inside_the_available_width_and_short_tails_line_up() {
+        for (tail, expected) in [(vec![100.], 35.), (vec![100., 80.], 35.), (vec![200., 80.], 15.)] {
+            let rows = pack([120., 120.].into_iter().chain(tail), 320., 10.);
+            assert_eq!(rows.row_inset(0), 35.);
+            assert_eq!(rows.row_inset(1), expected);
+            assert_eq!(rows.tile(2).unwrap().x, expected);
+        }
+        assert_eq!(pack([100.], 320., 10.).row_inset(0), 110.);
+        let resized = pack([120., 120., 100.], 380., 10.);
+        assert_eq!(resized.row_count(), 1);
+        assert_eq!(resized.row_inset(0), 10.);
+    }
+
+    #[test]
+    fn vertical_aim_survives_rows_pages_and_a_single_tile_then_resets_on_horizontal_moves() {
+        // Three small covers, two large ones, three small ones, then a single cover.
+        let rows = pack([100., 100., 100., 200., 100., 100., 100., 100., 160.], 330., 10.);
+        let mut aim = None;
+        let mut i = 1;
+        for delta in [1, 1, 1, -1, -1, -1] {
+            i = rows.vertical(i, delta, &mut aim);
+        }
+        assert_eq!(i, 1);
+        assert_eq!(rows.vertical(1, 1, &mut aim), 3);
+        // A right press to tile 4 starts a new column.
+        assert_eq!(rows.vertical(4, -1, &mut aim), 2);
+        assert_eq!(rows.vertical(1, 3, &mut aim), 8);
+        assert_eq!(rows.vertical(8, -3, &mut aim), 1);
+    }
+
+    #[test]
+    fn navigation_uses_centered_coordinates_and_preserves_a_mixed_width_column() {
+        let rows = pack([130., 70., 120., 170., 160., 185., 160., 120., 100., 110.].into_iter().cycle().take(70), 410., 10.);
+        for start in rows.row(4) {
+            let mut aim = None;
+            let mut i = start;
+            for delta in [1, 1, 1, 3, -3, -1, -1, -1] {
+                i = rows.vertical(i, delta, &mut aim);
+            }
+            assert_eq!(i, start);
+        }
+        // Without the row offsets the second cover would aim at tile 2.
+        let shifted = pack([80., 80., 180., 80.], 340., 10.);
+        assert_eq!(shifted.vertical(1, 1, &mut None), 3);
     }
 
     #[test]
@@ -152,33 +219,33 @@ mod tests {
 
     #[test]
     fn vertical_navigation_uses_centers_not_column_indices() {
-        // Centers: [50, 160, 270] then [100, 260] then [50, 160, 270].
+        // Centers: [55, 165, 275] then [110, 270] then [55, 165, 275].
         let rows = pack([100., 100., 100., 200., 100., 100., 100., 100.], 330., 10.);
         assert_eq!(rows.row_count(), 3);
-        assert_eq!(rows.vertical(2, 1), 4);
-        assert_eq!(rows.vertical(4, -1), 2);
-        assert_eq!(rows.vertical(0, 1), 3);
-        assert_eq!(rows.vertical(3, 1), 5);
-        assert_eq!(rows.vertical(4, 1), 7);
-        assert_eq!(rows.vertical(5, 1), 5);
-        assert_eq!(rows.vertical(2, -1), 2);
+        assert_eq!(rows.vertical(2, 1, &mut None), 4);
+        assert_eq!(rows.vertical(4, -1, &mut None), 2);
+        assert_eq!(rows.vertical(0, 1, &mut None), 3);
+        assert_eq!(rows.vertical(3, 1, &mut None), 5);
+        assert_eq!(rows.vertical(4, 1, &mut None), 7);
+        assert_eq!(rows.vertical(5, 1, &mut None), 5);
+        assert_eq!(rows.vertical(2, -1, &mut None), 2);
     }
 
     #[test]
     fn ties_choose_the_first_tile_in_input_order() {
         // First row's only cover is centered over the gap in the next row.
         let rows = pack([210., 100., 100.], 210., 10.);
-        assert_eq!(rows.vertical(0, 1), 1);
+        assert_eq!(rows.vertical(0, 1, &mut None), 1);
     }
 
     #[test]
     fn jumps_across_rows_and_clamps_on_short_last_row() {
         let rows = pack([100.; 11], 320., 10.);
         assert_eq!(rows.row_count(), 4);
-        assert_eq!(rows.vertical(2, 3), 10);
-        assert_eq!(rows.vertical(10, -3), 1);
-        assert_eq!(rows.vertical(0, 99), 9);
-        assert_eq!(rows.vertical(9, -99), 0);
+        assert_eq!(rows.vertical(2, 3, &mut None), 10);
+        assert_eq!(rows.vertical(10, -3, &mut None), 1);
+        assert_eq!(rows.vertical(0, 99, &mut None), 9);
+        assert_eq!(rows.vertical(9, -99, &mut None), 0);
     }
 
     #[test]
@@ -186,12 +253,12 @@ mod tests {
         let empty = pack([], 500., 10.);
         assert_eq!(empty.row_count(), 0);
         assert!(empty.active_rows(10, 30, 0).is_empty());
-        assert_eq!(empty.vertical(0, 1), 0);
+        assert_eq!(empty.vertical(0, 1, &mut None), 0);
 
         let narrow = pack([100., 150., 210.], 0., 10.);
         assert_eq!(narrow.row_count(), 3);
         assert_eq!(narrow.tile(2).unwrap().width, 1.);
-        assert_eq!(narrow.vertical(0, 2), 2);
+        assert_eq!(narrow.vertical(0, 2, &mut None), 2);
         let invalid = pack([f32::NAN, 0., -1.], 500., 10.);
         assert_eq!(invalid.tile(0).unwrap().width, 1.);
         assert_eq!(invalid.tile(1).unwrap().width, 1.);
