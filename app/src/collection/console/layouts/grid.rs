@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::categories::{Categories, UNCATEGORIZED};
-use heronite_data::console_theme::{GridPanel, GridPanelArt, KeptFilters, TabSpec, TileShape, TileTitles};
+use heronite_data::console_theme::{GridPanel, GridPanelArt, KeptFilters, TabSpec, TileShape, TileTitles, SORT_SERIES_RELEASE};
 use heronite_data::{CollectionGame, Library};
 use heronite_i18n::{n_, tr};
 
@@ -331,6 +331,11 @@ fn rail_letters() -> impl Iterator<Item = char> {
     std::iter::once('#').chain('A'..='Z')
 }
 
+fn game_letter(game: &CollectionGame, sort: usize) -> char {
+    let name = if sort == SORT_SERIES_RELEASE { heronite_data::organize::series_sort_name(game) } else { &game.sort_key };
+    letter_of(name)
+}
+
 pub(super) fn letter_of(key: &str) -> char {
     let first = key.trim_start().chars().next().unwrap_or('#');
     heronite_data::fuzzy::fold(first.encode_utf8(&mut [0; 4]))
@@ -407,7 +412,7 @@ impl CollectionView {
     fn grid_letters(&self, tab: usize) -> bool {
         look::theme().layouts.jump_letters
             && self.console.search.is_empty()
-            && self.console.tab_navs.get(tab).is_none_or(|n| n.grid.filters.sort == 0)
+            && self.console.tab_navs.get(tab).is_none_or(|n| matches!(n.grid.filters.sort, 0 | SORT_SERIES_RELEASE))
     }
 
     fn grid_cols(&self, window: &Window, panel: bool, rail: bool) -> usize {
@@ -506,7 +511,7 @@ impl CollectionView {
                 }
             }
         }
-        let (index, toolbar) = (nav.index, nav.toolbar);
+        let (index, toolbar, sort) = (nav.index, nav.toolbar, nav.filters.sort);
         let focused = keys.get(index).cloned();
         self.console_focus_game(focused.clone(), cx);
 
@@ -573,7 +578,7 @@ impl CollectionView {
             } else {
                 self.grid_scroller(tab, &keys, cols, grid_focus, window)
             };
-            let current = game.as_ref().map_or('#', |g| letter_of(&g.sort_key));
+            let current = game.as_ref().map_or('#', |g| game_letter(g, sort));
             div()
                 .flex()
                 .flex_1()
@@ -868,7 +873,7 @@ impl CollectionView {
             }
             Pad::RT | Pad::LT if by_letter => {
                 nav.aim = None;
-                let letters: Vec<char> = keys.iter().map(|k| lib.get(k).map_or('#', |g| letter_of(&g.sort_key))).collect();
+                let letters: Vec<char> = keys.iter().map(|k| lib.get(k).map_or('#', |g| game_letter(g, nav.filters.sort))).collect();
                 nav.index = jump_letter(&letters, i, pad == Pad::RT);
             }
             Pad::ScrollDown | Pad::RT => {
@@ -1044,6 +1049,36 @@ mod tests {
             assert_eq!(kept.sort, sort);
         }
         assert_eq!(Filters::from_kept(KeptFilters { sort: SORT.len(), ..KeptFilters::default() }).sort, 0);
+    }
+
+    #[test]
+    fn series_letter_jumps_follow_the_group_and_standalone_sorting_name() {
+        use heronite_data::{json_store, DataPaths};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        let names = ["Zenith", "Dawn", "Quartz", "Venus", "Ivory", "The Witness", "Xenon"];
+        let games = names.map(|name| serde_json::json!({"runner":"sideload", "app_name":name, "title":name, "install":{}}));
+        json_store::write(&paths.sideload_library(), &serde_json::json!({"games":games})).unwrap();
+        json_store::write(
+            &paths.metadata(),
+            &serde_json::json!({"games":{
+                "sideload:Zenith":{"appName":"Zenith","runner":"sideload","series":"  Órbit "},
+                "sideload:Dawn":{"appName":"Dawn","runner":"sideload","series":"Orbit"},
+                "sideload:Quartz":{"appName":"Quartz","runner":"sideload","sortName":"Tide"},
+                "sideload:Ivory":{"appName":"Ivory","runner":"sideload","series":"The Witcher"}
+            }}),
+        )
+        .unwrap();
+        let lib = Library::load(&paths).unwrap();
+        let letters = |sort| names.map(|name| game_letter(lib.get(&format!("sideload_{name}")).unwrap(), sort));
+        assert_eq!(letters(0), ['Z', 'D', 'T', 'V', 'I', 'W', 'X']);
+        let series = letters(SORT_SERIES_RELEASE);
+        assert_eq!(series, ['O', 'O', 'T', 'V', 'W', 'W', 'X']);
+        assert_eq!(jump_letter(&series, 0, true), 2);
+        assert_eq!(jump_letter(&series, 3, true), 4);
+        assert_eq!(jump_letter(&series, 4, true), 6);
+        assert_eq!(jump_letter(&series, 6, false), 4);
     }
 
     #[test]

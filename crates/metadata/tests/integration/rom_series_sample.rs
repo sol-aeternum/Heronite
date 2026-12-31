@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::common::{Resp, Server};
-use heronite_data::{json_store, organize::series_release_order, paths::DataPaths, Library};
+use heronite_data::{json_store, organize::sort_series_release, paths::DataPaths, Library};
 use heronite_metadata::{launchbox, service::RomSeriesOptions, sources::download::DownloadProgress, MetadataService};
 use serde_json::{json, Value};
 
@@ -80,8 +80,8 @@ fn server(full_snapshot: Option<PathBuf>) -> (Server, Arc<AtomicUsize>) {
 }
 
 fn sorted_titles(lib: &Library) -> Vec<&str> {
-    let mut games: Vec<_> = lib.games.iter().collect();
-    games.sort_by(|a, b| series_release_order(a, b));
+    let mut games: Vec<_> = lib.games.iter().map(AsRef::as_ref).collect();
+    sort_series_release(&mut games, false);
     games.into_iter().map(|g| g.title.as_str()).collect()
 }
 

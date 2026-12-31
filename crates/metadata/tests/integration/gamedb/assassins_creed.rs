@@ -4,13 +4,14 @@
 //! earliest Windows release. No user paths or account data are included.
 
 use crate::common::{Resp, Server};
-use heronite_data::{json_store, library::Library, organize::series_release_order, paths::DataPaths};
+use heronite_data::{json_store, library::Library, organize::sort_series_release, paths::DataPaths};
 use heronite_metadata::MetadataService;
 use serde_json::{json, Value};
 
 fn sorted(paths: &DataPaths) -> Vec<(String, String, Option<String>)> {
-    let mut games = Library::load(paths).unwrap().games;
-    games.sort_by(|a, b| series_release_order(a, b));
+    let lib = Library::load(paths).unwrap();
+    let mut games: Vec<_> = lib.games.iter().map(AsRef::as_ref).collect();
+    sort_series_release(&mut games, false);
     games.iter().map(|g| (g.title.clone(), g.release_date().unwrap().to_owned(), g.metadata.as_ref().unwrap().series.clone())).collect()
 }
 
