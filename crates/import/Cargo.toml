@@ -3,7 +3,12 @@ name = "heronite-import"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Games of the other Linux launchers (Heroic, Lutris, Bottles, Faugus) brought into the Collection"
+# The tests in tests/ that need no feature are modules of src/lib.rs.
+autotests = false
+description = "Library imports from Heroic, Lutris, Bottles, Faugus, GOG Galaxy, Playnite and Playnite backups"
+
+[lib]
+doctest = false
 
 [dependencies]
 heronite-data = { path = "../data" }
@@ -21,16 +26,20 @@ serde.workspace = true
 # Bottles keeps its bottles' settings and Library in YAML.
 serde-saphyr = { workspace = true }
 chrono = { workspace = true }
-# Lutris keeps its library in SQLite; the library is compiled in (no system
+# Lutris and GOG Galaxy keep their libraries in SQLite, compiled in (no system
 # libsqlite3 needed by the packages or the AppImage).
 rusqlite = { workspace = true }
 # Playnite's built-in emulator profiles name their program by a pattern.
 regex = { workspace = true }
+# A Playnite backup is read in place. Only the selected pictures are staged.
+zip.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 # Faugus' launch arguments are a shell line.
 shlex = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+heronite-testing = { path = "../testing" }
 
 [lints]
 workspace = true

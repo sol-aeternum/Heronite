@@ -95,7 +95,7 @@ impl Gogdl {
         self.run_with(args, &Cancel::new(), |_| {}, Some(limit))
     }
 
-    fn run_with<S: AsRef<str>>(
+    pub(crate) fn run_with<S: AsRef<str>>(
         &self,
         args: &[S],
         cancel: &Cancel,
@@ -155,7 +155,7 @@ pub(crate) mod testing {
     use super::*;
     use std::path::Path;
 
-    pub use heronite_data::testing::{FakeTool, Reply};
+    pub use heronite_testing::{FakeTool, Reply};
 
     pub fn fake_tool(dir: &Path) -> FakeTool {
         FakeTool::new(dir, "gogdl").record_env("GOGDL_CONFIG_PATH")

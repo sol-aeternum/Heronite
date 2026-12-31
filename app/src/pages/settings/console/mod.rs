@@ -94,7 +94,7 @@ impl CSec {
     fn blurb(self) -> &'static str {
         match self {
             CSec::Panel(s) | CSec::Rows(s) => s.blurb(),
-            CSec::Defaults(_) => tr!("What new games start with. Change an installed game in its own settings."),
+            CSec::Defaults(_) => tr!("Games use these defaults unless you change a setting for a specific game."),
             CSec::Extras => tr!("Open the app's folders, clear the image cache, copy the settings for a bug report."),
         }
     }
@@ -233,12 +233,15 @@ impl SettingsPage {
     }
 
     fn console_apply(&mut self, sec: CSec, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(sec, CSec::Rows(Section::Overlay | Section::Replay)) && super::audio::apply(self, &outcome, window, cx) {
+            return;
+        }
         match sec {
             CSec::Extras => advanced::console_apply(self, outcome, cx),
             CSec::Rows(Section::Extensions) => extensions::console_apply(outcome, cx),
             CSec::Rows(Section::Hooks) => hooks::console_apply(self, outcome, window, cx),
             CSec::Rows(Section::Library) => library::console_apply(self, outcome, cx),
-            CSec::Rows(Section::Launchers) => launchers::console_apply(self, outcome, cx),
+            CSec::Rows(Section::Launchers) => launchers::console_apply(self, outcome, window, cx),
             CSec::Rows(Section::Storage) => storage::console_apply(self, outcome, cx),
             CSec::Rows(Section::Mods) => mods::console_apply(self, outcome, window, cx),
             #[cfg(target_os = "linux")]
@@ -404,7 +407,7 @@ impl SettingsPage {
 
     /// The rows of a section that draws them here (not the panels, not Logs).
     fn console_rows_pad(&mut self, sec: CSec, pad: Pad, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if sec == CSec::Rows(Section::ConsoleMode) && console_mode::console_extra_pad(self, pad, cx) {
+        if sec == CSec::Rows(Section::ConsoleMode) && console_mode::console_extra_pad(self, pad, window, cx) {
             return true;
         }
         let rows = self.console_shown_rows(sec, window, cx);

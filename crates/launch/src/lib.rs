@@ -13,6 +13,7 @@ pub mod diagnose;
 pub mod dxvk;
 pub mod emulators;
 pub mod env;
+pub mod epic_launcher;
 pub mod epic_native_setup;
 pub mod fake_epic;
 pub mod ffmpeg_install;
@@ -47,6 +48,7 @@ pub mod native_setup;
 pub mod net;
 pub mod nile;
 pub mod nixos;
+pub mod outside;
 pub mod plan;
 pub mod playtime_watch;
 pub mod prepare;
@@ -86,3 +88,11 @@ pub use runtime::{
     failed_launch, AdoptedGame, AppliedMods, ExitInfo, GameMods, HandoffConfig, LaunchError, LaunchEvent, LaunchRequest, Launcher,
     LauncherConfig, ProcessHandle, Spawner, StopOptions, SystemSpawner,
 };
+
+// Built into this crate's own test program: a separate one would compile the
+// library a second time and link again.
+#[cfg(test)]
+extern crate self as heronite_launch;
+#[cfg(test)]
+#[path = "../tests/integration/main.rs"]
+mod integration;

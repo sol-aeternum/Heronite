@@ -2,7 +2,7 @@
 //! exercise the legacy format without filling in defaults on serialization.
 use std::fs;
 
-use crate::common::{Resp, Server};
+use super::common::{Resp, Server};
 use heronite_data::{json_store, paths::DataPaths};
 use heronite_metadata::MetadataService;
 use serde_json::{json, Value};

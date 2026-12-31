@@ -1,6 +1,6 @@
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,13 +22,13 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 pub fn debugger_addr_for(installs: &[PathBuf], home: &Path) -> (String, String) {
     let helpers = running_webhelpers();
     let pids: Vec<u32> = helpers.iter().map(|h| h.pid).collect();
-    let listening = if pids.is_empty() { Vec::new() } else { heronite_platform::net::ports_of(&pids) };
+    let listening = if pids.is_empty() { Vec::new() } else { heronite_platform::net::listen_addrs_of(&pids) };
     debugger_addr_from(&helpers, &listening, installs, home, heronite_platform::flatpak::active())
 }
 
 fn debugger_addr_from(
     helpers: &[Helper],
-    listening: &[u16],
+    listening: &[SocketAddr],
     installs: &[PathBuf],
     home: &Path,
     allow_disk_fallback: bool,
@@ -58,12 +58,15 @@ fn debugger_addr_from(
         Some(file) if active == Some(port) => format!("DevToolsActivePort {}", file.display()),
         _ => "webhelper listening socket".to_string(),
     };
-    (addr(port), reason)
+    // If both families listen, retain the previous IPv4 preference. When
+    // only IPv6 listens, SocketAddr formats the bracketed address for us.
+    let endpoint = listening.iter().filter(|a| a.port() == port).min_by_key(|a| (a.is_ipv6(), **a));
+    (endpoint.map(SocketAddr::to_string).unwrap_or_else(|| addr(port)), reason)
 }
 
-fn debugger_port(asked: Option<u16>, active: Option<u16>, listening: &[u16]) -> Option<u16> {
-    let heard = |p: &u16| listening.contains(p);
-    asked.filter(heard).or(active.filter(heard)).or(asked).or(listening.first().copied()).or(active)
+fn debugger_port(asked: Option<u16>, active: Option<u16>, listening: &[SocketAddr]) -> Option<u16> {
+    let heard = |p: &u16| listening.iter().any(|addr| addr.port() == *p);
+    asked.filter(heard).or(active.filter(heard)).or(asked).or_else(|| listening.iter().map(SocketAddr::port).min()).or(active)
 }
 
 fn first_existing(paths: Vec<PathBuf>) -> Option<PathBuf> {
@@ -682,98 +685,10 @@ impl WebSocket {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod testing {
-
-    use super::*;
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-
-    pub type Reply = Box<dyn Fn(&str) -> Value + Send + Sync>;
-
-    pub struct FakeSteam {
-        pub addr: String,
-        pub expressions: Arc<Mutex<Vec<String>>>,
-    }
-
-    fn server_frame(payload: &[u8]) -> Vec<u8> {
-        let mut f = vec![0x81];
-        match payload.len() {
-            n if n < 126 => f.push(n as u8),
-            n if n <= u16::MAX as usize => {
-                f.push(126);
-                f.extend_from_slice(&(n as u16).to_be_bytes());
-            }
-            n => {
-                f.push(127);
-                f.extend_from_slice(&(n as u64).to_be_bytes());
-            }
-        }
-        f.extend_from_slice(payload);
-        f
-    }
-
-    pub fn start(reply: Reply) -> FakeSteam {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let expressions = Arc::new(Mutex::new(Vec::new()));
-        let seen = expressions.clone();
-        let reply = Arc::new(reply);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (seen, reply) = (seen.clone(), reply.clone());
-                std::thread::spawn(move || {
-                    let mut writer = stream.try_clone().unwrap();
-                    let mut reader = BufReader::new(stream);
-                    let mut request = String::new();
-                    reader.read_line(&mut request).unwrap();
-                    let mut key_seen = false;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        key_seen |= line.starts_with("Sec-WebSocket-Key");
-                        if line.trim().is_empty() {
-                            break;
-                        }
-                    }
-                    if request.starts_with("GET /json ") {
-                        let body = json!([
-                            {"title": "Steam Big Picture Mode", "webSocketDebuggerUrl": "ws://10.9.9.9:8080/devtools/page/X"},
-                            {"title": "SharedJSContext", "webSocketDebuggerUrl": "ws://10.9.9.9:8080/devtools/page/SJS"},
-                        ])
-                        .to_string();
-                        write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-                        return;
-                    }
-                    assert!(request.starts_with("GET /devtools/page/SJS "), "{request}");
-                    assert!(key_seen);
-                    writer.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
-                    let mut ws = WebSocket { reader, writer: writer.try_clone().unwrap() };
-                    let Ok(text) = ws.read_message() else { return };
-                    let req: Value = serde_json::from_str(&text).unwrap();
-                    let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap().to_string();
-                    assert_eq!(req.pointer("/params/awaitPromise"), Some(&json!(true)));
-                    seen.lock().unwrap().push(expr.clone());
-                    let value = reply(&expr);
-                    writer.write_all(&server_frame(br#"{"method":"Runtime.consoleAPICalled"}"#)).unwrap();
-                    let response = match value.get("throw").and_then(Value::as_str) {
-                        Some(msg) => {
-                            json!({"id": 1, "result": {"result": {}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": msg}}}})
-                        }
-                        None => json!({"id": 1, "result": {"result": {"type": "object", "value": value}}}),
-                    };
-                    writer.write_all(&server_frame(response.to_string().as_bytes())).unwrap();
-                });
-            }
-        });
-        FakeSteam { addr, expressions }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::testing::start;
     use super::*;
+    use heronite_testing::fake_steam::{self, start};
 
     #[test]
     fn the_port_comes_from_steamwebhelpers_command_line() {
@@ -789,6 +704,75 @@ mod tests {
         assert_eq!(asked_port_in(proc), None);
         add("12", &["./steamwebhelper", "-nocrashdialog", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=39445"]);
         assert_eq!(asked_port_in(proc), Some(39445));
+    }
+
+    fn helper(args: Vec<String>) -> Helper {
+        Helper { pid: std::process::id(), args, cgroup: String::new() }
+    }
+
+    #[test]
+    fn debugger_keeps_listener_address_and_existing_port_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let helpers = [helper(vec!["--remote-debugging-port=8080".into()])];
+        let address = |listening: &[&str]| {
+            let listening: Vec<SocketAddr> = listening.iter().map(|a| a.parse().unwrap()).collect();
+            debugger_addr_from(&helpers, &listening, &[], dir.path(), false).0
+        };
+        assert_eq!(address(&["[::1]:8080"]), "[::1]:8080");
+        assert_eq!(address(&["127.0.0.2:8080"]), "127.0.0.2:8080");
+        assert_eq!(address(&["[::1]:8080", "127.0.0.1:8080"]), "127.0.0.1:8080");
+        // An explicitly requested port that has not appeared yet is still used.
+        assert_eq!(address(&["[::1]:9999"]), DEFAULT_ADDR);
+        assert_eq!(address(&[]), DEFAULT_ADDR);
+        let active_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&active_file, "9999\n").unwrap();
+        let helpers = [helper(vec!["--remote-debugging-port=8080".into(), format!("-cachedir={}", dir.path().display())])];
+        let addr = debugger_addr_from(&helpers, &["[::1]:9999".parse().unwrap()], &[], dir.path(), false).0;
+        assert_eq!(addr, "[::1]:9999");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn debugger_reaches_an_ipv6_only_listener() {
+        // Some hosts disable IPv6. The selection test above still runs there.
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            eprintln!("IPv6 loopback is unavailable; skipping the live fixture");
+            return;
+        };
+        let endpoint = listener.local_addr().unwrap();
+        let helpers = [helper(vec![format!("--remote-debugging-port={}", endpoint.port())])];
+        let addrs = heronite_platform::net::listen_addrs_of(&[std::process::id()]);
+        assert!(addrs.contains(&endpoint));
+        let fake = fake_steam::start_on(listener, Box::new(|_| json!(42)));
+        let (addr, _) = debugger_addr_from(&helpers, &addrs, &[], Path::new("."), false);
+        assert_eq!(addr, fake.addr);
+        let client = SteamClient::new(addr);
+        assert!(client.is_available());
+        assert_eq!(client.eval("42").unwrap(), json!(42));
+    }
+
+    #[test]
+    fn debugger_rejects_an_unrelated_http_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut reader = BufReader::new(listener.accept().unwrap().0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nServer: unrelated\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let client = SteamClient::new(endpoint.to_string());
+        assert!(is_not_steam(&client.probe().unwrap_err()));
+        serve.join().unwrap();
     }
 
     #[test]

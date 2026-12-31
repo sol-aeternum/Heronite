@@ -1,9 +1,10 @@
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputState};
+use crate::ui::input_widget::Input;
+use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use heronite_data::{FacetKind, InstallFilter};
+use heronite_data::InstallFilter;
 use heronite_package::ui_parts::UiPart;
 
 use super::view_menu::Pick;
@@ -28,7 +29,9 @@ pub(super) enum Menu {
     Ffmpeg,
     /// The metadata pill's update (`metadata_pill.rs`).
     Metadata,
-    /// The active view mode's options (`view_mode.rs`); opens on click only.
+    /// Keyboard focus on the Collection switch or the table's column picker.
+    Switch(super::view_mode::SwitchTarget),
+    /// Options for the active view.
     Display,
     /// The Software tab's tools (`nav_tabs.rs`); opens on click only.
     Software,
@@ -41,22 +44,6 @@ pub(super) enum Menu {
 const CLOSE_DELAY: Duration = Duration::from_millis(180);
 /// Hover intent: passing over a button on the way elsewhere opens nothing.
 const OPEN_DELAY: Duration = Duration::from_millis(140);
-
-pub(super) fn facet_label(k: FacetKind) -> &'static str {
-    match k {
-        FacetKind::Series => tr!("Series"),
-        FacetKind::Developer => tr!("Developer"),
-        FacetKind::Publisher => tr!("Publisher"),
-        FacetKind::Genre => tr!("Genre"),
-        FacetKind::Platform => tr!("Platform"),
-        FacetKind::Store => tr!("Store"),
-        FacetKind::Theme => tr!("Theme"),
-        FacetKind::Feature => tr!("Feature"),
-        FacetKind::GameMode => tr!("Game mode"),
-        FacetKind::Tag => tr!("Steam tag"),
-        FacetKind::Custom => tr!("Custom field"),
-    }
-}
 
 pub(super) fn install_label(filter: InstallFilter) -> &'static str {
     match filter {
@@ -73,7 +60,7 @@ impl CollectionView {
             s.set_placeholder(tr!("Search games"), window, cx);
             s
         });
-        cx.subscribe_in(&state, window, |this, state, _ev: &gpui_kit::component::input::InputEvent, _window, cx| {
+        cx.subscribe_in(&state, window, |this, state, _ev: &gpui_kit::base::input::InputEvent, _window, cx| {
             let value = state.read(cx).value().to_string();
             if value != this.search {
                 this.search = value;
@@ -276,7 +263,7 @@ impl CollectionView {
             "view.quick_toolbar" => {
                 let widths = self.quick_widths(window);
                 let shown = self.quick_fit(&widths, &self.chip_widths(window), 0.);
-                let quick = self.quick_toolbar(shown.controls, &widths, window, cx);
+                let quick = self.quick_toolbar(shown, &widths, window, cx);
                 let pins = self.pinned_groups(shown.pins, &widths, window, cx);
                 div()
                     .id("hdr-quick")
@@ -302,7 +289,7 @@ impl CollectionView {
                 }
                 div().flex().flex_wrap().items_center().gap(px(6.)).min_w_0().children(chips).into_any_element()
             }
-            "view.mode_switch" => self.view_mode_controls(window, cx).into_any_element(),
+            "view.mode_switch" => self.view_mode_controls(Some(w), window, cx).into_any_element(),
             "status.pills" => {
                 let pills: Vec<AnyElement> =
                     [self.ffmpeg_pill(cx), self.steam_pill(cx), self.update_pill(cx), self.downloads_pill(window, cx)]
@@ -324,7 +311,6 @@ impl CollectionView {
     }
 
     pub(super) fn render_header(&mut self, list_w: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        crate::ui::hui::pictures::sync_library(self.lib.as_ref(), &self.art, cx);
         // `[interface] hide` and `[[contributes.hide]]` take these away.
         let (quick_on, pills) = (!hidden(UiPart::QuickToolbar), !hidden(UiPart::StatusPills));
         let view = (!hidden(UiPart::FilterButton)).then(|| {
@@ -348,7 +334,7 @@ impl CollectionView {
         // With no quick toolbar, no chip is shown there instead.
         let shown = if quick_on { self.quick_fit(&widths, &self.chip_widths(window), reserved) } else { super::toolbar::Shown::default() };
         let chips = if hidden(UiPart::FilterChips) { Vec::new() } else { self.filter_chips(shown, window, cx) };
-        let quick = self.quick_toolbar(shown.controls, &widths, window, cx).filter(|_| quick_on);
+        let quick = self.quick_toolbar(shown, &widths, window, cx).filter(|_| quick_on);
         let pins = self.pinned_groups(shown.pins, &widths, window, cx).filter(|_| quick_on);
         // This flex lane has zero basis and min-width: its children cannot
         // change its allocation.
@@ -361,12 +347,10 @@ impl CollectionView {
             .map(IntoElement::into_any_element)
             .chain(if pills { self.ext_status_pills() } else { Vec::new() })
             .chain(self.ext_header_actions_row(cx))
-            .chain((!hidden(UiPart::ModeSwitch)).then(|| self.view_mode_controls(window, cx).into_any_element()))
+            .chain((!hidden(UiPart::ModeSwitch)).then(|| self.view_mode_controls(None, window, cx).into_any_element()))
             .chain(self.metadata_pill(window, cx).filter(|_| pills).map(IntoElement::into_any_element))
             .chain(window_controls::controls(window, cx).map(IntoElement::into_any_element))
             .collect();
-        let measured = !tabs.is_empty();
-
         div()
             .relative()
             .flex()
@@ -402,10 +386,9 @@ impl CollectionView {
                         .children(chips.into_iter().map(|chip| chip.occlude())),
                     ),
             )
-            // With tabs, the header and what follows the middle lane are
-            // measured for the room the tabs have; without, it is as it was.
-            .when(measured, |h| h.child(self.header_watch(cx)))
-            .map(|h| if measured { h.child(self.header_right(right, cx)) } else { h.children(right) })
+            .when(!tabs.is_empty(), |h| h.child(self.header_watch(cx)))
+            // The tabs and the view switch share this measurement.
+            .when(!right.is_empty(), |h| h.child(self.header_right(right, cx)))
     }
 
     fn ext_header_actions_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -588,14 +571,7 @@ impl CollectionView {
             .bg(if focused || has_text { theme::search_fill_hover() } else { theme::search_fill() })
             .hover(|s| s.bg(theme::search_fill_hover()))
             .child(icon(Icon::FaSearch, px(12.), theme::ink_a(if focused || has_text { 0.75 } else { 0.42 })))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(14.))
-                    .text_color(theme::ink_a(0.92))
-                    .child(Input::new(&self.search_input).appearance(false)),
-            )
+            .child(div().flex_1().min_w_0().text_size(px(14.)).text_color(theme::ink_a(0.92)).child(Input::new(&self.search_input)))
             // `/` or Ctrl F from the list (`keys.rs`).
             .when(!focused && !has_text, |d| d.child(crate::ui::controls::kbd("/")))
             .when(has_text, |d| {

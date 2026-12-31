@@ -1,5 +1,5 @@
 use super::*;
-use heronite_data::console_theme::{CarouselStyle, HintStyle, IdleGames, IdleLayout};
+use heronite_data::console_theme::{CarouselStyle, HintStyle, IdleGames, IdleLayout, WorldAxis, WorldStyle};
 
 pub(super) enum Kind {
     Toggle {
@@ -114,7 +114,7 @@ macro_rules! colour {
     };
 }
 
-pub(super) const SHELF_LAYOUTS: &[Layout] = &[Layout::Shelves, Layout::Cinema, Layout::Spotlight, Layout::Xbox];
+pub(super) const SHELF_LAYOUTS: &[Layout] = &[Layout::Shelves, Layout::Cinema, Layout::Xbox, Layout::Worlds];
 pub(super) const LIMITS: [u32; 4] = [10, 20, 40, 0];
 /// The screen saver's waits offered, minutes (within `IDLE_MINUTES`).
 const IDLE_WAITS: [(u16, &str); 9] = [
@@ -175,13 +175,22 @@ pub(super) static OPTS: &[Opt] = &[
         Shelves,
         n_!("Dim the other shelves"),
         n_!("The shelves without the focus step back."),
-        &[Layout::Shelves, Layout::Cinema],
+        &[Layout::Shelves, Layout::Cinema, Layout::Worlds],
         theme.dim_others
     ),
     sel!("hero.title", Hero, n_!("Game name"), "", &[], HeroTitle, hero_title_name, theme.hero.title),
     tgl!("hero.facts", Hero, n_!("Store, installed, time played and status"), "", &[], theme.hero.facts),
     tgl!("hero.overview", Hero, n_!("Description"), "", &[], theme.hero.overview),
-    sel!("hero.size", Hero, n_!("Height of the hero"), "", &[Layout::Shelves, Layout::Spotlight], Size3, size3_name, theme.hero.size),
+    sel!(
+        "hero.size",
+        Hero,
+        n_!("Height of the hero"),
+        "",
+        &[Layout::Shelves, Layout::Spotlight, Layout::Worlds],
+        Size3,
+        size3_name,
+        theme.hero.size
+    ),
     sel!("hero.fact_style", Hero, n_!("Facts as"), "", &[], FactStyle, fact_style_name, theme.hero.fact_style),
     sel!("hero.align", Hero, n_!("Position of the game"), "", &[Layout::Cinema], HeroAlign, hero_align_name, theme.hero.align),
     tgl!(
@@ -189,7 +198,7 @@ pub(super) static OPTS: &[Opt] = &[
         Hero,
         n_!("Numbers at the right edge"),
         n_!("Time played, last played, size on disk and score."),
-        &[Layout::Shelves, Layout::Cinema],
+        &[Layout::Shelves, Layout::Cinema, Layout::Worlds],
         theme.hero.stats
     ),
     sel!(
@@ -202,6 +211,7 @@ pub(super) static OPTS: &[Opt] = &[
         tile_shape_name,
         theme.tiles.shape
     ),
+    sel!("tiles.fit", Covers, n_!("Cover fit"), n_!("Whole cover fits without cropping."), &[], CoverFit, tile_fit_name, theme.tiles.fit),
     sel!("tiles.size", Covers, n_!("Size"), "", &[], TileSize, tile_size_name, theme.tiles.size),
     sel!("tiles.titles", Covers, n_!("Name below the cover"), "", &[], TileTitles, tile_titles_name, theme.tiles.titles),
     sel!(
@@ -267,7 +277,7 @@ pub(super) static OPTS: &[Opt] = &[
         Interface,
         n_!("Shelf titles"),
         "",
-        &[Layout::Shelves, Layout::Cinema, Layout::Xbox],
+        &[Layout::Shelves, Layout::Cinema, Layout::Xbox, Layout::Worlds],
         Headings,
         headings_name,
         theme.interface.headings
@@ -295,6 +305,14 @@ pub(super) static OPTS: &[Opt] = &[
         n_!("Controller, Bluetooth, network and battery."),
         &[],
         theme.interface.status_icons
+    ),
+    tgl!(
+        "interface.audio_output_button",
+        Interface,
+        n_!("Audio output button"),
+        n_!("Switch system output with Select or Tab."),
+        &[],
+        audio_output_button
     ),
     sel!("interface.motion", Interface, n_!("Animations"), "", &[], Motion, motion_name, theme.interface.motion),
     colour!("colors.background", n_!("Background colour"), theme.colors.background),
@@ -379,11 +397,31 @@ pub(super) static OPTS: &[Opt] = &[
     sel!("menu.style", GamePage, n_!("Menu"), "", &[], MenuStyle, menu_style_name, theme.menu.style),
     sel!("menu.side", GamePage, n_!("Side of the menu"), "", &[], Side, side_name, theme.menu.side),
     sel!(
+        "layouts.world_axis",
+        Layouts,
+        n_!("Worlds open with"),
+        n_!("Use LT or RT to switch between systems and genres."),
+        &[Layout::Worlds],
+        WorldAxis,
+        world_axis_name,
+        theme.layouts.world_axis
+    ),
+    sel!(
+        "layouts.world_style",
+        Layouts,
+        n_!("World artwork"),
+        "",
+        &[Layout::Worlds],
+        WorldStyle,
+        world_style_name,
+        theme.layouts.world_style
+    ),
+    sel!(
         "layouts.grid_panel",
         Layouts,
         n_!("Grid: the focused game"),
         "",
-        &[Layout::Grid],
+        &[Layout::Grid, Layout::Worlds],
         GridPanel,
         grid_panel_name,
         theme.layouts.grid_panel
@@ -393,7 +431,7 @@ pub(super) static OPTS: &[Opt] = &[
         Layouts,
         n_!("Grid: panel picture"),
         n_!("Wide cover falls back to the background when a game has none."),
-        &[Layout::Grid],
+        &[Layout::Grid, Layout::Worlds],
         GridPanelArt,
         grid_panel_art_name,
         theme.layouts.grid_panel_art
@@ -403,7 +441,7 @@ pub(super) static OPTS: &[Opt] = &[
         Layouts,
         n_!("Grid: jump by letter"),
         n_!("LT and RT go to the next and previous letter."),
-        &[Layout::Grid],
+        &[Layout::Grid, Layout::Worlds],
         theme.layouts.jump_letters
     ),
     sel!(

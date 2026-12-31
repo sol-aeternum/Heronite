@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use anyhow::Result;
-use heronite_i18n::n_;
+use heronite_i18n::{n_, trc};
 
 use crate::json_store;
 use crate::models::{CompletionStatus, LocalGameMeta, LocalMetaFile, StatusesFile};
@@ -11,6 +11,9 @@ use crate::text::locale_cmp;
 
 /// Slug id of the group collecting games whose status id is unknown.
 pub const UNKNOWN_GROUP_ID: &str = "ungrouped";
+
+/// Default hex colour used for custom or unknown status slugs.
+pub const FALLBACK_STATUS_COLOR: &str = "#e5e7eb";
 
 /// `STATUS_COLORS` of `statusColors.ts` (`None` for an unknown slug, like the
 /// `undefined` the TS produces).
@@ -25,9 +28,26 @@ pub fn status_color(slug: &str) -> Option<&'static str> {
         "completed" => "#c084fc",
         "abandoned" => "#9aa0a6",
         "not-played" => "#6b7280",
-        "custom" => "#e5e7eb",
+        "custom" => FALLBACK_STATUS_COLOR,
         _ => return None,
     })
+}
+
+/// Normalizes a custom `#rrggbb` colour, returning `None` if missing or invalid.
+pub fn normalize_status_color(color: Option<&str>) -> Option<String> {
+    let trimmed = color?.trim();
+    crate::smart_groups::is_hex_colour(trimmed).then(|| trimmed.to_ascii_lowercase())
+}
+
+/// The custom `#rrggbb` colour set on `status`, if valid.
+pub fn custom_status_color(status: &CompletionStatus) -> Option<String> {
+    normalize_status_color(status.color.as_deref())
+}
+
+/// Effective `#rrggbb` colour of `status`: its custom colour when set and
+/// valid, otherwise the built-in colour for its slug.
+pub fn status_color_of(status: &CompletionStatus) -> Option<String> {
+    custom_status_color(status).or_else(|| status_color(&status.slug).map(str::to_owned))
 }
 
 fn status(id: &str, name: &str, slug: &str, order: i64) -> CompletionStatus {
@@ -36,6 +56,7 @@ fn status(id: &str, name: &str, slug: &str, order: i64) -> CompletionStatus {
         name: name.into(),
         slug: slug.into(),
         sort_order: JsNum(order as f64),
+        color: None,
         playnite_id: None,
         playnite_ids: None,
         extra: Default::default(),
@@ -62,12 +83,14 @@ pub fn default_statuses() -> Vec<CompletionStatus> {
 /// A status name as shown: the default ones follow the interface language,
 /// the ones the user typed stay as they are.
 pub fn status_label(name: &str) -> &str {
-    const DEFAULT_NAMES: [&str; 9] =
-        ["Beaten", "Playing", "On Going", "Plan to Play", "Played", "On Hold", "Not Played", "Completed", "Abandoned"];
-    if DEFAULT_NAMES.contains(&name) {
-        heronite_i18n::tr(name)
-    } else {
-        name
+    match name {
+        // These words also label playtime, running games and totals across games.
+        "Beaten" => trc!("status", "Beaten"),
+        "Playing" => trc!("status", "Playing"),
+        "Played" => trc!("status", "Played"),
+        "Abandoned" => trc!("status", "Abandoned"),
+        "On Going" | "Plan to Play" | "On Hold" | "Not Played" | "Completed" => heronite_i18n::tr(name),
+        _ => name,
     }
 }
 
@@ -77,10 +100,10 @@ fn normalize_status_name(name: &str) -> String {
 }
 
 fn normalize_with(name: &str, word: fn(char) -> bool) -> String {
-    use unicode_normalization::UnicodeNormalization;
     // Composed again after the accents go: a kana's voicing mark (`プ`) is
     // part of its letter, not a separator.
-    let stripped: String = name.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).nfc().collect();
+    let stripped: String =
+        crate::text::nfc_chars(crate::text::nfd_chars(name).filter(|c| !('\u{0300}'..='\u{036f}').contains(c))).collect();
     // /^\d+\s*[.)-]?\s*/
     let digits = stripped.bytes().take_while(u8::is_ascii_digit).count();
     let mut rest = stripped.as_str();
@@ -110,6 +133,7 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "gram"
         | "w trakcie"
         | "играю"
+        | "сеичас играю"
         | "в процессе"
         | "正在玩"
         | "在玩"
@@ -140,6 +164,7 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "planowane"
         | "zaplanowane"
         | "планирую"
+        | "в планах"
         | "запланировано"
         | "计划游玩"
         | "計劃遊玩"
@@ -151,10 +176,12 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "プレイ予定"
         | "積みゲー" => "plan-to-play",
         "on hold" | "paused" | "em espera" | "em pausa" | "en espera" | "en pausa" | "en attente" | "en pause" | "pausiert"
-        | "auf eis gelegt" | "in attesa" | "in pausa" | "wstrzymane" | "отложено" | "на паузе" | "搁置" | "擱置" | "暂停" | "暫停"
-        | "beklemede" | "ara verildi" | "保留" | "中断" => "on-hold",
-        "played" | "jogado" | "jugado" | "joue" | "gespielt" | "giocato" | "grane" | "grano" | "играл" | "сыграно" | "玩过" | "玩過"
-        | "已玩" | "已游玩" | "已遊玩" | "oynandi" | "oynadim" | "プレイ済み" | "プレイした" => "played",
+        | "auf eis gelegt" | "in attesa" | "in pausa" | "wstrzymane" | "отложено" | "отложена" | "на паузе" | "搁置" | "擱置" | "暂停"
+        | "暫停" | "beklemede" | "ara verildi" | "保留" | "中断" => "on-hold",
+        "played" | "jogado" | "jugado" | "joue" | "gespielt" | "giocato" | "grane" | "grano" | "играл" | "сыграно" | "наиграна"
+        | "玩过" | "玩過" | "已玩" | "已游玩" | "已遊玩" | "oynandi" | "oynadim" | "プレイ済み" | "プレイした" => {
+            "played"
+        }
         "endless"
         | "continuous"
         | "on going"
@@ -169,6 +196,7 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "senza fine"
         | "niekonczace sie"
         | "бесконечная"
+        | "долгоиграющая"
         | "бесконечно"
         | "无尽"
         | "無盡"
@@ -191,6 +219,7 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "ukonczone w 100"
         | "завершено"
         | "проидено на 100"
+        | "проидена на 100"
         | "已完成"
         | "全成就"
         | "完美通关"
@@ -199,8 +228,8 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "コンプリート"
         | "完全クリア" => "completed",
         "abandoned" | "dropped" | "abandonado" | "abandonne" | "abgebrochen" | "aufgegeben" | "abbandonato" | "porzucone" | "брошено"
-        | "заброшено" | "已放弃" | "已放棄" | "放弃" | "放棄" | "弃坑" | "棄坑" | "birakildi" | "yarim birakildi" | "terk edildi"
-        | "断念" | "投げ出した" => "abandoned",
+        | "заброшено" | "заброшена" | "已放弃" | "已放棄" | "放弃" | "放棄" | "弃坑" | "棄坑" | "birakildi" | "yarim birakildi"
+        | "terk edildi" | "断念" | "投げ出した" => "abandoned",
         "not played"
         | "unplayed"
         | "nao jogado"
@@ -214,6 +243,7 @@ pub fn slug_from_status_name(name: &str) -> &'static str {
         | "nie grano"
         | "niegrane"
         | "не играл"
+        | "не запускалась"
         | "не сыграно"
         | "未玩"
         | "未玩过"
@@ -601,7 +631,8 @@ pub fn promote_played(paths: &DataPaths, games: &[PlayedGame]) -> Result<usize> 
 }
 
 /// `upsertCompletionStatus`: replaces the status with the same id or appends.
-pub fn upsert_status(paths: &DataPaths, status: CompletionStatus) -> Result<Vec<CompletionStatus>> {
+pub fn upsert_status(paths: &DataPaths, mut status: CompletionStatus) -> Result<Vec<CompletionStatus>> {
+    status.color = normalize_status_color(status.color.as_deref());
     json_store::update::<StatusesFile, _>(&paths.statuses(), |file| {
         let mut statuses = sorted_or_default(std::mem::take(&mut file.statuses));
         match statuses.iter().position(|s| s.id == status.id) {
@@ -610,6 +641,23 @@ pub fn upsert_status(paths: &DataPaths, status: CompletionStatus) -> Result<Vec<
         }
         file.statuses = statuses;
         Ok(sorted_or_default(file.statuses.clone()))
+    })
+}
+
+/// Updates only the custom colour of status `id`, preserving concurrent edits
+/// to other fields and failing if `id` does not exist.
+pub fn set_status_color(paths: &DataPaths, id: &str, color: Option<&str>) -> Result<Vec<CompletionStatus>> {
+    let normalized = normalize_status_color(color);
+    json_store::update_if_changed::<StatusesFile, _>(&paths.statuses(), |file| {
+        let mut statuses = sorted_or_default(file.statuses.clone());
+        let Some(target) = statuses.iter_mut().find(|s| s.id == id) else {
+            anyhow::bail!("status `{id}` no longer exists");
+        };
+        if target.color != normalized {
+            target.color = normalized;
+            file.statuses = statuses.clone();
+        }
+        Ok(statuses)
     })
 }
 
@@ -623,6 +671,7 @@ pub fn new_custom_status(name: &str, statuses: &[CompletionStatus]) -> Completio
         name: name.trim().to_owned(),
         slug: "custom".into(),
         sort_order: JsNum(max + 10.0),
+        color: None,
         playnite_id: None,
         playnite_ids: None,
         extra: Default::default(),
@@ -883,5 +932,102 @@ mod tests {
             assert_eq!(promote_played(&paths, &[played("a", 90)]).unwrap(), 0, "{first}, {second}");
             assert!(!paths.local_meta().exists(), "{first}, {second}");
         }
+    }
+
+    #[test]
+    fn custom_status_colors_roundtrip_normalize_and_survive_edits() {
+        let (_d, paths) = temp_paths();
+        let mut playing = default_statuses().into_iter().find(|s| s.id == "playing").unwrap();
+        assert_eq!(status_color_of(&playing).as_deref(), Some("#3ecf8e"));
+        assert_eq!(custom_status_color(&playing), None);
+
+        playing.color = Some("  #D55181 ".into());
+        let saved = upsert_status(&paths, playing).unwrap();
+        let p = saved.iter().find(|s| s.id == "playing").unwrap();
+        assert_eq!(p.color.as_deref(), Some("#d55181"));
+        assert_eq!(status_color_of(p).as_deref(), Some("#d55181"));
+
+        // Reordering keeps custom colours intact.
+        let ids_reordered = vec!["playing".to_string(), "beaten".to_string()];
+        let reordered = reorder_statuses(&paths, &ids_reordered).unwrap();
+        assert_eq!(reordered[0].id, "playing");
+        assert_eq!(reordered[0].color.as_deref(), Some("#d55181"));
+
+        // Deleting another status preserves custom colours.
+        let after_del = delete_status(&paths, "abandoned").unwrap();
+        assert_eq!(after_del.iter().find(|s| s.id == "playing").unwrap().color.as_deref(), Some("#d55181"));
+
+        // Invalid colour is cleared on upsert and falls back to the slug colour.
+        let mut invalid = after_del.iter().find(|s| s.id == "playing").unwrap().clone();
+        invalid.color = Some("not-a-hex".into());
+        let cleared = upsert_status(&paths, invalid).unwrap();
+        let p = cleared.iter().find(|s| s.id == "playing").unwrap();
+        assert_eq!(p.color, None);
+        assert_eq!(status_color_of(p).as_deref(), Some("#3ecf8e"));
+        let raw = json_store::read_value(&paths.statuses()).unwrap();
+        let entry = raw["statuses"].as_array().unwrap().iter().find(|s| s["id"] == "playing").unwrap();
+        assert!(entry.get("color").is_none(), "default colour is omitted from statuses.json");
+
+        // Legacy or British spelling `colour` is accepted on load.
+        let british = json!({"statuses": [
+            {"id": "playing", "name": "Playing", "slug": "playing", "sortOrder": 10, "colour": "#199E70"}
+        ]});
+        fs::write(paths.statuses(), british.to_string()).unwrap();
+        let loaded = load_statuses(&paths).unwrap();
+        assert_eq!(custom_status_color(&loaded[0]).as_deref(), Some("#199e70"));
+        assert_eq!(status_color_of(&loaded[0]).as_deref(), Some("#199e70"));
+    }
+
+    #[test]
+    fn set_status_color_updates_atomically_and_handles_missing_ids() {
+        let (_d, paths) = temp_paths();
+        // Seed defaults with a Playnite mapping and custom name on disk.
+        let mut seeded = default_statuses();
+        let playing = seeded.iter_mut().find(|s| s.id == "playing").unwrap();
+        playing.name = "In Progress".into();
+        playing.playnite_ids = Some(vec!["pn-1".into()]);
+        upsert_status(&paths, playing.clone()).unwrap();
+
+        // Atomic colour edit preserves concurrent name and Playnite mappings.
+        let updated = set_status_color(&paths, "playing", Some("#AA11BB")).unwrap();
+        let p = updated.iter().find(|s| s.id == "playing").unwrap();
+        assert_eq!(p.name, "In Progress");
+        assert_eq!(p.playnite_ids.as_deref(), Some(&["pn-1".to_string()][..]));
+        assert_eq!(p.color.as_deref(), Some("#aa11bb"));
+
+        // No-op colour write leaves file mtime untouched.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        fs::File::options().write(true).open(paths.statuses()).unwrap().set_modified(old).unwrap();
+        set_status_color(&paths, "playing", Some("#aa11bb")).unwrap();
+        assert_eq!(json_store::mtime(&paths.statuses()), Some(old));
+
+        // Resetting to default clears `color` and omits it on disk.
+        let reset = set_status_color(&paths, "playing", None).unwrap();
+        assert_eq!(reset.iter().find(|s| s.id == "playing").unwrap().color, None);
+
+        // Deleted / unknown id fails instead of recreating the status.
+        assert!(set_status_color(&paths, "deleted_status", Some("#3987e5")).is_err());
+        assert!(!load_statuses(&paths).unwrap().iter().any(|s| s.id == "deleted_status"));
+    }
+
+    #[test]
+    fn malformed_and_dual_spelling_status_colors_load_leniently() {
+        let (_d, paths) = temp_paths();
+        let raw = json!({"statuses": [
+            {"id": "a", "name": "NumColor", "slug": "playing", "sortOrder": 10, "color": 123},
+            {"id": "b", "name": "ArrColor", "slug": "beaten", "sortOrder": 20, "color": ["#fff"]},
+            {"id": "c", "name": "BothValid", "slug": "custom", "sortOrder": 30, "color": "#112233", "colour": "#445566"},
+            {"id": "d", "name": "FallbackColour", "slug": "custom", "sortOrder": 40, "color": "invalid", "colour": "#778899"},
+            {"id": "e", "name": "PlusSign", "slug": "custom", "sortOrder": 50, "color": "#+12345"}
+        ]});
+        fs::write(paths.statuses(), raw.to_string()).unwrap();
+        let loaded = load_statuses(&paths).unwrap();
+        assert_eq!(loaded.len(), 5);
+        assert_eq!(status_color_of(&loaded[0]).as_deref(), Some("#3ecf8e"));
+        assert_eq!(status_color_of(&loaded[1]).as_deref(), Some("#f4d35e"));
+        assert_eq!(status_color_of(&loaded[2]).as_deref(), Some("#112233"));
+        assert_eq!(status_color_of(&loaded[3]).as_deref(), Some("#778899"));
+        assert_eq!(custom_status_color(&loaded[4]), None);
+        assert_eq!(status_color_of(&loaded[4]).as_deref(), Some(FALLBACK_STATUS_COLOR));
     }
 }

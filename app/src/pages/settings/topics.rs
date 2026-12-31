@@ -23,11 +23,13 @@ pub(super) enum Topic {
     Emulators,
     Files,
     Alerts,
+    Moments,
     Options,
     Favourites,
     Hidden,
     Panel,
     Shortcuts,
+    Audio,
 }
 
 impl Topic {
@@ -45,11 +47,13 @@ impl Topic {
             Self::Stores => (tr!("Stores"), Icon::Storefront),
             Self::Emulators => (tr!("Emulators"), Icon::SportsEsports),
             Self::Files => (tr!("Game files"), Icon::Folder),
+            Self::Moments => (heronite_i18n::trc!("achievements", "Moments"), Icon::PhotoCamera),
             Self::Alerts => (tr!("How they show"), Icon::Visibility),
             Self::Options => (tr!("Options"), Icon::Tune),
             Self::Favourites => (tr!("Favourites"), Icon::Star),
             Self::Hidden => (tr!("Hidden games"), Icon::VisibilityOff),
             Self::Panel => (tr!("Panel"), Icon::ViewSidebar),
+            Self::Audio => (tr!("Audio"), Icon::VolumeUp),
             Self::Shortcuts => (tr!("Buttons and keys"), Icon::Keyboard),
         }
     }

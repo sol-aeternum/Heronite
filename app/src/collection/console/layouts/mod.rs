@@ -25,11 +25,12 @@ use heronite_data::console_theme::{GridPanel, HintStyle, Hints, KeptFilters, Lay
 use heronite_data::CollectionGame;
 use heronite_i18n::tr;
 
-pub(super) use grid::{category_options, status_options, Filters, SHOW, SORT};
+pub(super) use grid::{category_options, status_options, Filters, Nav as GridNav, SHOW, SORT};
 pub(super) use spotlight::{Host as SpotHost, Nav as SpotNav};
 
 use super::super::CollectionView;
 use super::backdrop::Scrim;
+use super::filters::Results;
 use super::sources::Shelf;
 use crate::console::kit::{self, u};
 use crate::console::motion::{Axis, Glide, Goal};
@@ -59,6 +60,7 @@ pub(super) fn scrim(layout: Layout) -> Scrim {
         Layout::Cinema => Scrim::Cinema,
         Layout::Carousel => Scrim::Carousel,
         Layout::Dashboard | Layout::Wheel => Scrim::Full,
+        Layout::Worlds => Scrim::Cinema,
         // The game panel sits over the art: evenly dark, like the lists.
         Layout::Grid if look::theme().layouts.grid_panel == GridPanel::Right => Scrim::Full,
         Layout::Grid => Scrim::Library,
@@ -109,6 +111,9 @@ impl CollectionView {
     }
 
     pub(super) fn keep_grid_filters(&mut self, tab: usize, before: (usize, bool)) {
+        if self.viewing_scoped_grid() || self.console.worlds.open() {
+            return;
+        }
         let f = self.tab_nav(tab).grid.filters.clone();
         let pill = if (f.show, f.favourites) != before && tab >= look::theme().tabs.len() {
             let (i, spec) = self.console_tab_spec();
@@ -147,6 +152,7 @@ impl CollectionView {
             Layout::Wheel => self.render_wheel(tab, spec, window, cx),
             Layout::Carousel => self.render_carousel(tab, spec, window, cx),
             Layout::Xbox => self.render_xbox(tab, spec, window, cx),
+            Layout::Worlds => self.render_world_picker(spec, window, cx),
         }
     }
 
@@ -161,20 +167,20 @@ impl CollectionView {
             Layout::Wheel => self.wheel_pad(tab, spec, pad, window, cx),
             Layout::Carousel => self.carousel_pad(tab, spec, pad, window, cx),
             Layout::Xbox => self.xbox_pad(tab, spec, pad, window, cx),
+            Layout::Worlds => self.world_pad(spec, pad, window, cx),
         }
     }
 
-    pub(super) fn layout_tabs(&self, names: &[SharedString], active: usize) -> Div {
-        match self.spotlight_lift() {
-            Some(lift) => spotlight::spotlight_tabs(names, active, lift),
-            // Cinema: the same centred pill (in its gold), the tabs around the
-            // current one when they would come near the status icons.
-            None if look::theme().tabs.iter().any(|t| t.layout == Layout::Cinema) => {
-                let (first, last) = cinema_tab_window(names, active, kit::vw(), self.console_status_width());
-                spotlight::spotlight_tabs_in(&names[first..last], active - first, 0., kit::ink(0.72), (first, names.len() - last))
-            }
-            None => kit::tabs(names, active),
+    pub(super) fn layout_tabs(&self, names: &[SharedString], active: usize, room: f32) -> Div {
+        let lift = self.spotlight_lift();
+        if lift.is_none() && !look::theme().uses(Layout::Cinema) {
+            return kit::tabs_within(names, active, room);
         }
+        // The same centred pill for Spotlight and Cinema, keeping the
+        // current tab visible even with a system or genre per tab.
+        let (first, last) = cinema_tab_window(names, active, kit::vw(), self.console_status_width());
+        let idle = if lift.is_some() { crate::theme::text_muted().into() } else { kit::ink(0.72) };
+        spotlight::spotlight_tabs_in(&names[first..last], active - first, lift.unwrap_or(0.), idle, (first, names.len() - last))
     }
 
     pub(super) fn layout_hint_side(&self, window: &Window) -> Option<f32> {
@@ -185,22 +191,26 @@ impl CollectionView {
         match self.spotlight_lift() {
             Some(lift) => spotlight::spotlight_clock(lift),
             // A Carousel with its filters in the bar, and Cinema: the larger one too.
-            None if self.layout_top_filters().is_some() || look::theme().tabs.iter().any(|t| t.layout == Layout::Cinema) => {
+            None if self.top_filter_tab().is_some() || look::theme().tabs.iter().any(|t| t.layout == Layout::Cinema) => {
                 spotlight::spotlight_clock(0.)
             }
             None => kit::clock(),
         }
     }
 
-    pub(super) fn layout_top_filters(&self) -> Option<Div> {
+    fn top_filter_tab(&self) -> Option<usize> {
         let (tab, spec) = self.console_shown_tab();
-        (spec.layout == Layout::Carousel && !self.console.results).then(|| self.carousel_bar_pills(tab)).flatten()
+        (spec.layout == Layout::Carousel && self.console.results.is_none() && self.carousel_pills_in_bar()).then_some(tab)
+    }
+
+    pub(super) fn layout_top_filters(&self, room: Option<f32>) -> Option<Div> {
+        self.top_filter_tab().map(|tab| self.carousel_bar_pills(tab, room))
     }
 
     pub(super) fn layout_wheel_row(&self) -> bool {
         let (tab, spec) = self.console_shown_tab();
         match spec.layout {
-            Layout::Carousel => true,
+            Layout::Carousel | Layout::Worlds => true,
             Layout::Spotlight => self.console.tab_navs.get(tab).is_none_or(|n| n.spotlight.on_row()),
             Layout::Cinema => self.console.tab_navs.get(tab).is_none_or(|n| n.cinema.on_row()),
             _ => false,
@@ -210,7 +220,7 @@ impl CollectionView {
     /// Whether the tabs, the name of the one shown or a Carousel's filters are in the middle of the top bar.
     pub(super) fn tabs_centred(&self) -> bool {
         let theme = look::theme();
-        if self.layout_top_filters().is_some() {
+        if self.top_filter_tab().is_some() {
             return true;
         }
         match theme.interface.tab_bar {
@@ -238,6 +248,7 @@ impl CollectionView {
             Layout::Wheel => self.wheel_hints(tab, spec),
             Layout::Carousel => self.carousel_hints(tab, spec),
             Layout::Xbox => self.xbox_hints(tab, spec),
+            Layout::Worlds => self.world_hints(),
         }
     }
 }
@@ -280,7 +291,7 @@ pub(in crate::collection::console) fn body_width(window: &Window) -> f32 {
 }
 
 /// Height of the body under the shell's top bar (and above its hint bar), design px.
-fn body_height(window: &Window, hints: bool) -> f32 {
+pub(in crate::collection::console) fn body_height(window: &Window, hints: bool) -> f32 {
     /// Height of the shell's top bar and hint bar around the body, design px.
     const TOP_BAR: f32 = 76.;
     const HINT_BAR: f32 = 60.;
@@ -330,7 +341,7 @@ impl ShelfLines {
 }
 
 fn columns(shelf: &Shelf, more: bool) -> usize {
-    shelf.keys.len() + usize::from(more && shelf.cut())
+    shelf.keys().len() + usize::from(more && shelf.cut())
 }
 
 /// The focus of a layout of shelves of covers (Shelves and Cinema).
@@ -356,7 +367,7 @@ impl ShelfNav {
         self.lines.sync_with(shelves, true);
         let s = &shelves[self.shelf];
         let col = self.lines.cols[self.shelf];
-        (s.keys[col.min(s.keys.len() - 1)].clone(), col >= s.keys.len())
+        (s.keys()[col.min(s.keys().len() - 1)].clone(), col >= s.keys().len())
     }
 }
 
@@ -370,7 +381,11 @@ impl CollectionView {
         cx: &mut Context<Self>,
         nav: fn(&mut TabNav) -> &mut ShelfNav,
     ) -> bool {
-        let shelves = self.console_shelves(&spec.source);
+        if pad == Pad::Y {
+            self.open_console_filters(window, cx);
+            return true;
+        }
+        let shelves = self.console_shelves(tab, &spec.source);
         if shelves.is_empty() {
             return false;
         }
@@ -383,7 +398,7 @@ impl CollectionView {
         let adaptive_page = if adaptive && matches!(pad, Pad::LT | Pad::RT) {
             let si = nav(self.tab_nav(tab)).shelf.min(shelves.len() - 1);
             let shelf = &shelves[si];
-            self.adaptive_row(&shelf.keys, adaptive_height, shelves::GAP, shelves::adaptive_cover_room(window), shelf.cut())
+            self.adaptive_row(shelf.keys(), adaptive_height, shelves::GAP, shelves::adaptive_cover_room(window), shelf.cut())
         } else {
             None
         };
@@ -393,7 +408,7 @@ impl CollectionView {
         let si = nav.shelf.min(shelves.len() - 1);
         let n = columns(&shelves[si], more);
         let ci = nav.lines.cols[si].min(n - 1);
-        let key = shelves[si].keys.get(ci).cloned();
+        let key = shelves[si].keys().get(ci).cloned();
         let (before, before_shelf) = (ci, si);
         match pad {
             Pad::Left | Pad::Right => nav.lines.cols[si] = step(ci, n, pad.dir(), wrap),
@@ -412,10 +427,6 @@ impl CollectionView {
                     Some(key) => self.console_activate(key, pad, window, cx),
                     None => self.console_open_shelf(&shelves[si], window, cx),
                 }
-                return true;
-            }
-            Pad::Y => {
-                self.open_console_filters(window, cx);
                 return true;
             }
             _ => return false,
@@ -440,11 +451,9 @@ impl CollectionView {
             self.open_ext_surface_by_name(ext_id, surface, serde_json::json!({}), cx);
             return;
         }
-        let status = shelf.kind.strip_prefix("status:").and_then(|id| self.lib.as_ref()?.statuses.iter().position(|s| s.id == id));
-        let kind = shelf.kind.to_string();
-        let (i, _) = self.filters_target();
-        self.console.search.clear();
-        self.tab_nav(i).grid.show_like(&kind, status);
+        let Some(lib) = self.lib.as_ref() else { return };
+        let filters = Filters::for_shelf(shelf, lib, &self.categories, &self.smart_groups);
+        self.open_scoped_grid(self.console_tab_spec().1, filters);
         self.console_show_filtered();
     }
 
@@ -455,22 +464,91 @@ impl CollectionView {
             self.console.tab = i;
             self.console.tab_dir = 1.;
         } else {
-            self.console.results = true;
+            self.console.results = Some(Results::Search);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{columns, step, Shelf, ShelfLines};
+    use super::{columns, step, Filters, Shelf, ShelfLines};
+    use heronite_data::categories::Categories;
+    use heronite_data::smart_groups::{SmartGroup, SmartGroups};
+    use heronite_data::{DataPaths, Library};
 
     fn shelf(shown: usize, total: usize) -> Shelf {
         Shelf {
             title: "s".into(),
-            keys: (0..shown).map(|i| i.to_string().into()).collect(),
-            total,
+            all: (0..total).map(|i| i.to_string().into()).collect(),
+            limit: shown,
             kind: "installed".into(),
             surface: None,
+        }
+    }
+
+    #[test]
+    fn view_all_preselects_editable_filters_by_value_and_status_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        heronite_data::json_store::write(
+            &paths.store_config(),
+            &serde_json::json!({
+                "games":{"customCategories":{"Solo":[],"Weekend":[]}}
+            }),
+        )
+        .unwrap();
+        let cats = Categories::load(&paths);
+        let smart = SmartGroups { groups: vec![SmartGroup::new("s1", "New", Default::default())] };
+        let mut lib = Library::load(&paths).unwrap();
+        let i = lib.statuses.iter().position(|s| s.slug == "playing").unwrap();
+        lib.statuses[i].id = "custom-id".into();
+        let filter = |kind: &str| Filters::for_shelf(&Shelf { kind: kind.to_owned().into(), ..shelf(1, 2) }, &lib, &cats, &smart);
+        assert_eq!(filter("installed").show, 1);
+        assert!(filter("favourites").favourites);
+        assert_eq!(filter("status:playing").status, i + 1);
+        assert_eq!(filter("status:custom-id").status, i + 1);
+        assert!(filter("status:removed").shelf.is_some());
+        assert_eq!(filter("smart:s1").group, 1);
+        assert_eq!(filter("category:Weekend").category, 2);
+        assert_eq!(filter("store:Epic").store.as_deref(), Some("Epic"));
+        assert_eq!(filter("genre:Action: RPG").genre.as_deref(), Some("Action: RPG"));
+        assert_eq!(filter("platform:PlayStation 2").system.as_deref(), Some("PlayStation 2"));
+    }
+
+    #[test]
+    fn computed_shelves_keep_their_order_title_and_full_membership_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::load(&DataPaths::at(dir.path())).unwrap();
+        for (kind, sort) in [
+            ("added", 3),
+            ("recent", 1),
+            ("forgotten", 1),
+            ("random", super::SORT.len()),
+            ("backlog-short", super::SORT.len()),
+            ("ext:demo.list", super::SORT.len()),
+        ] {
+            let row = Shelf { kind: kind.into(), title: "My shelf".into(), ..shelf(2, 6) };
+            assert_eq!(row.keys().len(), 2);
+            assert_eq!(row.all.len(), 6);
+            let mut f = Filters::for_shelf(&row, &lib, &Categories::default(), &SmartGroups::default());
+            assert_eq!(f.shelf, Some((row.kind, row.title)));
+            assert_eq!(f.shelf_sort(), Some(sort));
+            assert_eq!(f.sort, sort);
+            f.clear_shelf();
+            assert!(f.shelf.is_none());
+            assert!(f.sort < super::SORT.len());
+        }
+    }
+
+    #[test]
+    fn long_tab_bars_keep_the_active_tab_inside_the_window() {
+        let names: Vec<_> = (0..42).map(|i| gpui_kit::SharedString::from(format!("PlayStation {i}"))).collect();
+        for active in 0..names.len() {
+            for w in [640., 900., 1280., 1920.] {
+                let (first, end) = super::cinema_tab_window(&names, active, w, 82.);
+                assert!((first..end).contains(&active));
+                assert!(end <= names.len() && end - first < names.len());
+            }
         }
     }
 

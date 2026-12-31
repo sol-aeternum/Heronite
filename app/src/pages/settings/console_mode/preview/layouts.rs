@@ -4,13 +4,15 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::console_theme::{
     CarouselStyle, FactStyle, GridPanel, GridPanelArt, Headings, HeroTitle, Layout, Size3, SpotActions, TileShape, TileSize, TileTitles,
-    WheelItems,
+    WheelItems, WorldAxis, WorldStyle,
 };
 use heronite_i18n::tr;
 
 use super::tile::Dress;
 use super::{Pic, CANVAS_H};
+use crate::collection::whole_cover;
 use crate::console::kit::spaced_caps;
+use crate::console::look::{case_size, CASE_FRAME, CASE_STRIP};
 use crate::console::theme_rows;
 use crate::icons::Icon;
 use crate::theme::{W_BOLD, W_REGULAR};
@@ -28,6 +30,7 @@ pub(super) fn content(p: &mut Pic) -> Div {
         Layout::Wheel => wheel(p, layer),
         Layout::Carousel => carousel(p, layer),
         Layout::Xbox => xbox(p, layer),
+        Layout::Worlds => worlds(p, layer),
     }
 }
 
@@ -82,7 +85,7 @@ impl Pic<'_, '_> {
 
     /// The title of shelf `n` of the theme (the ones switched on).
     fn shelf_heading(&self, n: usize) -> Div {
-        let spec = self.t.shelves.iter().filter(|s| s.on).nth(n);
+        let spec = self.t.shelves_for(self.tab).iter().filter(|s| s.on).nth(n);
         let name = spec.map(|s| theme_rows::shelf_title(s, |k| k.to_string())).unwrap_or_default();
         // Spaced capitals are lighter and a little smaller, as in the console.
         if self.t.interface.headings == Headings::Spaced {
@@ -124,6 +127,7 @@ fn shelves(p: &mut Pic, layer: Div) -> Div {
     let names = if matches!(p.t.tiles.titles, TileTitles::Always | TileTitles::Focused) { 11. } else { 0. };
     let hero = p.hero(250., 18., true);
     let stats = p.t.hero.stats.then(|| div().absolute().right_0().top(p.u(top + 8.)).child(p.stats()));
+    let count = p.t.shelves_for(p.tab).iter().filter(|s| s.on).count();
     let first = p.tile_row(0, h, 8., 9, true);
     let second = p.tile_row(4, h, 8., 9, false);
     let dim = if p.t.dim_others { 0.45 } else { 1. };
@@ -132,12 +136,14 @@ fn shelves(p: &mut Pic, layer: Div) -> Div {
         .child(p.scrim_bottom(0.5))
         .child(p.at(26., top, hero))
         .children(stats)
-        .child(p.at(26., shelf_y, div().flex().flex_col().gap(p.u(6.)).child(p.shelf_heading(0)).child(first)))
-        .child(p.at(
-            26.,
-            shelf_y + h + 32. + names,
-            div().flex().flex_col().gap(p.u(6.)).opacity(dim).child(p.shelf_heading(1)).child(second),
-        ))
+        .when(count > 0, |d| d.child(p.at(26., shelf_y, div().flex().flex_col().gap(p.u(6.)).child(p.shelf_heading(0)).child(first))))
+        .when(count > 1, |d| {
+            d.child(p.at(
+                26.,
+                shelf_y + h + 32. + names,
+                div().flex().flex_col().gap(p.u(6.)).opacity(dim).child(p.shelf_heading(1)).child(second),
+            ))
+        })
 }
 
 fn cinema(p: &mut Pic, layer: Div) -> Div {
@@ -186,11 +192,13 @@ fn cinema(p: &mut Pic, layer: Div) -> Div {
         .gap(p.u(2.))
         .child(p.shelf_heading(0))
         .child(div().w(p.u(10.)).h(p.u(1.)).rounded_full().bg(Rgba { a: 0.9, ..p.accent }));
-    layer.child(p.scrim_left(0.6)).child(p.scrim_bottom(0.75)).child(block).child(ach).child(p.at(26., row_y, row)).child(p.at(
-        26.,
-        row_y + h + names + 8.,
-        peek,
-    ))
+    layer
+        .child(p.scrim_left(0.6))
+        .child(p.scrim_bottom(0.75))
+        .child(block)
+        .child(ach)
+        .child(p.at(26., row_y, row))
+        .when(p.t.shelves_for(p.tab).iter().any(|s| s.on), |d| d.child(p.at(26., row_y + h + names + 8., peek)))
 }
 
 fn spotlight(p: &mut Pic, layer: Div) -> Div {
@@ -288,7 +296,7 @@ fn spotlight(p: &mut Pic, layer: Div) -> Div {
     if sections.media || sections.screenshots {
         let mut strip = div().flex().gap(p.u(7.5));
         for i in 0..5 {
-            strip = strip.child(p.picture_box(i + 3, true, 135., 76., 5.));
+            strip = strip.child(p.picture_box(i + 3, None, 135., 76., 5.));
         }
         out = out.child(p.at(SIDE, strip_y, strip));
     } else if p.t.layouts.spotlight_cards {
@@ -331,6 +339,7 @@ fn carousel_arc(p: &mut Pic, layer: Div) -> Div {
     let top = p.top() + 12.;
     let reflect = p.t.layouts.carousel_reflect;
     let case = p.t.tiles.header;
+    let whole = p.t.tiles.whole_covers();
     let accent = p.accent;
     let mut offset = [0_f32; 12];
     for d in 1..12 {
@@ -343,29 +352,38 @@ fn carousel_arc(p: &mut Pic, layer: Div) -> Div {
             if d == 0 && side > 0. {
                 continue;
             }
-            let (ch, cw) = (h * SCALE[d], w * WIDTH[d]);
+            let i = ((side as i32) * d as i32).rem_euclid(12) as usize;
+            // Fit the unturned picture, then project the face, frame and reflection together.
+            let (tw, th) = if whole { (w, h) } else { (w * WIDTH[d], h * SCALE[d]) };
+            let src = p.image(i, Some(p.t.tiles.shape), tw, th, whole);
+            let (fw, fh) = whole_cover::frame_size(src.as_ref(), w, h, whole);
+            let fitted_case = whole && case && src.is_some();
+            let (fw, fh) = if fitted_case { case_size(fw / fh, w, h) } else { (fw, fh) };
+            let (ch, cw) = (fh * SCALE[d], fw * WIDTH[d]);
             let x = p.width() / 2. + side * offset[d] * w - cw / 2.;
             let y = top + (h - ch) * 0.26;
-            let i = ((side as i32) * d as i32).rem_euclid(12) as usize;
             let r = p.radius(ch).min(3.);
+            let fit = if whole { ObjectFit::Fill } else { ObjectFit::Cover };
             let mut cover = if case {
-                let (strip, frame) = (ch * 0.072, (ch * 0.016).max(0.8));
+                let strip = ch * CASE_STRIP;
+                let frame = if fitted_case { ch * CASE_FRAME } else { (ch * CASE_FRAME).max(0.8) };
+                let edge = if fitted_case { fh * CASE_FRAME * WIDTH[d] } else { frame };
                 div()
                     .relative()
                     .w(p.u(cw))
                     .h(p.u(ch))
                     .pt(p.u(strip))
-                    .px(p.u(frame))
+                    .px(p.u(edge))
                     .pb(p.u(frame))
                     .rounded(p.u(r.max(1.5)))
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(accent, 0.072),
+                        linear_color_stop(accent, CASE_STRIP),
                         linear_color_stop(Rgba { r: accent.r * 0.62, g: accent.g * 0.62, b: accent.b * 0.62, a: 1. }, 0.15),
                     ))
-                    .child(p.picture_box(i, false, cw - 2. * frame, ch - strip - frame, 1.))
+                    .child(p.picture_frame(i, src, cw - 2. * edge, ch - strip - frame, 1., (true, true), false, fit))
             } else {
-                p.picture_box(i, false, cw, ch, r)
+                p.picture_frame(i, src, cw, ch, r, (true, true), false, fit)
             };
             if d > 0 {
                 let dark = Rgba { r: 0., g: 0., b: 0., a: 0.34 };
@@ -447,19 +465,20 @@ fn carousel(p: &mut Pic, layer: Div) -> Div {
                 off += cw / 2.;
                 x = p.width() / 2. + side as f32 * off - cw / 2.;
             }
-            let y = top + (h - ch) * 0.35;
             let i = (side * d).rem_euclid(12) as usize;
-            let mut cover = p.tile_as(Dress::GREY, i, ch, None, d == 0);
+            let r = p.radius(ch);
+            let (mut cover, face_w, ch) = p.tile_frame(Dress::GREY, i, ch, shape, d == 0);
+            let x = x + (cw - face_w) / 2.;
+            let y = top + (h - ch) * 0.35;
             if d > 0 {
-                cover = cover.child(div().absolute().inset_0().rounded(p.u(p.radius(ch))).bg(p.shade(0.18 * d as f32)));
+                cover = cover.child(div().absolute().inset_0().rounded(p.u(r)).bg(p.shade(0.18 * d as f32)));
             }
             out = out.child(p.at(x, y, cover));
             if reflect {
-                let r = p.radius(ch);
                 out = out.child(p.at(
                     x,
                     y + ch + 4.,
-                    div().w(p.u(cw)).h(p.u(ch * 0.32)).rounded(p.u(r)).bg(linear_gradient(
+                    div().w(p.u(face_w)).h(p.u(ch * 0.32)).rounded(p.u(r)).bg(linear_gradient(
                         180.,
                         linear_color_stop(Rgba { a: if d == 0 { 0.16 } else { 0.08 }, ..p.text }, 0.),
                         linear_color_stop(Rgba { a: 0., ..p.text }, 1.),
@@ -514,8 +533,8 @@ fn grid(p: &mut Pic, layer: Div) -> Div {
     out = out.child(p.at(26., top, rows));
     if panel {
         let art = match p.t.layouts.grid_panel_art {
-            GridPanelArt::Background => p.picture_box(0, true, 160., 90., 8.),
-            GridPanelArt::Wide => p.wide_cover_box(0, 160., 90., 8.),
+            GridPanelArt::Background => p.picture_box(0, None, 160., 90., 8.),
+            GridPanelArt::Wide => p.picture_box(0, Some(TileShape::Landscape), 160., 90., 8.),
         };
         let side = div()
             .w(p.u(174.))
@@ -533,6 +552,50 @@ fn grid(p: &mut Pic, layer: Div) -> Div {
         out = out.child(p.at(p.width() - 190., top, side));
     }
     out
+}
+
+fn worlds(p: &mut Pic, layer: Div) -> Div {
+    let choice = |axis, label: &'static str| {
+        let active = p.t.layouts.world_axis == axis;
+        div()
+            .px(p.u(8.))
+            .py(p.u(4.))
+            .rounded_full()
+            .bg(if active { Hsla::from(p.accent) } else { p.panel })
+            .child(p.label(label, 9., if active { p.on_fill(p.accent) } else { p.text }).font_weight(W_BOLD))
+    };
+    let titles = div()
+        .flex()
+        .items_center()
+        .gap(p.u(6.))
+        .child(choice(WorldAxis::Systems, tr!("Systems")))
+        .child(choice(WorldAxis::Genres, tr!("Genres")));
+    let layer = layer.child(p.scrim_left(0.5)).child(p.scrim_bottom(0.7)).child(p.at(32., p.top() + 12., titles));
+    if p.t.layouts.world_style == WorldStyle::Gallery {
+        let w = (p.width() - 116.) / 4.2;
+        let h = 144.;
+        let (tw, th) = p.texture_size(w, h);
+        let mut row = div().flex().w(p.u(p.width() - 108.));
+        for i in 0..5 {
+            let src =
+                p.art.samples.get(i % p.n.max(1)).and_then(|s| p.art.covers.as_mut()?.get_strip(&s.key, &s.cover, tw, th, p.art.scale));
+            let strip = div().flex_none().w(p.u(w)).h(p.u(h)).opacity(if i == 0 { 1. } else { 0.55 });
+            let strip = match src {
+                Some(src) => strip.child(img(src).size_full().object_fit(ObjectFit::Fill)),
+                None => strip.child(p.line(w * 0.8, h, 0.35).ml(p.u(w * 0.1))),
+            };
+            row = row.child(strip.when(i > 0, |d| d.ml(p.u(2. - w * 0.2))));
+        }
+        return layer
+            .child(p.at(54., p.top() + 48., row))
+            .child(p.at(54. + w * 0.26, p.top() + 199., div().w(p.u(w * 0.48)).h(p.u(2.)).rounded_full().bg(p.accent)))
+            .child(p.at(32., 260., p.line(180., 15., 0.9)));
+    }
+    let mut row = div().flex().gap(p.u(6.));
+    for i in 0..5 {
+        row = row.child(div().w(p.u(104.)).h(p.u(40.)).rounded(p.u(6.)).bg(if i == 0 { p.accent } else { Rgba { a: 0.18, ..p.text } }));
+    }
+    layer.child(p.at(32., 177., p.line(210., 24., 0.95))).child(p.at(32., 215., p.line(86., 7., 0.7))).child(p.at(32., 249., row))
 }
 
 fn wheel(p: &mut Pic, layer: Div) -> Div {
@@ -568,9 +631,9 @@ fn dashboard(p: &mut Pic, layer: Div) -> Div {
     // Covers give the tiles their shape; the game's art keeps them wide.
     let aspect = l.art.shape().map(|s| p.aspect(s));
     let (big_w, cover_w) = aspect.map_or((330., 120.), |a| (168. * a, 79. * a));
-    let wide = aspect.is_none();
+    let shape = l.art.shape();
     let big = p
-        .picture_box(0, wide, big_w, 168., 10.)
+        .picture_box(0, shape, big_w, 168., 10.)
         .child(div().absolute().left(p.u(12.)).bottom(p.u(10.)).child(p.game_name(0, 15., (big_w - 24.).min(260.))))
         .child(
             div()
@@ -589,7 +652,7 @@ fn dashboard(p: &mut Pic, layer: Div) -> Div {
     let mut side = div().flex().flex_col().gap(p.u(10.));
     let mut covers = div().flex().gap(p.u(10.));
     for i in 1..3 {
-        covers = covers.child(p.picture_box(i, wide, cover_w, 79., 8.));
+        covers = covers.child(p.picture_box(i, shape, cover_w, 79., 8.));
     }
     side = side.child(covers);
     if week {

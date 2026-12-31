@@ -14,7 +14,12 @@ use crate::services::launch_blocker::{launch_blocker, Blocker};
 
 impl CollectionView {
     pub(super) fn dialog_ctx(&self) -> Option<crate::dialogs::DialogCtx> {
-        Some(crate::dialogs::DialogCtx { data_paths: self.data_paths.clone(), app: self.app_paths.clone(), lib: self.lib.clone()? })
+        Some(crate::dialogs::DialogCtx {
+            data_paths: self.data_paths.clone(),
+            app: self.app_paths.clone(),
+            lib: self.lib.clone()?,
+            host_focus: self.focus_handle.clone(),
+        })
     }
 
     /// Hosts `view` as the open dialog and reacts to its events.
@@ -56,6 +61,24 @@ impl CollectionView {
         self.open_dialog(view, cx);
     }
 
+    pub(super) fn debug_manage_statuses(&mut self, spec: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.dialog_ctx() else { return };
+        let (mode, status_id) = match spec.split_once(':') {
+            Some((m, id)) => (m, (!id.is_empty()).then_some(id)),
+            None => (spec, None),
+        };
+        let custom = mode == "custom";
+        let open_picker = matches!(mode, "pick" | "custom");
+        let view = cx.new(|cx| {
+            let mut dlg = crate::dialogs::manage_statuses::ManageStatusesDialog::new(ctx, window, cx);
+            if open_picker {
+                dlg.debug_open_picker(status_id, custom, window, cx);
+            }
+            dlg
+        });
+        self.open_dialog(view, cx);
+    }
+
     /// The user's own fields; from the page of `game`, with its values.
     pub(super) fn open_custom_fields(&mut self, game: Option<OfGame>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
@@ -66,7 +89,7 @@ impl CollectionView {
     }
 
     /// The custom fields removed since the library was loaded last (`before`)
-    /// leave the filters, the saved views, the smart categories and the hidden rows.
+    /// leave the table, filters, saved views, smart categories and hidden rows.
     pub(super) fn forget_removed_fields(&mut self, before: &CustomFields, now: &CustomFields) {
         let removed = now.removed_since(before);
         if removed.is_empty() {
@@ -76,6 +99,7 @@ impl CollectionView {
         let mut changed = self.ui.forget_facet_values(FacetKind::Custom, &gone);
         for id in &removed {
             changed |= self.ui.detail_rows_hidden.remove(&vm::custom_row_key(id));
+            changed |= self.ui.forget_column(id);
         }
         if changed {
             self.save_ui();
@@ -120,7 +144,8 @@ impl CollectionView {
         let ext_order = views.order(&self.ui);
         let rank = ext_order.as_ref().map(|o| move |g: &heronite_data::CollectionGame| o.rank(&g.key));
         let order = rank.as_ref().map(|rank| heronite_data::collection::RankedOrder { rank, descending: self.ui.sort_descending });
-        let mut groups = data::build_groups(&lib, &self.ui, &self.search, &keep, &is_playing, &step, &organize, &smart, order.as_ref());
+        let mut groups =
+            data::build_groups(&lib, &self.wiki, &self.ui, &self.search, &keep, &is_playing, &step, &organize, &smart, order.as_ref());
         if self.ui.group_by == GroupBy::Category {
             // A manual category's header has its colour's dot, a smart one's the sparkle.
             for g in &mut groups {
@@ -385,16 +410,16 @@ impl CollectionView {
         }
     }
 
-    /// Writes a changed focused game once the selection rests for a moment.
+    /// Coalesce selection and layout changes without writing during render.
     pub(super) fn schedule_ui_save(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_focus_dirty || self.ui_save.is_some() {
+        if !self.ui_dirty || self.ui_save.is_some() {
             return;
         }
         self.ui_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             this.update(cx, |this, _| {
                 this.ui_save = None;
-                if std::mem::take(&mut this.ui_focus_dirty) {
+                if std::mem::take(&mut this.ui_dirty) {
                     this.save_ui();
                 }
             })
@@ -437,11 +462,22 @@ impl CollectionView {
 
     pub(super) fn toggle_group_fold(&mut self, gid: &SharedString, cx: &mut Context<Self>) {
         let Some(g) = self.groups.iter_mut().find(|g| g.id == *gid) else { return };
-        g.collapsed = !g.collapsed;
-        self.ui.toggle_group(gid);
+        g.collapsed = self.ui.toggle_group(gid);
         self.save_ui();
         self.rebuild_items();
         cx.notify();
+    }
+
+    pub(super) fn has_group_headers(&self) -> bool {
+        self.groups.first().is_some_and(|g| g.show_header)
+    }
+
+    pub(super) fn fold_groups(&mut self, action: vm::GroupFold, cx: &mut Context<Self>) {
+        if action.apply(&mut self.groups, &mut self.ui) {
+            self.save_ui();
+            self.rebuild_items();
+            cx.notify();
+        }
     }
 
     pub(super) fn rebuild_items(&mut self) {
@@ -451,6 +487,11 @@ impl CollectionView {
 
     fn scroll_anchor(&self) -> Option<vm::ScrollAnchor> {
         let top = self.list_state.logical_scroll_top();
+        // Stay at the top when a value such as the user's rating arrives
+        // asynchronously and the provisional first row moves down the table.
+        if self.ui.mode == super::CollectionMode::List && top.item_ix == 0 && top.offset_in_item == px(0.) {
+            return None;
+        }
         vm::scroll_anchor(&self.items, &self.groups, top.item_ix, top.offset_in_item)
     }
 
@@ -509,7 +550,7 @@ impl CollectionView {
             if let Some(row) = self.list_state.bounds_for_item(ix).filter(|_| h > 0.) {
                 // A cover can be taller than the strip above the expanded
                 // panel. Show the top of that row, including its selection.
-                if self.ui.grid_view && self.grid.bar_expanded && row.size.height > px(h) {
+                if self.ui.mode.uses_drawer() && self.grid.bar_expanded && row.size.height > px(h) {
                     self.list_state.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
                 } else {
                     self.list_state.scroll_to_reveal_item(ix);
@@ -533,12 +574,13 @@ impl CollectionView {
         crate::services::extensions::selection_changed(&key);
         self.selected = Some(key.clone());
         // Off, the drawer stays as it is: closed until a double click opens it.
-        if self.ui.grid_open_on_select {
+        if self.ui.grid_open_on_select && (persist || self.ui.mode != super::CollectionMode::List) {
             self.grid.drawer_closed = false;
         }
         if persist {
+            self.table.clear_cursor();
             self.ui.focused_game = Some(key.to_string());
-            self.ui_focus_dirty = true;
+            self.ui_dirty = true;
         }
     }
 }

@@ -5,6 +5,7 @@ mod achievements;
 mod adaptive;
 mod advanced;
 pub(crate) mod appearance;
+mod audio;
 mod backup;
 mod cloud;
 mod console;
@@ -47,7 +48,7 @@ pub use section::Section;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{InputEvent, InputState, MoveDown};
+use gpui_kit::base::input::{InputEvent, InputState, MoveDown};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::settings::{self as store, EffectiveSettings};
@@ -169,6 +170,7 @@ pub struct SettingsPage {
     library: library::State,
     launchers: launchers::State,
     integrations: integrations::State,
+    audio: audio::State,
     overlay: overlay::State,
     replay: replay::State,
     mangohud: mangohud::State,
@@ -268,6 +270,7 @@ impl SettingsPage {
             library: library::State::new(&ctx),
             launchers: launchers::State::new(cx),
             integrations: integrations::State::new(window, cx),
+            audio: audio::State::default(),
             overlay: overlay::State::new(&ctx, cx),
             replay: replay::State::new(&ctx, cx),
             mangohud: mangohud::State::new(window, cx),
@@ -353,6 +356,7 @@ impl SettingsPage {
             ("gpu-menu", _) => self.advanced.debug_open_gpu_menu(),
             ("gpu-pick", id) => self.set_interface_gpu(heronite_data::interface_gpu::InterfaceGpu::parse(id), cx),
             ("bring-in", id) => self.launchers.debug_bring_in(id, cx),
+            ("playnite-zip", path) => launchers::debug_zip(self, path, cx),
             ("ask", which) => {
                 if !library::debug_ask(self, which) {
                     self.launchers.debug_ask(which);
@@ -367,6 +371,7 @@ impl SettingsPage {
     /// Called when the page is shown again: lists and flags may have changed
     /// from the Collection (context menu, header).
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        appearance::refresh(self, window, cx);
         if cx.has_global::<Offer>() {
             // Another game may be focused now; the settings are re-read below.
             let offer = cx.remove_global::<Offer>();
@@ -406,6 +411,7 @@ impl SettingsPage {
     /// needs (`refresh` brings it back when the page is shown).
     pub fn hidden(&mut self, window: &mut Window) {
         controls::hidden(self);
+        self.launchers.dismiss();
         self.library.page_hidden();
         self.storage.page_hidden(window);
         console_mode::hidden(self, window);
@@ -467,6 +473,9 @@ impl SettingsPage {
 
     /// Starts the background work a section needs.
     fn on_section_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.section, Section::Overlay | Section::Replay) {
+            audio::refresh(self, cx);
+        }
         if self.section != Section::Storage {
             self.storage.section_hidden(window);
         }
@@ -782,7 +791,7 @@ impl SettingsPage {
             window.focus(&self.nav_focus, cx);
         }
         self.select(section, window, cx);
-        let Some(setting) = setting else {
+        let Some(mut setting) = setting else {
             crate::ui::find::clear();
             self.find_frames = 0;
             return;
@@ -801,7 +810,7 @@ impl SettingsPage {
             achievements::reveal(self, setting.label);
         }
         if section == Section::Replay {
-            replay::reveal(self, setting.label);
+            setting.label = replay::reveal(self, setting.label, cx);
         }
         if section == Section::MangoHud {
             mangohud::reveal(self, setting.label);

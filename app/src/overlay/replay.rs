@@ -52,9 +52,6 @@ impl OverlayService {
                     return;
                 }
             };
-            if open_for.is_some() && heronite_overlay::replay::trim::available() {
-                heronite_overlay::replay::trim::cut_end_later(path.clone(), extra.as_secs_f64());
-            }
             let marked = match key.clone() {
                 Some(key) if may_write(&paths) => {
                     let entry = Entry::new(Some(at), "", None, SOURCE_OVERLAY).with_clip(path.to_string_lossy().into_owned());

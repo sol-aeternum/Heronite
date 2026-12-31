@@ -108,7 +108,7 @@ impl CollectionView {
                 self.ui.group_by = by;
             }
             if let Some(mode) = heronite_data::SortMode::parse(sort) {
-                self.ui.sort = mode;
+                self.ui.set_sort(mode);
             }
             self.refresh_groups();
         }
@@ -183,6 +183,7 @@ impl CollectionView {
     /// `hover` shows or hides the View button's arrow as a pointer would;
     /// `age` sets "Ages up to" (`unrated` also shows the unrated games);
     /// `system` / `emulator` switch that filter of emulated games.
+    /// `protondb:borked` toggles the Borked tier.
     fn debug_toolbar(&mut self, steps: String, cx: &mut Context<Self>) {
         let steps: Vec<String> = steps.split(',').map(str::to_owned).collect();
         cx.spawn(async move |this, cx| {
@@ -230,6 +231,7 @@ impl CollectionView {
                             }
                             Some(("system", value)) => this.apply_pick(&super::view_menu::Pick::System(value.to_owned()), cx),
                             Some(("emulator", value)) => this.apply_pick(&super::view_menu::Pick::Emulator(value.to_owned()), cx),
+                            Some(("protondb", value)) => this.apply_pick(&super::view_menu::Pick::ProtonDb(value.to_owned()), cx),
                             Some(("toolbar", value @ ("on" | "off"))) => {
                                 this.set_look(|a| a.quick_toolbar_controls = value == "on", cx);
                             }
@@ -325,6 +327,12 @@ impl CollectionView {
             }
             w if w.starts_with("mod") && self.mods_debug_dialog(w, window, cx) => {}
             "statuses" => self.open_manage_statuses(window, cx),
+            // statuses:pick[:<id>] or statuses:custom[:<id>]: opens Manage statuses with a colour picker expanded.
+            w if w.starts_with("statuses:") => self.debug_manage_statuses(&w["statuses:".len()..], window, cx),
+            // release-notes[:<version>]
+            w if w == "release-notes" || w.starts_with("release-notes:") => {
+                self.open_release_notes(w.strip_prefix("release-notes:").map(str::to_owned), window, cx)
+            }
             "custom-fields" => self.open_custom_fields(None, window, cx),
             "custom-fields:game" => self.on_title_action(super::focus::TitleAction::CustomFields, window, cx),
             "edit-description" => self.on_title_action(super::focus::TitleAction::EditDescription, window, cx),
@@ -340,6 +348,8 @@ impl CollectionView {
             "batchedit" => self.open_batch_edit(window, cx),
             "batchremove" => self.open_batch_remove(cx),
             "categories" => self.open_manage_categories(window, cx),
+            // categories:pick[:<name>] or categories:custom[:<name>]: opens Manage categories with a colour picker expanded.
+            w if w.starts_with("categories:") => self.debug_manage_categories(&w["categories:".len()..], window, cx),
             "merge-versions" => self.open_merge_versions(cx),
             // smartgroup (a new one), smartgroup:<id> (that one), smartgroup-filters (from the filters on screen)
             "smartgroup" => self.open_group_editor(None, None, window, cx),
@@ -450,6 +460,11 @@ impl CollectionView {
             "achievements" => {
                 if let Some(key) = self.selected.as_ref().map(|k| k.to_string()) {
                     self.open_achievements(&key, window, cx);
+                }
+            }
+            "achievement-files" => {
+                if let Some(key) = self.selected.as_ref().map(|k| k.to_string()) {
+                    self.open_achievement_files(&key, window, cx);
                 }
             }
             // The confirmation of "Remove…" of the selected game's imported achievements (none when it has none).

@@ -1,3 +1,4 @@
+use heronite_data::appearance::CoverFit;
 use heronite_data::console_theme::*;
 use heronite_i18n::{n_, tr, tr_ctx};
 
@@ -37,7 +38,10 @@ label_fn!(layout_name, Layout {
     Wheel => n_!("Wheel"),
     Carousel => n_!("Carousel"),
     Xbox => n_!("Series X"),
+    Worlds => n_!("Worlds"),
 });
+label_fn!(world_axis_name, WorldAxis { Systems => n_!("Systems"), Genres => n_!("Genres") });
+label_fn!(world_style_name, WorldStyle { Panorama => n_!("Panorama"), Gallery => n_!("Gallery") });
 label_fn!(start_on_name, StartOn { First => n_!("First tab"), Last => n_!("Last tab used") });
 label_fn!(a_button_name, AButton { Details => n_!("Opens the page"), Play => n_!("Plays") });
 label_fn!(hero_title_name, HeroTitle { Text => n_!("Text"), Logo => n_!("Logo, if there is one") });
@@ -45,6 +49,7 @@ label_fn!(fact_style_name, FactStyle { Line => n_!("One line"), Chips => n_!("Ch
 label_fn!(hero_align_name, HeroAlign { Left => n_!("Left"), Center => n_!("Centred at the top") });
 label_fn!(size3_name, Size3 { Small => n_!("Low"), Medium => n_!("Medium"), Large => n_!("High") });
 label_fn!(tile_shape_name, TileShape { Portrait => n_!("Portrait"), Landscape => n_!("Landscape"), Square => n_!("shape|Square") });
+label_fn!(tile_fit_name, CoverFit { Crop => n_!("Crop"), Whole => n_!("Whole cover") });
 label_fn!(tile_size_name, TileSize { Small => n_!("Small"), Medium => n_!("Medium"), Large => n_!("Large"), Huge => n_!("Extra large") });
 label_fn!(tile_titles_name, TileTitles {
     Never => n_!("Never"),

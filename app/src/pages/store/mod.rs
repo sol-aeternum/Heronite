@@ -5,13 +5,14 @@ mod render;
 use std::marker::PhantomData;
 use std::process::{Command, Stdio};
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_i18n::{tr, trc};
 
 use super::shelf::{Of, Shelf};
 use super::store_folder::{Owner, StoreFolder};
+use super::store_reading::StoreReading;
 use super::{PageCtx, PageEvent};
 use crate::dialogs::store_import::StoreImportPicker;
 use crate::dialogs::store_install::{StoreInstallDialog, StoreInstallMode};
@@ -65,10 +66,13 @@ pub struct StorePage<K: StoreKind> {
     gog_playtime_sync: bool,
     /// GOG Galaxy starts the games it installed (`heronite_launch::gog::KEY_LAUNCH_WITH_GALAXY`).
     galaxy_launch: bool,
+    /// The library also has the games of the itch.io collections (`heronite_itch::library::KEY_COLLECTION_GAMES`).
+    collection_games: bool,
     notice: Option<(SharedString, bool)>,
     dialog: Option<AnyView>,
     dialog_sub: Option<Subscription>,
     folder: Entity<StoreFolder>,
+    reading: StoreReading,
     shelf: Shelf,
     console_list: crate::console::list::ListNav,
     layer: crate::console::Layer,
@@ -147,6 +151,7 @@ impl<K: StoreKind> StorePage<K> {
         cx.observe(&folder, |_, _, cx| cx.notify()).detach();
         let gog_playtime_sync = K::STORE == Store::Gog && heronite_gog::playtime::sync_enabled(&ctx.data_paths);
         let galaxy_launch = K::STORE == Store::Gog && galaxy_launch_enabled(&ctx.data_paths);
+        let collection_games = K::STORE == Store::Itch && heronite_itch::library::collection_games_shown(&ctx.data_paths);
         let games = match K::STORE {
             Store::Gog => "GOG",
             Store::Amazon => "Amazon Games",
@@ -163,18 +168,31 @@ impl<K: StoreKind> StorePage<K> {
             fetching_url: false,
             login_url: None,
             amazon_app: K::STORE == Store::Amazon && heronite_amazon::amazon_app::database().is_some(),
-            galaxy: K::STORE == Store::Gog && heronite_gog::galaxy::has_games(),
+            galaxy: K::STORE == Store::Gog
+                && services::store_libraries::enabled(K::STORE.source(), cx)
+                && heronite_gog::galaxy::has_games(),
             gog_playtime_sync,
             galaxy_launch,
+            collection_games,
             notice: None,
             dialog: None,
             dialog_sub: None,
             folder,
+            reading: StoreReading::new(K::STORE.source(), cx),
             shelf,
             console_list: Default::default(),
             layer: Default::default(),
             kind: PhantomData,
         };
+        if K::STORE == Store::Gog {
+            let libraries = services::store_libraries::get(cx);
+            cx.observe(&libraries, |this, _, cx| {
+                if this.reading.enabled(cx) && !this.galaxy {
+                    this.galaxy = heronite_gog::galaxy::has_games();
+                }
+            })
+            .detach();
+        }
         // Screenshots: `HERONITE_DEBUG_STORE_PAGE=import|logout`.
         match crate::env::value("HERONITE_DEBUG_STORE_PAGE").as_deref() {
             Some("import") => this.open_import(window, cx),
@@ -194,6 +212,9 @@ impl<K: StoreKind> StorePage<K> {
             self.gog_playtime_sync = heronite_gog::playtime::sync_enabled(&self.ctx.data_paths);
             self.galaxy_launch = galaxy_launch_enabled(&self.ctx.data_paths);
         }
+        if self.store() == Store::Itch {
+            self.collection_games = heronite_itch::library::collection_games_shown(&self.ctx.data_paths);
+        }
         self.folder.update(cx, |f, cx| f.reload(cx));
     }
 
@@ -205,6 +226,18 @@ impl<K: StoreKind> StorePage<K> {
             Ok(()) => self.galaxy_launch = next,
             Err(err) => log::warn!("gog: saving whether GOG Galaxy starts its games: {err:#}"),
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_collection_games(&mut self, cx: &mut Context<Self>) {
+        let next = !self.collection_games;
+        let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+        let key = heronite_itch::library::KEY_COLLECTION_GAMES;
+        if let Err(err) = heronite_data::game_config::set_global_setting(&self.ctx.data_paths, &home, key, next.into()) {
+            log::warn!("itch: saving whether the games of the collections are shown: {err:#}");
+        }
+        self.collection_games = heronite_itch::library::collection_games_shown(&self.ctx.data_paths);
+        self.svc.update(cx, |s, cx| s.itch_rebuild_library(cx));
         cx.notify();
     }
 

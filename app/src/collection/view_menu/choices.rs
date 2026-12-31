@@ -4,7 +4,6 @@ use heronite_data::fuzzy::fold;
 use heronite_data::{FacetKind, InstallFilter};
 use heronite_i18n::tr;
 
-use super::super::header::facet_label;
 use super::super::view_filters::Only;
 use crate::icons::Icon;
 
@@ -22,6 +21,7 @@ pub(in crate::collection) enum Pick {
     System(String),
     /// The emulator of emulated games (`GameExtras::emulators`).
     Emulator(String),
+    ProtonDb(String),
     /// Sets "Ages up to" to this; picking the filter already on clears it.
     Age(AgeFilter),
     /// A smart group, or an extension's collection (`ext:<id>.<collection>`).
@@ -40,13 +40,14 @@ pub(in crate::collection) enum Kind {
     Facet(FacetKind),
     System,
     Emulator,
+    ProtonDb,
     /// The running extensions' collections and filters.
     Ext,
 }
 
 impl Kind {
     /// In the order the results list them.
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Only,
         Kind::Status,
         Kind::Category,
@@ -61,9 +62,11 @@ impl Kind {
         Kind::Facet(FacetKind::GameMode),
         Kind::Facet(FacetKind::Tag),
         Kind::Facet(FacetKind::Platform),
+        Kind::Facet(FacetKind::Language),
         Kind::Facet(FacetKind::Custom),
         Kind::System,
         Kind::Emulator,
+        Kind::ProtonDb,
         Kind::Ext,
     ];
 
@@ -73,9 +76,10 @@ impl Kind {
             Kind::Status => tr!("Status"),
             Kind::Group => tr!("Smart category"),
             Kind::Category => tr!("Category"),
-            Kind::Facet(k) => facet_label(k),
+            Kind::Facet(k) => k.label(),
             Kind::System => tr!("System"),
             Kind::Emulator => tr!("Emulator"),
+            Kind::ProtonDb => tr!("ProtonDB"),
             Kind::Ext => tr!("Extensions"),
         }
     }
@@ -90,6 +94,7 @@ impl Kind {
             Kind::Facet(k) => k.as_str(),
             Kind::System => "system",
             Kind::Emulator => "emulator",
+            Kind::ProtonDb => "protondb",
             Kind::Ext => "extension",
         }
     }
@@ -111,8 +116,10 @@ impl Kind {
             Kind::Facet(FacetKind::GameMode) => Icon::AccountCircle,
             Kind::Facet(FacetKind::Tag) => Icon::Bookmark,
             Kind::Facet(FacetKind::Custom) => Icon::ListAlt,
+            Kind::Facet(FacetKind::Language) => Icon::Language,
             Kind::System => Icon::Tv,
             Kind::Emulator => Icon::Memory,
+            Kind::ProtonDb => Icon::BrandProtonDb,
             Kind::Ext => Icon::Extension,
         }
     }
@@ -124,7 +131,7 @@ pub(in crate::collection) struct Choice {
     pub label: String,
     pub count: Option<usize>,
     pub on: bool,
-    /// Status colour dot.
+    /// Colour dot for a status, category or ProtonDB tier.
     pub color: Option<Rgba>,
 }
 
@@ -240,6 +247,7 @@ mod tests {
     #[test]
     fn scope_prefix_is_the_kind_name() {
         assert_eq!(parse_query("Genre: rpg"), (Some(Kind::Facet(FacetKind::Genre)), "rpg".into()));
+        assert_eq!(parse_query("language: japanese"), (Some(Kind::Facet(FacetKind::Language)), "japanese".into()));
         assert_eq!(parse_query("status:"), (Some(Kind::Status), String::new()));
         assert_eq!(parse_query("re: zero"), (None, "re: zero".into()));
         let game_mode = Some(Kind::Facet(FacetKind::GameMode));
@@ -251,6 +259,7 @@ mod tests {
         assert_eq!(parse_query("Steam tag: rogue"), (tag, "rogue".into()));
         assert_eq!(parse_query("system: snes"), (Some(Kind::System), "snes".into()));
         assert_eq!(parse_query("Emulator: retro"), (Some(Kind::Emulator), "retro".into()));
+        assert_eq!(parse_query("ProtonDB: Gold"), (Some(Kind::ProtonDb), "gold".into()));
         assert_eq!(scoped_query(Kind::System, "play"), "system: play");
     }
 

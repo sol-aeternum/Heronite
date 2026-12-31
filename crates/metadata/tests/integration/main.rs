@@ -7,6 +7,7 @@ mod gamedb_art_refresh;
 mod gamedb_native_backfill;
 mod launchbox;
 mod libretro;
+mod local_cover_retry;
 mod pipeline;
 mod protondb;
 mod review;

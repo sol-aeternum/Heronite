@@ -21,12 +21,14 @@ use gpui_kit::*;
 use heronite_data::cover_family::CoverFamily;
 use heronite_epic::queue::{DmStatus, ElementKind};
 use heronite_i18n::{tr, trn};
-use heronite_metadata::{BulkState, JobKind, JobTally};
+use heronite_metadata::sources::{Phase as DatabasePhase, ProgressSnapshot};
+use heronite_metadata::{BulkProgress, BulkState, GameOutcome, JobKind, JobTally};
 
 use super::super::CollectionView;
 use crate::console::kit::{self, u};
 use crate::console::motion;
 use crate::dialogs::metadata_update::hub::{hub, HubEvent, HubGlobal};
+use crate::dialogs::metadata_update::source_downloads::SourceDownloadUi;
 use crate::icons::Icon;
 use crate::pages::Page;
 use crate::services::update::{self, Phase};
@@ -58,11 +60,14 @@ pub(super) enum Kind {
         title: String,
         install: bool,
     },
-    AppUpdate,
+    AppUpdate {
+        installing: bool,
+    },
     Ffmpeg,
     /// A metadata source's database.
     Database {
         source: String,
+        preparing: bool,
     },
 }
 
@@ -79,14 +84,34 @@ pub(super) struct Task {
 }
 
 impl Task {
+    fn database(source: String, snap: ProgressSnapshot) -> Self {
+        let preparing = snap.phase == DatabasePhase::Preparing;
+        Self { kind: Kind::Database { source, preparing }, count: None, progress: snap.fraction(), waiting: None }
+    }
+
+    fn app_update(phase: &Phase) -> Option<Self> {
+        let (installing, progress) = match phase {
+            Phase::Downloading(p) => (false, p.percent().map(|p| p / 100.)),
+            Phase::Installing => (true, None),
+            _ => return None,
+        };
+        Some(Self { kind: Kind::AppUpdate { installing }, count: None, progress, waiting: None })
+    }
+
+    /// A full transfer can still be indexing, verifying or installing.
+    /// Show indeterminate progress until the worker reports its outcome.
+    fn bar_progress(&self) -> Option<f32> {
+        self.progress.filter(|p| *p < 1.)
+    }
+
     /// Stays the same while the task runs.
     fn id(&self) -> String {
         match &self.kind {
             Kind::Metadata { job, .. } => format!("md:{job}"),
             Kind::Game { app_name, .. } => format!("dl:{app_name}"),
-            Kind::AppUpdate => "update".into(),
+            Kind::AppUpdate { .. } => "update".into(),
             Kind::Ffmpeg => "ffmpeg".into(),
-            Kind::Database { source } => format!("db:{source}"),
+            Kind::Database { source, .. } => format!("db:{source}"),
         }
     }
 
@@ -95,7 +120,7 @@ impl Task {
             Kind::Metadata { covers: Some(_), .. } => Icon::ViewCovers,
             Kind::Metadata { .. } => Icon::AutoAwesome,
             Kind::Game { .. } => Icon::Download,
-            Kind::AppUpdate => Icon::Update,
+            Kind::AppUpdate { .. } => Icon::Update,
             Kind::Ffmpeg => Icon::Animation,
             Kind::Database { .. } => Icon::CloudDownload,
         }
@@ -110,9 +135,11 @@ impl Task {
             Kind::Metadata { covers: None, .. } => tr!("Updating metadata").into(),
             Kind::Game { title, install: true, .. } => tr!("Installing {title}", title),
             Kind::Game { title, install: false, .. } => tr!("Updating {title}", title),
-            Kind::AppUpdate => tr!("Downloading the update").into(),
+            Kind::AppUpdate { installing: false } => tr!("Downloading the update").into(),
+            Kind::AppUpdate { installing: true } => tr!("Installing update").into(),
             Kind::Ffmpeg => tr!("Installing ffmpeg").into(),
-            Kind::Database { .. } => tr!("Downloading a metadata database").into(),
+            Kind::Database { preparing: false, .. } => tr!("Downloading a metadata database").into(),
+            Kind::Database { preparing: true, .. } => tr!("Preparing the database").into(),
         }
     }
 
@@ -121,9 +148,9 @@ impl Task {
         if let Some(w) = &self.waiting {
             return Some(w.clone());
         }
-        match (self.count, self.progress) {
+        match (self.count, self.bar_progress()) {
             (Some((done, total)), _) if total > 0 => Some(format!("{done} / {total}")),
-            (_, Some(p)) => Some(format!("{}%", (p * 100.).round() as u32)),
+            (_, Some(p)) => Some(format!("{}%", ((p * 100.).round() as u32).min(99))),
             _ => None,
         }
     }
@@ -182,6 +209,19 @@ fn nothing_to_download(f: CoverFamily) -> (String, String) {
         CoverFamily::Tall => tr!("Every game already has a cover"),
     };
     (tr!("Nothing to download").into(), detail.into())
+}
+
+/// A finished job's results, counted for its toast. A cover download can also bring a game's
+/// languages: only the games that got the cover count as updated.
+fn ended_tally(p: &BulkProgress) -> JobTally {
+    let mut t = p.tally();
+    if let JobKind::Covers(family) = p.kind {
+        let covers = p.results.iter().filter(|r| r.outcome == GameOutcome::Updated && r.changes.iter().any(|c| c.field == family.field()));
+        let covers = covers.count();
+        t.no_change += t.updated - covers;
+        t.updated = covers;
+    }
+    t
 }
 
 /// How a metadata job ended, from its tally.
@@ -262,7 +302,7 @@ impl CollectionView {
                 });
             }
             for (source, snap) in h.running_source_downloads() {
-                tasks.push(Task { kind: Kind::Database { source }, count: None, progress: snap.fraction(), waiting: None });
+                tasks.push(Task::database(source, snap));
             }
         }
         if crate::services::try_downloads(cx).is_some() {
@@ -289,9 +329,7 @@ impl CollectionView {
             }
         }
         if let Some(u) = update::get(cx) {
-            if let Phase::Downloading(p) = u.read(cx).phase() {
-                tasks.push(Task { kind: Kind::AppUpdate, count: None, progress: p.percent().map(|p| p / 100.), waiting: None });
-            }
+            tasks.extend(Task::app_update(u.read(cx).phase()));
         }
         if self.live.getting_ffmpeg {
             tasks.push(Task { kind: Kind::Ffmpeg, count: None, progress: None, waiting: None });
@@ -317,7 +355,7 @@ impl CollectionView {
                     (DmStatus::Abort | DmStatus::Paused, _) => None,
                 }
             }
-            Kind::AppUpdate => {
+            Kind::AppUpdate { .. } => {
                 let u = update::get(cx)?;
                 match u.read(cx).phase() {
                     Phase::Ready => Some((Tone::Done, tr!("Update downloaded").into(), Some(tr!("Restart to update").into()))),
@@ -325,22 +363,20 @@ impl CollectionView {
                     _ => None,
                 }
             }
-            Kind::Ffmpeg => Some(if self.wants_ffmpeg() {
+            Kind::Ffmpeg => Some(if self.live.ffmpeg_error.is_some() {
                 (Tone::Failed, tr!("Could not install ffmpeg").into(), None)
             } else {
                 (Tone::Done, tr!("ffmpeg installed").into(), None)
             }),
-            Kind::Database { source } => {
-                let error = cx.has_global::<HubGlobal>().then(|| hub(cx).read(cx).source_download(source).error).flatten();
-                Some(match error {
-                    Some(e) => (Tone::Failed, tr!("Could not download the metadata database").into(), Some(e)),
-                    None => (Tone::Done, tr!("Metadata database downloaded").into(), None),
-                })
-            }
+            Kind::Database { source, .. } => match cx.has_global::<HubGlobal>().then(|| hub(cx).read(cx).source_download(source))? {
+                SourceDownloadUi::Failed(e) => Some((Tone::Failed, tr!("Could not download the metadata database").into(), Some(e))),
+                SourceDownloadUi::Ready => Some((Tone::Done, tr!("Metadata database ready").into(), None)),
+                SourceDownloadUi::Idle | SourceDownloadUi::Running(_) => None,
+            },
         }
     }
 
-    fn push_activity_toast(&mut self, icon: Icon, tone: Tone, title: String, detail: Option<String>) {
+    pub(super) fn push_activity_toast(&mut self, icon: Icon, tone: Tone, title: String, detail: Option<String>) {
         let ui = &mut self.console.activity;
         ui.seq += 1;
         ui.toasts.push(Toast { id: ui.seq, icon, tone, title, detail, at: Instant::now() });
@@ -394,7 +430,7 @@ impl CollectionView {
             let h = hub(cx);
             self.console.activity.hub_sub = Some(cx.subscribe(&h, |this, _, ev: &HubEvent, _| {
                 if let HubEvent::JobDone(p) = ev {
-                    this.console.activity.ended_jobs.insert(p.job, p.tally());
+                    this.console.activity.ended_jobs.insert(p.job, ended_tally(p));
                 }
             }));
         }
@@ -439,7 +475,12 @@ impl CollectionView {
             progress: Some(0.43),
             waiting: None,
         };
-        let db = Task { kind: Kind::Database { source: "launchbox".into() }, count: None, progress: Some(0.71), waiting: None };
+        let db = Task {
+            kind: Kind::Database { source: "launchbox".into(), preparing: false },
+            count: None,
+            progress: Some(0.71),
+            waiting: None,
+        };
         let tasks = match which.as_str() {
             "metadata" => vec![covers.clone()],
             "download" => vec![game.clone()],
@@ -492,7 +533,7 @@ impl CollectionView {
         let (label, detail) = pill_text(&tasks);
         let many = tasks.len() > 1;
         let game = tasks.iter().any(|t| matches!(t.kind, Kind::Game { .. }));
-        let progress = first.progress;
+        let progress = first.bar_progress();
         let moving = motion::on() && first.waiting.is_none();
         let glyph = crate::ui::icon(first.icon(), u(16.), theme::console_focus());
         // A few pulses when a task comes first, then still: each frame redraws
@@ -598,6 +639,9 @@ impl CollectionView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.ensure_activity_ticker(window, cx);
+        if self.audio_outputs_open() {
+            return None;
+        }
         let pill = (!top_bar || self.top_bar_crowded()).then(|| self.activity_pill(true)).flatten();
         let toasts = self.activity_toasts();
         if pill.is_none() && card.is_none() && toasts.is_empty() {
@@ -681,4 +725,55 @@ fn toast(t: &Toast) -> AnyElement {
     motion::spring(SharedString::from(format!("console-activity-toast-out-{id}")), div().child(shown), motion::SOFT, !leaving, |d, k| {
         d.opacity(k.clamp(0., 1.))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{changes, ended_tally, DatabasePhase, Phase, ProgressSnapshot, Task};
+    use heronite_data::cover_family::CoverFamily;
+    use heronite_metadata::{BulkProgress, FieldChange, GameOutcome, GameResult, JobKind};
+    use heronite_update::Progress;
+
+    #[test]
+    fn a_cover_download_counts_only_the_games_that_got_the_cover() {
+        let result = |fields: &[&str]| {
+            std::sync::Arc::new(GameResult {
+                key: String::new(),
+                app_name: String::new(),
+                runner: String::new(),
+                title: String::new(),
+                outcome: GameOutcome::Updated,
+                changes: fields.iter().map(|f| FieldChange { field: f.to_string(), source: "steam".into(), emptied: false }).collect(),
+            })
+        };
+        let results = vec![result(&["supportedLanguages"]), result(&["coverWide", "supportedLanguages"])];
+        let counts = |kind| {
+            let t = ended_tally(&BulkProgress { kind, results: results.clone(), ..Default::default() });
+            (t.updated, t.no_change)
+        };
+        assert_eq!(counts(JobKind::Covers(CoverFamily::Wide)), (1, 1));
+        assert_eq!(counts(JobKind::Custom), (2, 0));
+    }
+
+    #[test]
+    fn a_database_is_one_task_through_the_last_byte_and_indexing() {
+        let database = |phase, done| Task::database("launchbox".into(), ProgressSnapshot { phase, done, total: Some(1000) });
+        let downloading = database(DatabasePhase::Downloading, 999);
+        assert_eq!(downloading.detail().as_deref(), Some("99%"));
+        let preparing = database(DatabasePhase::Preparing, 1000);
+        assert_eq!(preparing.detail(), None);
+        assert_eq!(preparing.bar_progress(), None);
+        assert_eq!(changes(&[downloading], std::slice::from_ref(&preparing)), (vec![], vec![]));
+        assert_eq!(changes(std::slice::from_ref(&preparing), &[]), (vec![], vec![&preparing]));
+    }
+
+    #[test]
+    fn a_package_update_ends_after_installation() {
+        let downloading = Task::app_update(&Phase::Downloading(Progress { downloaded: 100, total: 100, bytes_per_sec: 0. })).unwrap();
+        let installing = Task::app_update(&Phase::Installing).unwrap();
+        assert_eq!(changes(&[downloading], &[installing]), (vec![], vec![]));
+        assert!(Task::app_update(&Phase::Ready).is_none());
+        assert!(Task::app_update(&Phase::InstallFailed("failed".into())).is_none());
+        assert!(Task::app_update(&Phase::Available).is_none());
+    }
 }

@@ -167,9 +167,13 @@ another), the views it set go back to what they had:
 
 ```toml
 [start]
-view = "focus"   # focus or grid
-list = "rows"    # covers or rows
+view = "focus"   # focus, grid or list
+list = "rows"    # covers or rows in the Focus sidebar
 ```
+
+Set `view = "list"` to open the Collection table. Its columns, order and
+widths follow the user's preferences. The separate `list` option only
+controls the sidebar in Focus.
 
 ### Grid and game panel
 
@@ -474,6 +478,12 @@ Testing the condition alone does not start a download.
 | `card.xml` | `card.cover`, `card.title`, `card.caption`, `card.play_overlay`, `card.store_badges`, `card.category_badges`, `card.favourite_star`, `card.status_dot`, `card.install_progress`, `card.copies_badge`, `card.ext_badges` (the extensions' badges) |
 | `drawer.xml` | `drawer.head` (the art, title and close button), `game.play_button`, `game.install_health`, `game.play_stats`, `game.status_picker`, `game.action_buttons`, `game.rating`, `game.quick_facts`, `game.left_off`, `game.copies`, `game.overview`, `game.screenshots`, `game.details`, `game.dlc`, `game.hltb`, `game.achievements`, `game.timeline`, `game.related`, `game.media`, `game.links`, `game.open_page_button`; an extension's widget `ext:<extension id>.<widget id>`, and `ext.region.drawer_panels` for the extensions' widgets you do not name |
 
+The `view.mode_switch` widget shows Focus, Grid and List. Selecting the
+active view opens its options. Give the widget room for translated labels.
+It shows names alone when the icons and names do not fit together, then
+falls back to three icons. Allow at least 95 logical pixels for the icons
+and the active view's chevron.
+
 The `game.hero_banner` widget defaults to 340 logical pixels high. Set its
 `height` to choose a different crop, or set both vertical edges in a stack.
 The height stays the same when a game's only artwork is a portrait cover.
@@ -571,6 +581,11 @@ to the places you name, turn that off in `theme.toml`:
 auto_place = false
 ```
 
+If you also write the extension, you can put [art behind the controls](hui-layout.md#background-images)
+with `backgroundImage` on a HUI `card` or `layout`. Your theme places
+the widget and sets its colours. The extension chooses the image, crop
+and opacity. Check the widget in both the wide game page and the drawer.
+
 In `shell.xml`, `ext.header_actions` (or `ext.region.header_actions`) is the
 extensions' buttons beside the search field, with their header widgets.
 `header.bar` holds it already.
@@ -632,6 +647,9 @@ my-extension`) and without it.
 The whole package can be 16 MB at most.
 
 ## Sharing
+
+[Publish compatible releases](catalog-releases.md) to keep earlier versions
+installable when a new release needs a newer Heronite.
 
 - **A file**: send the `.heronite-theme` file that `theme pack` writes.
 - **A repository**: put the theme's folder in a public repository on

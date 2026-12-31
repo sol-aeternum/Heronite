@@ -23,6 +23,7 @@ pub const CLEAR: &str = "clear";
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
     Text(String),
+    HtmlDescription(String),
     Number(f64),
     List(Vec<String>),
     AgeRatings(Vec<AgeRating>),
@@ -56,6 +57,7 @@ fn list_of_mut<'a>(md: &'a mut CollectionGameMetadata, field: &str) -> Option<&'
 
 fn text_of<'a>(md: &'a CollectionGameMetadata, field: &str) -> Option<&'a Option<String>> {
     Some(match field {
+        "title" => &md.title,
         "description" => &md.description,
         "releaseDate" => &md.release_date,
         "series" => &md.series,
@@ -93,6 +95,9 @@ pub fn read_field(metadata: Option<&CollectionGameMetadata>, field: &str) -> Opt
         return Some(FieldValue::AgeRatings(md.age_ratings.clone()));
     }
     if let Some(text) = text_of(md, field) {
+        if field == "description" && md.extension_html().is_some() {
+            return text.clone().map(FieldValue::HtmlDescription);
+        }
         return text.clone().map(FieldValue::Text);
     }
     list_of(md, field).map(|l| FieldValue::List(l.clone()))
@@ -100,7 +105,15 @@ pub fn read_field(metadata: Option<&CollectionGameMetadata>, field: &str) -> Opt
 
 fn set_field(target: &mut CollectionGameMetadata, field: &str, value: FieldValue) -> bool {
     match (field, value) {
-        ("description", FieldValue::Text(v)) => target.description = Some(v),
+        ("title", FieldValue::Text(v)) => target.title = Some(v),
+        ("description", FieldValue::HtmlDescription(v)) => {
+            target.description = Some(v);
+            target.description_is_html = true;
+        }
+        ("description", FieldValue::Text(v)) => {
+            target.description = Some(v);
+            target.description_is_html = false;
+        }
         ("releaseDate", FieldValue::Text(v)) => target.release_date = Some(v),
         ("series", FieldValue::Text(v)) => target.series = Some(v),
         ("criticScore", FieldValue::Number(v)) => target.critic_score = Some(JsNum(v)),
@@ -144,6 +157,10 @@ pub fn copy_field(from: Option<&CollectionGameMetadata>, target: &mut Collection
 /// Empties `field` of `md` (a `METADATA_FIELDS` entry; others are ignored).
 pub fn clear_field(md: &mut CollectionGameMetadata, field: &str) {
     match field {
+        "description" => {
+            md.description = None;
+            md.description_is_html = false;
+        }
         "criticScore" => md.critic_score = None,
         AGE_RATINGS => md.age_ratings.clear(),
         f => {
@@ -158,7 +175,7 @@ pub fn clear_field(md: &mut CollectionGameMetadata, field: &str) {
 
 fn text_of_mut<'a>(md: &'a mut CollectionGameMetadata, field: &str) -> Option<&'a mut Option<String>> {
     Some(match field {
-        "description" => &mut md.description,
+        "title" => &mut md.title,
         "releaseDate" => &mut md.release_date,
         "series" => &mut md.series,
         "cover" => &mut md.cover_url,

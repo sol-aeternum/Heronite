@@ -4,11 +4,25 @@ use heronite_data::console_theme::{Clock, Glyphs, HintStyle, Hints, Layout, TabB
 use heronite_i18n::tr;
 
 use super::Pic;
+use crate::icons::Icon;
 use crate::theme;
+use crate::ui::icon;
 
 impl Pic<'_, '_> {
     pub fn tab_names(&self) -> Vec<SharedString> {
         self.t.tabs.iter().map(|t| SharedString::from(tr(&t.name).to_string())).collect()
+    }
+
+    fn visible_tabs(&self, names: &[SharedString]) -> std::ops::Range<usize> {
+        let (font, extra, room) = match self.t.interface.tab_bar {
+            TabBar::Bottom => (9., 45., 590.),
+            TabBar::Names => (11., 10., 420.),
+            _ if self.spotlight_tab() => (7., 15., 310.),
+            _ => (9., 16., 400.),
+        };
+        let widths: Vec<_> = names.iter().map(|t| crate::console::kit::text_w(t.chars().count(), font * self.s) + extra).collect();
+        let (start, end) = crate::console::kit::fit_row(&widths, 0., self.tab, room);
+        start..end
     }
 
     /// A controller button: `text` in a small circle (a key on the keyboard).
@@ -82,7 +96,9 @@ impl Pic<'_, '_> {
     /// pill of the focus colour, centred.
     fn spotlight_tabs(&self) -> Div {
         let mut tabs = div().flex().items_center().gap(self.u(2.)).child(self.key("LB").mr(self.u(4.)));
-        for (n, name) in self.tab_names().into_iter().enumerate() {
+        let names = self.tab_names();
+        for n in self.visible_tabs(&names) {
+            let name = names[n].clone();
             let on = n == self.tab;
             tabs = tabs.child(div().px(self.u(6.5)).py(self.u(2.5)).rounded_full().when(on, |d| d.bg(self.accent)).child(self.label(
                 name,
@@ -94,7 +110,7 @@ impl Pic<'_, '_> {
         div().absolute().left_0().right_0().top(self.u(10.)).flex().justify_center().child(tabs)
     }
 
-    pub fn top_bar(&self) -> Div {
+    pub fn top_bar(&self, audio_output_button: bool) -> Div {
         let i = &self.t.interface;
         let names = self.tab_names();
         let mut left = div().flex().items_center().gap(self.u(10.));
@@ -103,10 +119,12 @@ impl Pic<'_, '_> {
         }
         let grey = Rgba { a: 0.5, ..self.text };
         match i.tab_bar {
+            TabBar::Top | TabBar::Names if names.len() < 2 => {}
             TabBar::Top if self.spotlight_tab() => {}
             TabBar::Top => {
                 let mut tabs = div().flex().items_center().gap(self.u(4.)).child(self.glyph("LB", grey));
-                for (n, name) in names.iter().enumerate() {
+                for n in self.visible_tabs(&names) {
+                    let name = &names[n];
                     let on = n == self.tab;
                     tabs = tabs.child(
                         div()
@@ -120,7 +138,8 @@ impl Pic<'_, '_> {
                 left = left.child(tabs.child(self.glyph("RB", grey)));
             }
             TabBar::Names => {
-                for (n, name) in names.iter().enumerate() {
+                for n in self.visible_tabs(&names) {
+                    let name = &names[n];
                     let on = n == self.tab;
                     left = left.child(
                         self.label(name.clone(), 11., if on { self.text } else { self.muted }).when(on, |d| d.font_weight(theme::W_BOLD)),
@@ -137,6 +156,21 @@ impl Pic<'_, '_> {
         if i.status_icons {
             right = right.child(div().size(self.u(7. * self.s)).rounded_full().border(self.u(1.)).border_color(self.muted)).child(
                 div().w(self.u(10. * self.s)).h(self.u(5. * self.s)).rounded(self.u(1.5)).border(self.u(1.)).border_color(self.muted),
+            );
+        }
+        if audio_output_button {
+            right = right.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(self.u(3.))
+                    .px(self.u(5.))
+                    .h(self.u(17.))
+                    .rounded_full()
+                    .border(self.u(0.8))
+                    .border_color(grey)
+                    .child(icon(Icon::VolumeUp, self.u(10.), self.text))
+                    .child(icon(Icon::ExpandMore, self.u(7.), self.muted)),
             );
         }
         if i.date && i.clock != Clock::Off {
@@ -168,9 +202,11 @@ impl Pic<'_, '_> {
     }
 
     pub fn bottom_bar(&self) -> Option<Div> {
-        (self.t.interface.tab_bar == TabBar::Bottom).then(|| {
+        self.has_bottom_tabs().then(|| {
             let mut bar = div().flex().items_center().justify_center().gap(self.u(20.));
-            for (n, name) in self.tab_names().into_iter().enumerate() {
+            let names = self.tab_names();
+            for n in self.visible_tabs(&names) {
+                let name = names[n].clone();
                 let on = n == self.tab;
                 bar = bar.child(
                     div()
@@ -216,7 +252,7 @@ impl Pic<'_, '_> {
         };
         let keys = crate::console::look::glyphs() == Glyphs::Keyboard;
         let (a, b) = if crate::console::look::confirm_east() && !keys { (east, south) } else { (south, east) };
-        let bottom = if self.t.interface.tab_bar == TabBar::Bottom { 38. } else { 8. };
+        let bottom = if self.has_bottom_tabs() { 38. } else { 8. };
         let hint =
             |g: Div, text: &str| div().flex().items_center().gap(self.u(3.5)).child(g).child(self.label(text.to_string(), 6.5, self.text));
         let menu =

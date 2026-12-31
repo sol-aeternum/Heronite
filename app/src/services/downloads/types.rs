@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::*;
+use heronite_data::store_libraries::Source;
 use heronite_epic::cmd::Cancel;
+use heronite_launch::epic_launcher::installs::Registration;
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -25,6 +27,8 @@ pub struct Account {
 pub struct Stats {
     pub owned: usize,
     pub installed: usize,
+    /// A journal can outlive the last active install, including during removal.
+    pub(super) has_epic_journal: bool,
     /// Facts the Collection's slimmed-down game model leaves out.
     pub(super) flags: Arc<HashMap<String, GameFlags>>,
 }
@@ -36,6 +40,15 @@ pub struct GameFlags {
     pub has_dlcs: bool,
     /// EA App / Ubisoft Connect games (`thirdPartyManagedApp`).
     pub third_party: bool,
+    /// The Epic Games Launcher lists this exact install.
+    pub epic_install: Option<Registration>,
+}
+
+impl GameFlags {
+    /// Legendary can remove its own record while leaving all of EGLv2's files behind.
+    pub fn uninstall_in_epic(self) -> bool {
+        self.epic_install == Some(Registration::V2)
+    }
 }
 
 /// The stores besides Epic: their games install through gogdl / nile / butler but share the download queue, the Collection glue and the pages with Epic.
@@ -62,13 +75,17 @@ impl Store {
         heronite_platform::supported(self.feature())
     }
 
+    pub fn source(self) -> Source {
+        match self {
+            Store::Gog => Source::Gog,
+            Store::Amazon => Source::Amazon,
+            Store::Itch => Source::Itch,
+        }
+    }
+
     /// `GameInfo.runner` of its games.
     pub fn runner(self) -> &'static str {
-        match self {
-            Store::Gog => "gog",
-            Store::Amazon => "nile",
-            Store::Itch => "itch",
-        }
+        self.source().runner()
     }
 
     pub fn from_runner(runner: &str) -> Option<Store> {
@@ -82,20 +99,12 @@ impl Store {
 
     /// The store's name (a brand: not translated).
     pub fn name(self) -> &'static str {
-        match self {
-            Store::Gog => "GOG",
-            Store::Amazon => "Amazon Games",
-            Store::Itch => "itch.io",
-        }
+        self.source().name()
     }
 
     /// Its key in `heronite_data::store_folders`.
     pub fn folder_key(self) -> &'static str {
-        match self {
-            Store::Gog => heronite_data::store_folders::GOG,
-            Store::Amazon => heronite_data::store_folders::AMAZON,
-            Store::Itch => heronite_data::store_folders::ITCH,
-        }
+        self.source().id()
     }
 }
 
@@ -130,7 +139,8 @@ pub struct InstallRequest {
     pub sdl_tags: Vec<String>,
     pub dlcs: Vec<String>,
     pub language: String,
-    pub size: Option<String>,
+    /// (Download, installed) bytes for the selected content.
+    pub sizes: Option<(u64, u64)>,
     /// Wine settings to store for the game (Linux): prefix and wine version.
     pub wine_prefix: Option<String>,
     pub wine_version: Option<Value>,

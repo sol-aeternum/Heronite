@@ -50,7 +50,11 @@ impl<K: StoreKind> PaletteCommands for StorePage<K> {
                 Icon::Refresh,
             )
             .keywords(keywords(store))
-            .disabled(first().or_else(|| state.refreshing.then(|| tr!("Refreshing...").to_string())))
+            .disabled(
+                crate::pages::store_reading::disabled_reason(store.source(), cx)
+                    .or_else(first)
+                    .or_else(|| state.refreshing.then(|| tr!("Refreshing...").to_string())),
+            )
             .stay(),
             PageCommand::new(
                 "update-all",
@@ -75,6 +79,20 @@ impl<K: StoreKind> PaletteCommands for StorePage<K> {
         ];
         if store == Store::Itch {
             commands.retain(|c| c.id != "import");
+            commands.push(
+                PageCommand::new(
+                    "itch-scan",
+                    tr!("Scan the itch.io install folder"),
+                    tr!("Games installed by the itch app"),
+                    Icon::FolderOpen,
+                )
+                .keywords(keywords(store))
+                .disabled(
+                    crate::pages::store_reading::disabled_reason(store.source(), cx)
+                        .or_else(|| s.itch_scanning().then(|| tr!("Scanning…").to_string())),
+                )
+                .stay(),
+            );
         }
         commands
     }
@@ -87,17 +105,18 @@ impl<K: StoreKind> PaletteCommands for StorePage<K> {
             "refresh" => self.svc.update(cx, |s, cx| s.store_refresh(store, false, false, cx)),
             "update-all" => self.svc.update(cx, |s, cx| s.store_update_all(store, cx)),
             "import" => self.open_import(window, cx),
+            "itch-scan" => self.svc.update(cx, |s, cx| s.itch_scan_folder(false, cx)),
             _ => {}
         }
         cx.notify();
     }
 
     fn page_modal(&self) -> bool {
-        self.dialog.is_some()
+        self.reading.is_open() || self.dialog.is_some()
     }
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let closed = close_dialog(&mut self.dialog, &mut self.dialog_sub, window, cx);
+        let closed = self.reading.back(window, cx) || close_dialog(&mut self.dialog, &mut self.dialog_sub, window, cx);
         cx.notify();
         closed
     }

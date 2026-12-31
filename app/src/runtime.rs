@@ -5,6 +5,7 @@ use futures::channel::mpsc::{unbounded, UnboundedReceiver};
 use heronite_data::{CollectionGame, DataPaths};
 use heronite_i18n::tr;
 use heronite_launch::net::SystemNet;
+use heronite_launch::outside::ProgramWatch;
 use heronite_launch::playtime_watch::RunningApp;
 use heronite_launch::prepare::CloudSync;
 use heronite_launch::runtime::PrepServices;
@@ -141,13 +142,25 @@ impl GameRuntime {
         }
     }
 
+    pub fn game_is_playing(&self, app_name: &str) -> bool {
+        self.launcher.game_is_playing(app_name)
+    }
+
     /// Picks up the games a previous run of the app left running (see [`Launcher::adopt`]): they show as playing again and their sessions go on.
     pub fn adopt_leftovers(&self) -> usize {
+        self.launcher.adopt(&mut self.register_adopted())
+    }
+
+    pub fn look_for_programs(&self, watch: &mut ProgramWatch) {
+        self.launcher.look_for_programs(watch, &mut self.register_adopted());
+    }
+
+    fn register_adopted(&self) -> impl FnMut(&AdoptedGame) + '_ {
         let mut lib: Option<Option<heronite_data::Library>> = None;
-        self.launcher.adopt(&mut |g| {
+        move |g| {
             let lib = lib.get_or_insert_with(|| heronite_data::Library::load_with(&self.paths, true).ok());
             let game = lib.as_ref().and_then(|l| l.games.iter().find(|c| c.app_name == g.app_name && c.runner == g.runner));
-            let info = game.map(|c| session_info(c, None)).unwrap_or_else(|| SessionInfo {
+            let info = game.map(|c| session_info(c, self.launcher.detected_rom(&g.app_name))).unwrap_or_else(|| SessionInfo {
                 app_name: g.app_name.clone(),
                 runner: g.runner.clone(),
                 title: g.title.clone(),
@@ -164,11 +177,11 @@ impl GameRuntime {
             if let Ok(mut s) = self.sessions.lock() {
                 s.insert(g.app_name.clone(), SessionInfo { outside: g.outside, ..info });
             }
-        })
+        }
     }
 
     pub fn steam_locator(&self) -> SteamLocator {
-        SteamLocator::detect(&PlanContext::load(&self.paths).global, &SystemProbe)
+        SteamLocator::detect(&heronite_launch::settings::GlobalSettings::load(&self.paths), &SystemProbe)
     }
 
     /// Steam runs `app`, which Heronite did not start: its session begins, when it is one of the user's games. False while nothing of it was found (see [`Launcher::follow_outside`]); `waited_for` then keeps its game, for the next time it is asked.
@@ -185,8 +198,13 @@ impl GameRuntime {
         let its = |g: &&Arc<CollectionGame>| steam_id(g) && !g.is_software();
         let found = waited_for.take().filter(|g| its(&g)).or_else(|| {
             let lib = heronite_data::Library::load_with(&self.paths, true).ok()?;
-            // The Steam copy's own entry before one of another store joined to it.
-            lib.games.iter().filter(its).min_by_key(|g| g.steam_app_id.as_deref() != Some(app_id)).cloned()
+            // Prefer Steam's own entry or its store twin over a Galaxy
+            // mirror, regardless of which launcher was imported first.
+            lib.games
+                .iter()
+                .filter(its)
+                .min_by_key(|g| (heronite_data::copies::store_of(g) == "galaxy", g.steam_app_id.as_deref() != Some(app_id)))
+                .cloned()
         });
         let Some(game) = found else {
             log::debug!("Steam app {app_id} runs and is not a game of the Collection");
@@ -204,12 +222,8 @@ impl GameRuntime {
         taken
     }
 
-    /// The games started outside Heronite no longer count: what they were played so far is kept, and they go on.
-    pub fn end_outside(&self) {
-        let Ok(sessions) = self.sessions.lock() else { return };
-        for info in sessions.values().filter(|info| info.outside) {
-            self.launcher.force_clear(&info.app_name);
-        }
+    pub fn end_outside(&self, app_name: Option<&str>, programs_only: bool) {
+        self.launcher.end_outside(app_name, programs_only);
     }
 
     pub fn take_session(&self, app_name: &str) -> Option<SessionInfo> {
@@ -244,7 +258,8 @@ impl GameRuntime {
             return false;
         }
         let global = heronite_launch::settings::GlobalSettings::load(&self.paths);
-        !heronite_launch::settings::load_game_settings(&self.paths, &game.app_name, &global, &SystemProbe).offline_mode
+        !heronite_launch::epic_launcher::manages(&global, &game.game)
+            && !heronite_launch::settings::load_game_settings(&self.paths, &game.app_name, &global, &SystemProbe).offline_mode
     }
 
     fn launch_with(&self, game: &CollectionGame, rom: Option<String>, mut opts: LaunchOptions) -> Result<Option<String>, String> {
@@ -439,6 +454,9 @@ impl GameRuntime {
         }
         Err(match game.runner.as_str() {
             "legendary" => tr!("Epic games are installed from the install dialog.").into(),
+            _ if game.galaxy_release_key().is_some() => {
+                tr!("Install this game in its launcher, then select “Bring in now” under GOG Galaxy.").into()
+            }
             _ => tr!("This game has no install action.").into(),
         })
     }

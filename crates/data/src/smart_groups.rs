@@ -5,7 +5,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Map, Value};
 
 use crate::categories::Categories;
-use crate::collection::{runs_offline, FacetKind, InstallFilter, FACET_KINDS};
+use crate::collection::{runs_offline, FacetKind, InstallFilter, FACET_KINDS, UNKNOWN_LANGUAGE};
 use crate::hltb::WikiCache;
 use crate::json_store;
 use crate::library::CollectionGame;
@@ -38,6 +38,7 @@ pub enum Field {
     System,
     /// The emulator an emulated game is played with ([`crate::organize::GameExtras::emulators`]).
     Emulator,
+    ProtonDb,
     Facet(FacetKind),
     Playtime,
     LastPlayed,
@@ -95,6 +96,7 @@ impl Field {
             Field::ReleaseYear,
             Field::Rating,
             Field::CriticScore,
+            Field::ProtonDb,
             Field::AgeRating,
             Field::InstallSize,
             Field::System,
@@ -117,6 +119,7 @@ impl Field {
             Field::FamilyShared => "familyShared",
             Field::System => "system",
             Field::Emulator => "emulator",
+            Field::ProtonDb => "protonDb",
             Field::FirstPlayed => "firstPlayed",
             Field::TimesPlayed => "timesPlayed",
             Field::SessionLength => "sessionLength",
@@ -152,7 +155,7 @@ impl Field {
             | Field::HasNotes
             | Field::AlsoOnSteam
             | Field::FamilyShared => ValueKind::Flag,
-            Field::Status | Field::Category | Field::System | Field::Emulator | Field::Facet(_) => ValueKind::Names,
+            Field::Status | Field::Category | Field::System | Field::Emulator | Field::ProtonDb | Field::Facet(_) => ValueKind::Names,
             _ => ValueKind::Number,
         }
     }
@@ -287,6 +290,7 @@ fn names_match(field: Field, names: &[String], g: &CollectionGame, facts: &Facts
             let Some(system) = facts.organize.extras.and_then(|e| e.systems.get(&g.key)).map(|s| facet_key(s)) else { return false };
             names.iter().any(|n| facet_key(n) == system)
         }
+        Field::ProtonDb => !names.is_empty() && crate::collection::matches_protondb(names, facts.organize.protondb(g)),
         Field::Emulator => {
             let Some(emulator) = facts.organize.extras.and_then(|e| e.emulators.get(&g.key)).map(|s| facet_key(s)) else { return false };
             names.iter().any(|n| facet_key(n) == emulator)
@@ -418,6 +422,15 @@ impl Rule {
                 known.then_some(false)
             }
             Rule::Not(rule) => rule.eval(g, facts).map(|b| !b),
+            // An incomplete language list can prove a known language is
+            // supported, but not that an unlisted language is unsupported.
+            // Explicitly selecting "unknown" still matches it.
+            Rule::Cond(c)
+                if c.field == Field::Facet(FacetKind::Language)
+                    && g.facets.get(FacetKind::Language).iter().any(|item| item.value.as_ref() == UNKNOWN_LANGUAGE) =>
+            {
+                c.matches(g, facts).then_some(true)
+            }
             Rule::Cond(c) => Some(c.matches(g, facts)),
             Rule::Unknown(_) => None,
         }
@@ -443,7 +456,7 @@ impl Rule {
         if !v.categories.is_empty() {
             all.push(Cond::new(Field::Category, Op::In(v.categories.iter().cloned().collect())));
         }
-        for (field, names) in [(Field::System, &v.systems), (Field::Emulator, &v.emulators)] {
+        for (field, names) in [(Field::System, &v.systems), (Field::Emulator, &v.emulators), (Field::ProtonDb, &v.protondb)] {
             if !names.is_empty() {
                 all.push(Cond::new(field, Op::In(names.clone())));
             }
@@ -773,6 +786,31 @@ mod tests {
     }
 
     #[test]
+    fn protondb_rules_include_unrated_only_when_selected_and_empty_lists_match_nothing() {
+        use crate::protondb::{ProtonDbRatings, ProtonDbTier};
+
+        let rated = game("a", "Rated", |s| s.steam_launch = Some("42".into()));
+        let unrated = game("b", "Unrated", |_| {});
+        let extras = GameExtras { protondb: ProtonDbRatings::from_map([(42, ProtonDbTier::Gold)].into()), ..Default::default() };
+        let ratings = HashMap::new();
+        let facts = with(&extras, &ratings, &[]);
+        let empty = cond(Field::ProtonDb, Op::In(vec![]));
+        assert!(!empty.matches(&rated, &facts));
+        assert!(!empty.matches(&unrated, &facts));
+        let missing = cond(Field::ProtonDb, Op::In(vec!["unrated".into()]));
+        assert!(missing.matches(&unrated, &facts));
+        assert!(!missing.matches(&rated, &facts));
+        let view = ViewFilters { protondb: vec!["gold".into(), "native".into()], ..Default::default() };
+        let rule = Rule::from_view(&view);
+        assert_eq!(rule, Rule::All(vec![cond(Field::ProtonDb, Op::In(view.protondb))]));
+        assert_eq!(rule.to_value()["all"][0]["field"], "protonDb");
+        assert_eq!(Rule::from_value(&rule.to_value()), rule);
+        assert!(rule.matches(&rated, &facts));
+        assert!(!rule.matches(&unrated, &facts));
+        assert!(!Rule::from_view(&ViewFilters::default()).uses(Field::ProtonDb));
+    }
+
+    #[test]
     fn flags_names_and_numbers_match() {
         let statuses = crate::status::default_statuses();
         let (extras, ratings) = (GameExtras::default(), HashMap::new());
@@ -797,6 +835,56 @@ mod tests {
         assert!(cond(Field::Played, Op::Is(false)).matches(&solo, &facts));
         assert!(cond(Field::Facet(FacetKind::Genre), Op::In(vec!["rpg".into()])).matches(&solo, &facts));
         assert!(!cond(Field::LastPlayed, Op::Gt(10.)).matches(&coop, &facts));
+    }
+
+    #[test]
+    fn language_rules_do_not_treat_unknown_as_unsupported() {
+        use crate::models::{SupportedLanguage, SupportedLanguages};
+
+        let statuses = crate::status::default_statuses();
+        let (extras, ratings) = (GameExtras::default(), HashMap::new());
+        let facts = with(&extras, &ratings, &statuses);
+        let language_game = |app, id: &str, incomplete| {
+            game(app, app, |s| {
+                s.supported_languages =
+                    Some(SupportedLanguages { known: vec![SupportedLanguage { id: id.into(), full_audio: false }], incomplete });
+            })
+        };
+        let japanese = language_game("japanese", "japanese", false);
+        let english = language_game("english", "english", false);
+        let partial_japanese = language_game("partial-ja", "japanese", true);
+        let partial_english = language_game("partial-en", "english", true);
+        let unknown = game("unknown", "Unknown", |_| {});
+        let view = ViewFilters {
+            facet_filters: crate::collection::FacetFilters::default().toggled(FacetKind::Language, "japanese"),
+            ..Default::default()
+        };
+        let rule = Rule::from_view(&view);
+        assert_eq!(Rule::from_value(&rule.to_value()), rule);
+        assert!(rule.matches(&japanese, &facts));
+        assert!(rule.matches(&partial_japanese, &facts));
+        assert!(!rule.matches(&english, &facts));
+        assert!(!rule.matches(&partial_english, &facts));
+        assert!(!rule.matches(&unknown, &facts));
+        let not = Rule::Not(Box::new(rule));
+        assert!(!not.matches(&japanese, &facts));
+        assert!(!not.matches(&partial_japanese, &facts));
+        assert!(not.matches(&english, &facts));
+        assert!(!not.matches(&partial_english, &facts));
+        assert!(!not.matches(&unknown, &facts));
+        // Preserve the existing three-valued behavior for mixed conditions:
+        // a definitive match can satisfy OR, but uncertainty cannot satisfy AND.
+        let not_installed = cond(Field::Installed, Op::Is(false));
+        let installed = cond(Field::Installed, Op::Is(true));
+        assert!(Rule::Any(vec![not.clone(), not_installed.clone()]).matches(&partial_english, &facts));
+        assert!(!Rule::Any(vec![not.clone(), installed]).matches(&partial_english, &facts));
+        assert!(!Rule::All(vec![not, not_installed]).matches(&partial_english, &facts));
+        let unknown_rule = cond(Field::Facet(FacetKind::Language), Op::In(vec![UNKNOWN_LANGUAGE.into()]));
+        assert!(unknown_rule.matches(&unknown, &facts));
+        assert!(unknown_rule.matches(&partial_japanese, &facts));
+        assert!(unknown_rule.matches(&partial_english, &facts));
+        assert!(!unknown_rule.matches(&japanese, &facts));
+        assert!(Rule::Not(Box::new(unknown_rule)).matches(&japanese, &facts));
     }
 
     #[test]

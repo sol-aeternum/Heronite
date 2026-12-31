@@ -6,7 +6,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::sideload::SideloadPlatform;
 
-use super::logic::{clean_title, platforms};
+use heronite_data::scan_folder::{title_from_executable, title_from_name};
+
+use super::logic::platforms;
 use super::{AddGameDialog, Mode};
 
 /// What a dropped path is.
@@ -73,48 +75,6 @@ pub(super) fn classify(path: &Path, is_dir: bool, executable: bool) -> Kind {
     }
 }
 
-/// A title from a file or folder name: `_`, `-` and `.` become spaces and the
-/// spaces are tidied. A file loses its extension first.
-pub(crate) fn title_from_name(path: &Path, is_dir: bool) -> String {
-    let name = if is_dir { path.file_name() } else { path.file_stem() };
-    let name = name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let spaced: String = name.chars().map(|c| if matches!(c, '_' | '-' | '.') { ' ' } else { c }).collect();
-    clean_title(&spaced.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// Program names that do not name the game ("start.exe", "Launcher.exe"):
-/// its folder does.
-pub(crate) const GENERIC_STEMS: [&str; 14] =
-    ["game", "launcher", "launch", "start", "play", "run", "main", "app", "client", "bin", "start game", "play game", "win64", "x64"];
-
-/// Folders between a game's own folder and its program.
-pub(crate) const GENERIC_DIRS: [&str; 16] = [
-    "bin", "bin32", "bin64", "binaries", "win32", "win64", "x86", "x64", "x86_64", "game", "data", "program", "windows", "linux",
-    "release", "shipping",
-];
-
-const BUILD_SUFFIXES: [&str; 7] = ["-win64-shipping", "-wingdk-shipping", "-linux-shipping", "-shipping", ".x86_64", "_x64", "-x64"];
-
-/// The title an executable gives: its name without what build tools add,
-/// or, when that name is generic ("start.exe"), the nearest folder that is
-/// not a `bin` / `Win64` one.
-pub(crate) fn title_from_executable(path: &Path) -> String {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = stem.to_lowercase();
-    let trimmed = BUILD_SUFFIXES.iter().find(|s| lower.ends_with(*s)).map_or(stem.as_str(), |s| &stem[..stem.len() - s.len()]);
-    let own = title_from_name(Path::new(&format!("{trimmed}.x")), false);
-    if !own.is_empty() && !GENERIC_STEMS.contains(&own.to_lowercase().as_str()) {
-        return own;
-    }
-    path.ancestors()
-        .skip(1)
-        .filter_map(|dir| dir.file_name().map(|n| (dir, n.to_string_lossy().to_lowercase())))
-        .find(|(_, name)| !GENERIC_DIRS.contains(&name.as_str()))
-        .map(|(dir, _)| title_from_name(dir, true))
-        .filter(|t| !t.is_empty())
-        .unwrap_or(own)
-}
-
 fn single_program(dir: &Path) -> Option<(PathBuf, Kind)> {
     let mut found = None;
     for entry in std::fs::read_dir(dir).ok()?.take(MAX_ENTRIES).flatten() {
@@ -173,7 +133,7 @@ impl AddGameDialog {
     fn apply_dropped(&mut self, found: Inspected, window: &mut Window, cx: &mut Context<Self>) {
         let Inspected { path, kind, program } = found;
         let set = |input: &Entity<_>, v: String, window: &mut Window, cx: &mut Context<Self>| {
-            input.update(cx, |s: &mut gpui_kit::component::input::InputState, cx| s.set_value(v, window, cx));
+            input.update(cx, |s: &mut gpui_kit::base::input::InputState, cx| s.set_value(v, window, cx));
         };
         let is_dir = kind == Kind::Folder;
         let title = if is_dir { title_from_name(&path, true) } else { title_from_executable(&path) };

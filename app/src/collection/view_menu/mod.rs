@@ -8,12 +8,13 @@ mod views;
 
 use std::collections::HashMap;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::*;
 use heronite_data::categories::UNCATEGORIZED;
 use heronite_data::collection::{
-    collect_facet_options, collect_name_options, contains_name, runs_offline, FacetKind, FacetOption, FACET_KINDS,
+    collect_facet_options, collect_name_options, contains_name, language_facet_label, runs_offline, FacetKind, FacetOption, FACET_KINDS,
 };
+use heronite_data::protondb::ProtonDbTier;
 use heronite_data::status::{resolve_status_id, status_label};
 use heronite_data::{InstallFilter, Library};
 use heronite_i18n::tr;
@@ -21,7 +22,8 @@ use heronite_i18n::tr;
 pub(super) use choices::Pick;
 use choices::{Choice, Kind, Row, Section};
 
-use super::header::{facet_label, Menu};
+use super::data::parse_hex;
+use super::header::Menu;
 use super::view_filters::{category_label, Only};
 use super::CollectionView;
 use crate::theme;
@@ -203,7 +205,7 @@ impl CollectionView {
                     label: status_label(&s.name).to_string(),
                     count: Some(by_status.get(&s.id).copied().unwrap_or(0)),
                     on: ui.statuses.contains(&s.id),
-                    color: Some(theme::status_color(&s.slug)),
+                    color: Some(theme::status_color_of(s)),
                 })
                 .collect(),
         });
@@ -253,9 +255,11 @@ impl CollectionView {
                     .iter()
                     .map(|o| {
                         let mut c = choice(Pick::Facet(facet, o.value.clone()), o, ui.facet_filters.contains(facet, &o.value));
-                        if facet == FacetKind::Custom {
-                            c.label = lib.custom_fields.filter_label(&o.value);
-                        }
+                        c.label = match facet {
+                            FacetKind::Custom => lib.custom_fields.filter_label(&o.value),
+                            FacetKind::Language => language_facet_label(&o.value).to_owned(),
+                            _ => c.label,
+                        };
                         c
                     })
                     .collect(),
@@ -265,10 +269,25 @@ impl CollectionView {
                 Kind::Emulator => {
                     emulators.iter().map(|o| choice(Pick::Emulator(o.value.clone()), o, contains_name(&ui.emulators, &o.value))).collect()
                 }
-                Kind::Only | Kind::Status | Kind::Group | Kind::Category | Kind::Ext => continue,
+                Kind::Only | Kind::Status | Kind::Group | Kind::Category | Kind::ProtonDb | Kind::Ext => continue,
             };
             choices.sort_by_key(|c| std::cmp::Reverse(c.count));
             out.push(Section { kind, choices });
+        }
+        if self.protondb_library_on() {
+            let choices = super::organize::protondb_counts(lib, &self.organize())
+                .map(|(tier, count)| {
+                    let value = tier.map_or("unrated", ProtonDbTier::as_str);
+                    Choice {
+                        pick: Pick::ProtonDb(value.to_owned()),
+                        label: tier.map_or_else(|| tr!("No ProtonDB rating"), ProtonDbTier::label).into(),
+                        count: Some(count),
+                        on: contains_name(&ui.protondb, value),
+                        color: tier.map(|t| parse_hex(t.color_hex())),
+                    }
+                })
+                .collect();
+            out.push(Section { kind: Kind::ProtonDb, choices });
         }
         let ext = self.ext_choices();
         if !ext.is_empty() {
@@ -339,7 +358,7 @@ impl CollectionView {
         for id in &ui.statuses {
             let st = statuses.iter().find(|s| &s.id == id);
             let label = st.map_or_else(|| id.clone(), |s| status_label(&s.name).to_string());
-            out.push((Some(tr!("Status")), token(Pick::Status(id.clone()), label, st.map(|s| theme::status_color(&s.slug)))));
+            out.push((Some(tr!("Status")), token(Pick::Status(id.clone()), label, st.map(theme::status_color_of))));
         }
         if let Some(max) = ui.age.max {
             let label = if ui.age.unrated { tr!("Up to {max}, and unrated", max) } else { tr!("Up to {max}", max) };
@@ -369,7 +388,8 @@ impl CollectionView {
                 // A custom field's value says which field it is of.
                 let (label, text) = match (kind, &self.lib) {
                     (FacetKind::Custom, Some(lib)) => (None, lib.custom_fields.filter_label(value)),
-                    _ => (Some(facet_label(kind)), value.clone()),
+                    (FacetKind::Language, _) => (Some(kind.label()), language_facet_label(value).to_owned()),
+                    _ => (Some(kind.label()), value.clone()),
                 };
                 out.push((label, token(Pick::Facet(kind, value.clone()), text, None)));
             }
@@ -379,6 +399,12 @@ impl CollectionView {
         }
         for name in &ui.emulators {
             out.push((Some(Kind::Emulator.label()), token(Pick::Emulator(name.clone()), name.clone(), None)));
+        }
+        for value in &ui.protondb {
+            let tier = ProtonDbTier::parse(value);
+            let label = tier.map_or_else(|| tr!("No ProtonDB rating"), ProtonDbTier::label);
+            let color = tier.map(|t| parse_hex(t.color_hex()));
+            out.push((Some(Kind::ProtonDb.label()), token(Pick::ProtonDb(value.clone()), label.into(), color)));
         }
         out
     }
@@ -408,6 +434,11 @@ impl CollectionView {
             }
             Pick::Emulator(name) => {
                 self.ui.toggle_emulator(name);
+                self.save_ui();
+                self.refresh_groups();
+            }
+            Pick::ProtonDb(value) => {
+                self.ui.toggle_protondb(value);
                 self.save_ui();
                 self.refresh_groups();
             }

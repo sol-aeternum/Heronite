@@ -242,6 +242,10 @@ impl DataPaths {
     pub fn itch_library(&self) -> PathBuf {
         self.j("store_cache/itch_library.json")
     }
+    /// The account's itch.io collections and the games in them, as last read.
+    pub fn itch_collections(&self) -> PathBuf {
+        self.j("store_cache/itch_collections.json")
+    }
     /// The Steam library as the client last showed it (`steam_owned`).
     pub fn steam_owned(&self) -> PathBuf {
         self.j("store_cache/steam_library.json")
@@ -372,6 +376,9 @@ impl DataPaths {
     /// ([`crate::steam_tags`]).
     pub fn steam_tags(&self) -> PathBuf {
         self.j("store_cache/steam_tags.json")
+    }
+    pub fn protondb(&self) -> PathBuf {
+        self.j("store_cache/protondb.json")
     }
     pub fn wiki_game_info(&self) -> PathBuf {
         self.j("store_cache/wikigameinfo.json")
@@ -569,6 +576,10 @@ impl AppPaths {
     /// Update switches and the last update check (see `heronite_update::prefs`).
     pub fn update_state(&self) -> PathBuf {
         self.config.join("update.json")
+    }
+    /// The notes of every release (see `heronite_update::history`).
+    pub fn release_notes(&self) -> PathBuf {
+        self.cache.join("release-notes.json")
     }
     /// Journal of an Epic install move in progress (see `heronite_epic::moves`).
     pub fn epic_move_journal(&self) -> PathBuf {

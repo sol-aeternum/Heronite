@@ -3,6 +3,11 @@ name = "heronite-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The tests in tests/ that need no feature are modules of src/lib.rs.
+autotests = false
+
+[lib]
+doctest = false
 
 [dependencies]
 serde.workspace = true
@@ -17,8 +22,13 @@ chrono = { workspace = true, features = ["serde"] }
 indexmap = { workspace = true, features = ["serde"] }
 rusty-leveldb = "4"
 tempfile.workspace = true
-icu_collator = "2"
-unicode-normalization = "0.1"
+# `unstable` exposes `CollatorBorrowed::new_root`, avoiding ~1.1 MB of unused
+# per-locale collation tailoring tables since Heronite only uses root collation.
+# Normalization and combining-mark checks reuse the ICU tables already linked
+# by `icu_collator` instead of pulling a second copy via `unicode-normalization`.
+icu_collator = { version = "2", features = ["unstable"] }
+icu_normalizer = "2"
+icu_properties = "2"
 base64.workspace = true
 getrandom.workspace = true
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
@@ -28,14 +38,13 @@ sha2.workspace = true
 libc.workspace = true
 
 [features]
-# Helpers for other crates' tests (`testing`): their `[dev-dependencies]` turn it on.
-testing = []
 # Opt-in tests against real data, real tools or the network, and benchmarks:
 # `cargo test -p heronite-data --features manual-tests --test <name>`. Off by
 # default so CI does not build and link binaries that would skip anyway.
 manual-tests = []
 
 [dev-dependencies]
+heronite-testing = { path = "../testing" }
 
 [[test]]
 name = "real_collection"

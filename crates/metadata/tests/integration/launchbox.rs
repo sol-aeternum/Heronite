@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::common::{Req, Resp, Server};
+use super::common::{Req, Resp, Server};
 use heronite_data::json_store;
 use heronite_data::paths::DataPaths;
 use heronite_metadata::*;
@@ -272,28 +272,32 @@ fn a_failed_refresh_waits_before_the_next_try() {
     s.svc.download_source("launchbox").unwrap();
     set_refreshed(&s.paths, 8);
     *s.published.lock() = Published { body: b"<html>busy</html>".to_vec(), etag: "\"v2\"".into() };
-    assert_eq!(s.svc.refresh_due_source_downloads(), 0);
+    assert_eq!(s.svc.due_source_downloads(), ["launchbox"]);
+    s.svc.download_source("launchbox").unwrap_err();
     assert_eq!(archive_requests(&s.server), 2);
     assert_eq!(stored_state(&s.paths)["failures"], 1);
     let db = s.svc.source_download_state("launchbox").unwrap();
     let day = Duration::from_secs(86_400);
     assert!(db.ready && db.retry_at.is_some_and(|at| at > SystemTime::now() + day - Duration::from_secs(60)), "{db:?}");
     for _ in 0..3 {
-        assert_eq!(s.svc.refresh_due_source_downloads(), 0);
+        assert!(s.svc.due_source_downloads().is_empty());
     }
     assert_eq!(archive_requests(&s.server), 2, "not asked again at the next idle passes");
     let preview = s.svc.preview_game_metadata(&args("sm", "Super Metroid")).unwrap();
     assert!(matches!(state(&preview), SourceAnswer::Found { .. }), "the old index answers");
 
     set_failed(&s.paths, 1);
-    s.svc.refresh_due_source_downloads();
+    assert_eq!(s.svc.due_source_downloads(), ["launchbox"]);
+    s.svc.download_source("launchbox").unwrap_err();
     assert_eq!((archive_requests(&s.server), stored_state(&s.paths)["failures"].as_u64()), (3, Some(2)));
     set_failed(&s.paths, 1);
-    s.svc.refresh_due_source_downloads();
+    assert!(s.svc.due_source_downloads().is_empty());
     assert_eq!(archive_requests(&s.server), 3, "the second wait is two days");
     *s.published.lock() = Published { body: archive(), etag: "\"v3\"".into() };
     set_failed(&s.paths, 2);
-    assert_eq!(s.svc.refresh_due_source_downloads(), 1);
+    assert_eq!(s.svc.due_source_downloads(), ["launchbox"]);
+    s.svc.download_source("launchbox").unwrap();
+    assert!(s.svc.due_source_downloads().is_empty());
     let v = stored_state(&s.paths);
     assert!(v.get("failures").is_none() && v.get("failedAt").is_none() && v["etag"] == "\"v3\"");
     assert_eq!(s.svc.source_download_state("launchbox").unwrap().retry_at, None);
@@ -490,3 +494,5 @@ fn physical_art_uses_only_a_saved_sure_match_on_its_emulated_system() {
     assert_eq!(s.server.log.lock().len(), urls_before, "a local index lookup makes no network requests");
     assert_eq!(fs::read(s.paths.metadata()).unwrap(), before, "original logo, match and locks stay intact");
 }
+
+mod rom_titles;

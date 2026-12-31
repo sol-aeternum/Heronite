@@ -81,6 +81,20 @@ pub fn u(v: f32) -> Pixels {
     px(v * scale())
 }
 
+/// Keep the space reserved for a cover, but draw its frame and shadow against the picture.
+pub fn cover_frame(src: Option<ImageSource>, w: f32, h: f32, radius: f32, decorate: impl FnOnce(Div) -> Div) -> Div {
+    let whole = look::whole_covers();
+    let (cw, ch) = crate::collection::whole_cover::frame_size(src.as_ref(), w, h, whole);
+    let frame = div()
+        .flex_none()
+        .w(u(cw))
+        .h(u(ch))
+        .rounded(u(radius))
+        .overflow_hidden()
+        .children(src.map(|s| look::cover_image(s, whole).size_full().rounded(u(radius))));
+    div().flex_none().w(u(w)).h(u(h)).flex().items_center().justify_center().child(decorate(frame))
+}
+
 /// A light console theme is on (dark text over washed-out art): the surfaces and tints below flip their ink.
 pub fn light() -> bool {
     look::light()
@@ -122,22 +136,39 @@ pub fn strong() -> Hsla {
     }
 }
 
-/// Text on a fill of colour `bg` (a badge, the On pill): the focus text, or near-black when the console is light and `bg` is too bright for white.
+fn to_rgb8(c: Rgba) -> (u8, u8, u8) {
+    let ch = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    (ch(c.r), ch(c.g), ch(c.b))
+}
+
+/// Text on a fill of colour `bg` (a badge, the On pill): chooses the candidate
+/// (theme ink, white, or pure black fallback) with WCAG >= 4.5:1 contrast against `bg`.
 pub fn on_fill(bg: Rgba) -> Rgba {
-    if light() && 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b > 0.6 {
-        rgb(look::INK)
+    let themed = if light() { rgb(look::INK) } else { theme::console_on_focus() };
+    let white = rgb(0xffffff);
+    let black = rgb(0x000000);
+    let bg8 = to_rgb8(bg);
+    let c_themed = heronite_data::appearance::contrast(bg8, to_rgb8(themed));
+    let c_white = heronite_data::appearance::contrast(bg8, to_rgb8(white));
+    let (best, best_c) = if c_themed >= c_white { (themed, c_themed) } else { (white, c_white) };
+    if best_c >= 4.5 {
+        return best;
+    }
+    let c_black = heronite_data::appearance::contrast(bg8, to_rgb8(black));
+    if c_black > best_c {
+        black
     } else {
-        theme::console_on_focus()
+        best
     }
 }
 
-/// A status or score colour as text or icon on the console: darkened on a light one, where the pale colours would vanish.
+/// A status or score colour as text or icon on the console: adjusted so it reads
+/// on both dark and light consoles (preventing dark-on-dark or pale-on-light).
 pub fn tint(c: Rgba) -> Rgba {
-    if light() {
-        motion::mix(c, rgb(look::INK), 0.4)
-    } else {
-        c
-    }
+    let is_light = light();
+    let bgs = [to_rgb8(theme::console_bg()), to_rgb8(theme::console_sidebar())];
+    let (r, g, b) = heronite_data::appearance::readable_on(to_rgb8(c), &bgs, is_light);
+    theme::rgb_a(r, g, b, c.a)
 }
 
 /// A backing behind small controls (the hint bar, keys): black at `a` on a dark console, white on a light one.
@@ -224,6 +255,7 @@ pub(crate) enum Mark {
     Shape(Face),
     Cap(&'static str),
     Menu,
+    View,
     Pair(&'static str, &'static str),
     Arrows,
     /// One arrow: ◀ (`false`) or ▶ (`true`).
@@ -264,10 +296,20 @@ pub(crate) fn mark(style: Glyphs, btn: Btn, swap_ab: bool) -> Mark {
         Btn::RB => Mark::Cap(rb),
         Btn::Bumpers => Mark::Pair(lb, rb),
         Btn::LT => Mark::Cap(lt),
+        Btn::RT => Mark::Cap(match style {
+            Glyphs::PlayStation | Glyphs::Deck => "R2",
+            Glyphs::Nintendo => "ZR",
+            _ => "RT",
+        }),
         Btn::Start => match style {
             Glyphs::PlayStation => Mark::Cap("Options"),
             Glyphs::Nintendo => Mark::Cap("+"),
             _ => Mark::Menu,
+        },
+        Btn::Select => match style {
+            Glyphs::PlayStation => Mark::Cap("Create"),
+            Glyphs::Nintendo => Mark::Cap("−"),
+            _ => Mark::View,
         },
         Btn::LeftRight => Mark::Arrows,
         Btn::Left => Mark::Arrow(false),
@@ -294,6 +336,11 @@ fn draw(m: Mark) -> Div {
         Mark::Shape(f) => shape_button(f),
         Mark::Cap(label) => key_cap(label),
         Mark::Menu => icon_disc(Icon::Menu),
+        Mark::View => {
+            let (fill, ink) = glyph_ink();
+            let screen = || div().absolute().w(u(9.)).h(u(7.)).bg(fill).border(u(1.4)).border_color(ink);
+            round_button().bg(fill).child(screen().top(u(5.)).left(u(4.))).child(screen().bottom(u(5.)).right(u(4.)))
+        }
         Mark::Pair(a, b) => div().flex().gap(u(4.)).child(key_cap(a)).child(key_cap(b)),
         // Icons: the fonts have no ◀ ▶, and the fallback draws them as emoji.
         Mark::Arrows => div().flex().gap(u(4.)).child(icon_disc(Icon::ChevronLeft)).child(icon_disc(Icon::ChevronRight)),
@@ -417,8 +464,10 @@ pub fn key_glyph(btn: Btn) -> Div {
         Btn::RB => key_cap("E"),
         Btn::Bumpers => draw(Mark::Pair("Q", "E")),
         Btn::Start => key_cap("M"),
-        // No key for these: the pad's own look.
-        Btn::LT | Btn::LeftRight | Btn::Left | Btn::Right => draw(mark(Glyphs::Xbox, btn, false)),
+        Btn::Select => key_cap("Tab"),
+        Btn::LT => key_cap("Shift+PgUp"),
+        Btn::RT => key_cap("Shift+PgDn"),
+        Btn::LeftRight | Btn::Left | Btn::Right => draw(mark(Glyphs::Xbox, btn, false)),
     }
 }
 
@@ -452,7 +501,9 @@ pub fn btn_pad(btn: Btn) -> Pad {
         Btn::LB => Pad::LB,
         Btn::RB | Btn::Bumpers => Pad::RB,
         Btn::LT => Pad::LT,
+        Btn::RT => Pad::RT,
         Btn::Start => Pad::Start,
+        Btn::Select => Pad::Select,
         Btn::LeftRight | Btn::Right => Pad::Right,
         Btn::Left => Pad::Left,
     }
@@ -489,10 +540,13 @@ fn hint_row(h: &Hint, keys: bool, size: f32, gap: f32, live: bool) -> Div {
             .child(div().line_height(u(size * 1.15)).child(h.label.clone()))
             .child(div().text_size(u(size * 0.72)).line_height(u(size * 0.9)).text_color(theme::text_dim()).child(sub.clone())),
     };
-    if !live {
-        return row.child(if keys { key_glyph(h.btn) } else { glyph(h.btn) }).child(label);
-    }
-    row.child(clickable_glyph(h.btn, keys)).child(label).on_pads([btn_pad(h.btn)])
+    let glyph = match h.key {
+        Some(key) if keys => key_cap(key),
+        _ if live => clickable_glyph(h.btn, keys),
+        _ if keys => key_glyph(h.btn),
+        _ => glyph(h.btn),
+    };
+    row.child(glyph).child(label).when(live, |d| d.on_pads([btn_pad(h.btn)]))
 }
 
 /// Footer with the button hints of the current screen (a click on one presses its button).
@@ -502,7 +556,7 @@ pub fn hint_bar(hints: &[Hint]) -> Div {
 
 /// Whether a hint is a system one (the left of the bar): the menu and the tabs.
 fn system_hint(btn: Btn) -> bool {
-    matches!(btn, Btn::Start | Btn::Bumpers | Btn::LB | Btn::RB | Btn::LT)
+    matches!(btn, Btn::Start | Btn::Select | Btn::Bumpers | Btn::LB | Btn::RB | Btn::LT | Btn::RT)
 }
 
 /// The order of the actions on the right: ◀ ▶, Y, X, B, then A at the end.
@@ -911,7 +965,7 @@ pub fn tabs_within(items: &[SharedString], active: usize, room: f32) -> Div {
         .children(items.iter().enumerate().skip(first).take(last - first).map(|(i, t)| {
             let on = i == active;
             let label = t.clone();
-            let id = SharedString::from(format!("tab-{label}"));
+            let id = SharedString::from(format!("tab-{i}-{label}"));
             let tab = div().flex().flex_col().items_center().gap(u(4.)).on_pads(tab_route(active, i));
             motion::spring(id, tab, motion::SOFT, on, move |d, k| {
                 let k = k.clamp(0., 1.);
@@ -928,11 +982,13 @@ fn tab_route(from: usize, to: usize) -> Vec<Pad> {
 }
 
 /// The tabs as names alone, larger, without LB / RB (`tab_bar: names`).
-pub fn tab_names(items: &[SharedString], active: usize) -> Div {
-    div().flex().items_center().gap(u(34.)).children(items.iter().enumerate().map(|(i, t)| {
+pub fn tab_names(items: &[SharedString], active: usize, room: f32) -> Div {
+    let widths: Vec<_> = items.iter().map(|t| text_w(t.chars().count(), 22.)).collect();
+    let (first, last) = fit_row(&widths, 34., active, room);
+    div().flex().items_center().gap(u(34.)).children(items.iter().enumerate().skip(first).take(last - first).map(|(i, t)| {
         let on = i == active;
         let label = t.clone();
-        let id = SharedString::from(format!("tab-name-{label}"));
+        let id = SharedString::from(format!("tab-name-{i}-{label}"));
         motion::spring(id, div().on_pads(tab_route(active, i)), motion::SOFT, on, move |d, k| d.child(tab_label_at(label, 22., k, on)))
     }))
 }
@@ -978,6 +1034,8 @@ pub fn heading_text(text: &str) -> String {
 
 /// The tabs as a bar along the bottom: an icon and a name each, the current one bright, the others dim, LB / RB at the ends.
 pub fn tabs_bottom(items: &[(SharedString, Icon)], active: usize) -> Div {
+    let widths: Vec<_> = items.iter().map(|(t, _)| text_w(t.chars().count(), 17.) + 29.).collect();
+    let (first, last) = fit_row(&widths, 40., active, vw() - 240.);
     div()
         .flex()
         .flex_none()
@@ -989,10 +1047,10 @@ pub fn tabs_bottom(items: &[(SharedString, Icon)], active: usize) -> Div {
         .border_t_1()
         .border_color(ink(0.08))
         .child(glyph(Btn::LB).on_pads([Pad::LB]))
-        .children(items.iter().enumerate().map(|(i, (name, ic))| {
+        .children(items.iter().enumerate().skip(first).take(last - first).map(|(i, (name, ic))| {
             let on = i == active;
             let (name, ic) = (name.clone(), *ic);
-            let id = SharedString::from(format!("tab-bottom-{name}"));
+            let id = SharedString::from(format!("tab-bottom-{i}-{name}"));
             let tab = div().flex().items_center().gap(u(9.)).on_pads(tab_route(active, i));
             motion::spring(id, tab, motion::SOFT, on, move |d, k| {
                 let k = k.clamp(0., 1.);
@@ -1130,4 +1188,24 @@ pub fn window_layer(window: &Window, child: impl IntoElement) -> AnyElement {
     deferred(anchored().position(area.origin).child(div().relative().w(area.size.width).h(area.size.height).occlude().child(child)))
         .with_priority(5)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{on_fill, tint, to_rgb8};
+    use crate::theme;
+    use gpui_kit::rgb;
+    use heronite_data::appearance::contrast;
+
+    #[test]
+    fn on_fill_and_tint_keep_extreme_custom_colours_readable() {
+        for hex in [0x000000, 0x797979, 0xffffff, 0x3ecf8e, 0xd55181] {
+            let fill = rgb(hex);
+            assert!(contrast(to_rgb8(fill), to_rgb8(on_fill(fill))) >= 4.5, "text on #{hex:06x} badge");
+        }
+
+        let bg = to_rgb8(theme::console_bg());
+        let tinted_black = to_rgb8(tint(rgb(0x000000)));
+        assert!(contrast(tinted_black, bg) >= 4.5, "black status text on console bg: {tinted_black:?}");
+    }
 }

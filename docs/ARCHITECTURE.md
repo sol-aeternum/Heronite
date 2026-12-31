@@ -41,9 +41,9 @@ When `HERONITE_DATA_DIR` points outside the default folder, `AppPaths::for_data`
 | `heronite-steam` | Steam library and DLC reading and per-game Steam settings (launch options, Proton) without signing in to Steam. |
 | `heronite-xbox` | Microsoft Store and PC Game Pass games on Windows (`Feature::XboxStore`). |
 | `heronite-clients` | Third-party store clients (Battle.net, EA app, Ubisoft Connect, Rockstar Games Launcher): native on Windows, managed Wine prefixes on Linux. |
-| `heronite-emulation` | Emulator detection/management, ROM scanning, disc IDs, save states, and Ludusavi save backups. |
+| `heronite-emulation` | Emulator detection/management, ROM scanning, disc IDs, save states, read-only PlayStation memory cards and individual save exports, and Ludusavi save backups. |
 | `heronite-recomp` | Fan recompilations and ports of console games (recomps): the RecompLauncher and Quiver catalogues merged by project, choosing the build for the PC, installing and updating it (over `heronite-emulation`'s downloads), the record of the installed ones, and importing those RecompLauncher and Quiver Launcher installed (`import/`). |
-| `heronite-import` | Read-only/synced library imports from Heroic, Lutris, Bottles, Faugus (Linux), and Heroic/Playnite (Windows). |
+| `heronite-import` | Library sync with Heroic, Lutris, Bottles and Faugus on Linux and Heroic, GOG Galaxy and Playnite on Windows. One-time imports from Playnite 10 ZIP backups on both systems. |
 | `heronite-installer` | Installs local games from YAML/JSON install scripts. |
 
 ### Library, media, and system features
@@ -59,6 +59,7 @@ When `HERONITE_DATA_DIR` points outside the default folder, `AppPaths::for_data`
 | `heronite-backup` | Incremental local snapshots of data/state folders with retention and restore. |
 | `heronite-sync` | Multi-PC library, backup, save, and screenshot sync via a shared folder or `rclone` cloud account. |
 | `heronite-shortcuts` | `.desktop` entries, Windows `.lnk`/icon extraction, and Steam `shortcuts.vdf` management. |
+| `heronite-testing` | Only for tests: helpers they share, and the pinned dependency features ([Tests](#tests)). |
 | `heronite-software` | Finds the programs installed on the computer (Start menu and Microsoft Store apps on Windows, `.desktop` entries on Linux, the host's from inside the Flatpak) for the Software page, and draws their icons and covers. The tools the user added are `heronite_data::software`; `heronite_launch::software` opens them. |
 | `heronite-sunshine` | Syncs Heronite games into Sunshine's application list for Moonlight streaming. |
 | `heronite-update` | Release checks, minisign-verified `SHA256SUMS` downloads, and AppImage/system-package/installer updates. |
@@ -96,7 +97,7 @@ New optional features, extra metadata sources, and visual overhauls usually fit 
 | `assets.rs`, `icons.rs`, `images.rs`, `language.rs` | Embedded assets, SVG icon registry, GPU texture cache (`ImageStore`), live language switching. |
 | `system/` | Window/quit/launch lifecycle (`hub/`), CLI, single instance, tray icon/menu, notifications, shortcuts, UI scaling, desktop colours, extension start guard. |
 | `services/` | Long-lived GPUI global entities shared across views: store/download queues (`downloads/`, `clients/`, `steam_library/`, `xbox_library`, `launcher_imports`), launch & media (`session`, `replay`, `compression`, `proton_setup`), library/system (`recomps/`, `achievements/`, `sync/`, `mods/`, `update/`, `upkeep`, `sunshine/`, `install_health`, `game_folders`, `hooks`), and add-ons (`extensions/`, `themes`). |
-| `collection/` | Main library view (`CollectionView`): list, Focus and Grid views, View/filter menu, smart groups, multi-select dock, journal, context menu, command palette, welcome/onboarding, and desktop controller navigation. Extensions add header tabs (`nav_tabs`), keyboard shortcuts tried after Heronite's own (`ext_keys`), collections, filters and sort orders gathered once per change of their published data (`ext_views`), and palette searches behind a keyword (`palette/ext_search`). |
+| `collection/` | Main library view (`CollectionView`): Focus, Grid and List views (virtual rows in `list_view`, table layout in `table`), View/filter menu, smart groups, multi-select dock, journal, context menu, command palette, welcome/onboarding, and desktop controller navigation. Extensions add header tabs (`nav_tabs`), keyboard shortcuts tried after Heronite's own (`ext_keys`), collections, filters and sort orders gathered once per change of their published data (`ext_views`), and palette searches behind a keyword (`palette/ext_search`). |
 | `console/` | Controller-first TV/couch mode: themes, layouts, shelves, gamepad input, and summon-from-anywhere flow. |
 | `overlay/` | In-game overlay panel, media/audio/notes/achievements/frame generation tabs, toast notices, and platform surfaces (Wayland layer-shell / Windows topmost window). |
 | `quick_launch/` | Standalone command-palette launcher window (`--quick-launch` / global hotkey). |
@@ -121,4 +122,6 @@ New optional features, extra metadata sources, and visual overhauls usually fit 
 ## Tests
 
 - Unit tests live alongside the code; integration tests live in `crates/*/tests/` (some optional fixture tests use `HERONITE_FIXTURE`).
+- A library's integration tests are modules of its own test program (`#[path]` at the end of `src/lib.rs`), so run them by name: `cargo test -p heronite-launch integration::`. A file of its own in `tests/` compiles the library a second time and links again; keep that for `manual-tests` and for tests that need a built program (`heronite-ext-host`).
+- `heronite-testing` holds the helpers tests share (fake command-line tools, a fake Steam, `alone` for a test that needs its own process). It also pins dependency features to the app's, so testing one crate reuses what the app or another crate built. Add it to the `[dev-dependencies]` of a new crate, and run `python3 scripts/test-features.py` after changing dependencies.
 - See [CONTRIBUTING.md](../CONTRIBUTING.md#build-and-test) for the required workspace checks and [UI-CONVENTIONS.md](UI-CONVENTIONS.md#verifying-visually) for visual verification.

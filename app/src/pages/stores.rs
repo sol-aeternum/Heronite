@@ -5,6 +5,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_clients::Account;
 use heronite_data::clients::Client;
+use heronite_data::store_libraries::Source;
 use heronite_i18n::{n_, tr, trn};
 
 use super::settings::Section;
@@ -94,11 +95,11 @@ fn steam_glance(state: SteamState, summary: &Summary) -> Glance {
         SteamState::NeedsRestart => glance(Dot::Attention, tr!("Restart once")),
         SteamState::NotAnswering => glance(Dot::Attention, tr!("Not answering")),
         SteamState::Blocked => glance(Dot::Attention, tr!("Blocked")),
-        SteamState::Failed => glance(Dot::Attention, tr!("Could not connect")),
+        SteamState::Failed | SteamState::WebError => glance(Dot::Attention, tr!("Could not connect")),
         SteamState::PortTaken => glance(Dot::Attention, tr!("Port in use")),
         SteamState::Opening | SteamState::Restarting | SteamState::Reading => glance(Dot::Busy, library()),
         SteamState::Closed if summary.games == 0 => glance(Dot::Off, tr!("Closed")),
-        SteamState::Closed | SteamState::Connected => glance(Dot::On, library()),
+        SteamState::Closed | SteamState::Connected | SteamState::Web => glance(Dot::On, library()),
     }
 }
 
@@ -145,6 +146,17 @@ pub fn client_games(st: &ClientState) -> String {
 /// What the list says of `page`, from the services already running (a
 /// store whose service has not started says nothing yet).
 fn glance_of(page: Page, cx: &App) -> Glance {
+    let source = match page {
+        Page::Epic => Some(Source::Epic),
+        Page::Gog => Some(Source::Gog),
+        Page::Amazon => Some(Source::Amazon),
+        Page::Itch => Some(Source::Itch),
+        Page::Xbox => Some(Source::Xbox),
+        _ => Client::ALL.into_iter().find(|&c| Page::of_client(c) == page).map(Source::Client),
+    };
+    if source.is_some_and(|s| !crate::services::store_libraries::enabled(s, cx)) {
+        return glance(Dot::Off, tr!("Off"));
+    }
     let unknown = || UNKNOWN;
     let downloads = crate::services::downloads_started(cx);
     let store = |store: Store| {
@@ -206,6 +218,8 @@ fn glances(cx: &App) -> Vec<Glance> {
 
 /// Follows what the list says of every store, for a page that shows it.
 pub fn watch<V: 'static>(cx: &mut Context<V>) {
+    let libraries = crate::services::store_libraries::get(cx);
+    cx.observe(&libraries, |_, _, cx| cx.notify()).detach();
     crate::services::software(cx);
     if heronite_platform::supported(heronite_platform::Feature::StoreClients) {
         crate::services::clients(cx).update(cx, |s, cx| {
@@ -241,7 +255,7 @@ pub fn content_width(window: &Window) -> f32 {
 }
 
 /// Settings → Other launchers, under the stores: the games of Heroic,
-/// Lutris, Bottles and Faugus (Heroic and Playnite on Windows) come in from there.
+/// Lutris, Bottles and Faugus, Playnite backups and Windows installs.
 fn other_launchers<V: EventEmitter<PageEvent> + 'static>(rail: bool, cx: &mut Context<V>) -> Stateful<Div> {
     let names = heronite_data::launchers::Launcher::here().iter().map(|l| l.name()).collect::<Vec<_>>().join(", ");
     side_nav::link(rail, "stores-nav-launchers", Icon::CallMerge, tr!("Other launchers"), names).on_click(cx.listener(|_, _, _, cx| {

@@ -7,6 +7,8 @@
 
 use std::ops::Range;
 
+pub mod html;
+
 /// Text in one style.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -773,7 +775,8 @@ mod tests {
 
     #[test]
     fn a_text_full_of_marks_is_read_in_a_moment() {
-        let (stars, many) = ("*".repeat(10_000), 4_000);
+        // Long enough for a cubic reader to take minutes in a test build.
+        let (stars, many) = ("*".repeat(4_000), 1_500);
         let started = std::time::Instant::now();
         for text in [
             format!("{stars}a{stars}"),

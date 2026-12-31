@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use heronite_data::{GroupBy, InstallFilter};
+use heronite_data::{GroupBy, InstallFilter, SortMode};
 use heronite_i18n::{tr, trc};
 
 use super::category_kinds::CategoryRef;
@@ -17,6 +17,7 @@ use heronite_data::ui_state::EXT_SORT_LISTED;
 
 use super::view_menu::organize::{group_label, sort_icon, sort_label};
 use super::view_menu::Pick;
+use super::vm::GroupFold;
 use super::CollectionView;
 use crate::icons::Icon;
 use crate::theme;
@@ -25,7 +26,7 @@ use crate::ui::{icon, tooltip};
 
 pub(super) use layout::GAP;
 
-/// The track and its segments, as in the Focus / Grid switch.
+/// The track and its segments.
 const TRACK_PAD: f32 = 3.;
 const SEG_GAP: f32 = 2.;
 const SEG_H: f32 = 26.;
@@ -71,8 +72,9 @@ const FAVOURITES: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Shown {
-    pub controls: usize,
+    controls: usize,
     pub pins: usize,
+    compact_group: bool,
 }
 
 #[derive(Default)]
@@ -127,6 +129,7 @@ pub(super) struct Widths {
     sort: f32,
     install: f32,
     group: f32,
+    fold: Option<GroupFold>,
     preset: f32,
     presets: bool,
     /// The pinned categories' segments, in their order.
@@ -142,7 +145,7 @@ impl Widths {
                 TOGGLE_W + 2. * TRACK_PAD + self.sort + SEG_GAP + ICON_SEG,
                 next(self.install),
                 next(ICON_SEG),
-                next(self.group),
+                next(self.group + if self.fold.is_some() { SEG_GAP + ICON_SEG } else { 0. }),
             ]);
             if self.presets {
                 items.push(next(self.preset));
@@ -168,6 +171,23 @@ impl Widths {
         } else {
             4
         }
+    }
+
+    fn fit(&self, on: bool, lane: f32, chips: impl Fn(Shown) -> f32) -> Shown {
+        let controls = self.controls(on);
+        let split = |n: usize| Shown { controls: n.min(controls), pins: n.saturating_sub(controls), compact_group: false };
+        let chip_width = |n| chips(split(n));
+        let mut items = self.items(on);
+        let n = layout::fit(on || !self.pins.is_empty(), lane, &items, chip_width);
+        // Keep both group buttons before dropping the selector altogether.
+        // Its label takes priority over the presets and pins that follow it.
+        if on && n == QuickMenu::Group.index() && self.fold.is_some() {
+            items[n] -= self.group - ICON_SEG;
+            if layout::fit(true, lane, &items[..=n], chip_width) > n {
+                return Shown { compact_group: true, ..split(n + 1) };
+            }
+        }
+        split(n)
     }
 }
 
@@ -224,6 +244,7 @@ impl CollectionView {
                 (self.ui.group_by != GroupBy::None)
                     .then(|| text_width(group_kind(), window) + KIND_GAP + text_width(group_label(self.ui.group_by), window)),
             ),
+            fold: GroupFold::primary(&self.groups),
             preset: segment_width(preset),
             presets: !self.ui.saved_views.is_empty(),
             pins: self.pin_widths(window),
@@ -233,14 +254,9 @@ impl CollectionView {
     pub(super) fn quick_fit(&self, widths: &Widths, chips: &[(Pick, f32)], reserved: f32) -> Shown {
         // The lane as if the arrow were out; it is reserved in `items`.
         let lane = (self.toolbar.width.get().unwrap_or(0.) + TOGGLE_W * self.toolbar.toggle_out.get() - reserved).max(0.);
-        let on = theme::appearance().quick_toolbar_controls;
-        let controls = widths.controls(on);
-        let split = |n: usize| Shown { controls: n.min(controls), pins: n.saturating_sub(controls) };
-        let chip_width = |n: usize| {
-            let shown = split(n);
+        widths.fit(theme::appearance().quick_toolbar_controls, lane, |shown| {
             chips.iter().filter(|(pick, _)| !self.chip_shown_elsewhere(pick, shown)).map(|(_, w)| w + GAP).sum()
-        };
-        split(layout::fit(on || !widths.pins.is_empty(), lane, &widths.items(on), chip_width))
+        })
     }
 
     pub(super) fn chip_shown_elsewhere(&self, pick: &Pick, shown: Shown) -> bool {
@@ -302,7 +318,9 @@ impl CollectionView {
 
     pub(super) fn header_left(&self, fixed: f32, build: impl FnOnce(Stateful<Div>, f32) -> Stateful<Div> + 'static) -> AnyElement {
         let shown = self.toolbar.view_hovered || self.open_menu == Some(Menu::View);
-        let left = div().id("hdr-left").flex().flex_none().items_center().gap(px(6.));
+        // Give the search box the remaining space if the three view names
+        // and window buttons need more room than the middle lane can give.
+        let left = div().id("hdr-left").flex().flex_shrink_1().min_w_0().items_center().gap(px(6.));
         let out = self.toolbar.toggle_out.clone();
         let place = move |el: Stateful<Div>, t: f32| {
             out.set(t.clamp(0., 1.));
@@ -322,11 +340,12 @@ impl CollectionView {
 
     pub(super) fn quick_toolbar(
         &mut self,
-        visible: usize,
+        shown: Shown,
         widths: &Widths,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        let visible = shown.controls;
         let enabled = theme::appearance().quick_toolbar_controls;
         if visible < self.toolbar.visible {
             self.menu_open = None;
@@ -397,13 +416,23 @@ impl CollectionView {
                 QuickMenu::Group,
                 "quick-group",
                 Lead::Icon(Icon::ViewAgenda),
-                (by != GroupBy::None).then(|| group_label(by)),
+                (by != GroupBy::None && !shown.compact_group).then(|| group_label(by)),
                 Some(group_kind()),
-                widths.group,
+                if shown.compact_group { ICON_SEG } else { widths.group },
                 false,
                 max_h,
                 cx,
             ));
+            if let Some(action) = widths.fold {
+                track = track.child(icon_segment("quick-fold", action.icon(), false, false).tooltip(tooltip(action.tooltip())).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if matches!(this.open_menu, Some(Menu::Quick(_))) {
+                            this.close_quick_menu(cx);
+                        }
+                        this.fold_groups(action, cx);
+                    }),
+                ));
+            }
         }
         if visible > QuickMenu::Presets.index() {
             let current = self.current_view().map(|i| self.view_cards().swap_remove(i));
@@ -467,12 +496,15 @@ impl CollectionView {
             QuickMenu::Sort => {
                 let views = self.ext_views.clone();
                 let ext = views.order(&self.ui);
-                for mode in heronite_data::SortMode::ALL {
+                for mode in SortMode::ALL {
+                    if mode == SortMode::ProtonDb && !self.protondb_library_on() {
+                        continue;
+                    }
                     let row = option(
                         ("quick-sort-opt", mode as usize),
                         Some(Lead::Icon(sort_icon(mode))),
                         sort_label(mode),
-                        self.ui.sort == mode && ext.is_none(),
+                        self.ui.sort == mode && ext.is_none() && self.active_column_sort().is_none(),
                     );
                     rows = rows.child(row.on_click(cx.listener(move |this, _, _, cx| {
                         this.set_sort(mode, cx);
@@ -502,6 +534,9 @@ impl CollectionView {
             }
             QuickMenu::Group => {
                 for by in GroupBy::ALL {
+                    if by == GroupBy::ProtonDb && !self.protondb_library_on() {
+                        continue;
+                    }
                     let row = option(("quick-group-opt", by as usize), None, group_label(by), self.ui.group_by == by);
                     rows = rows.child(row.on_click(cx.listener(move |this, _, _, cx| {
                         this.set_group_by(by, cx);
@@ -551,10 +586,32 @@ fn option(id: impl Into<ElementId>, lead: Option<Lead>, label: &str, active: boo
 
 #[cfg(test)]
 mod tests {
-    use super::{covers, layout, Only, Pick, Widths, GAP, SEG_GAP, TOGGLE_W, TRACK_PAD};
+    use super::{covers, layout, GroupFold, Only, Pick, Widths, GAP, ICON_SEG, SEG_GAP, TOGGLE_W, TRACK_PAD};
 
     fn widths(pins: Vec<f32>) -> Widths {
-        Widths { sort: 120., install: 30., group: 30., preset: 30., presets: false, pins }
+        Widths { sort: 120., install: 30., group: 30., fold: None, preset: 30., presets: false, pins }
+    }
+
+    #[test]
+    fn group_selector_and_fold_button_fit_as_one_control() {
+        let mut w = widths(vec![70.]);
+        w.presets = true;
+        w.group = 120.;
+        let plain = w.items(true);
+        let lane = layout::DRAG_SPACE + plain[..4].iter().map(|i| i + GAP).sum::<f32>() + SEG_GAP + ICON_SEG;
+        let compact = lane - w.group + ICON_SEG;
+        for action in GroupFold::ALL {
+            w.fold = Some(action);
+            let items = w.items(true);
+            assert_eq!(items[3], plain[3] + SEG_GAP + ICON_SEG);
+            assert_eq!(items[4..], plain[4..]);
+            for (space, count, icon_only) in [(compact - 1., 3, false), (compact, 4, true), (lane - 1., 4, true), (lane, 4, false)] {
+                let shown = w.fit(true, space, |_| 0.);
+                assert_eq!((shown.controls, shown.pins, shown.compact_group), (count, 0, icon_only));
+            }
+            assert_eq!(w.fit(true, compact, |_| 1.).controls, 3);
+            assert_eq!(w.fit(false, lane, |_| 0.).controls, 0);
+        }
     }
 
     #[test]

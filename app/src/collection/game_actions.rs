@@ -39,6 +39,7 @@ pub(crate) enum GameAction {
     Favourite,
     OpenFolder,
     Settings,
+    LocalAchievements,
     Mods,
     /// The game settings on the ReShade section.
     Reshade,
@@ -111,6 +112,22 @@ impl GameActionItem {
     }
 }
 
+/// The page and extensions must both offer the game's own store before
+/// a second copy in Steam. Only the page also manages linked itch.io files.
+pub(super) fn uninstall_from(actions: impl Iterator<Item = GameAction>, itch_links: bool) -> Option<GameAction> {
+    use GameAction as A;
+    actions
+        .filter(|a| {
+            matches!(a, A::SteamUninstall | A::LocalUninstall | A::Epic(EpicAction::Uninstall | EpicAction::ManageInLauncher))
+                || (itch_links && matches!(a, A::Epic(EpicAction::Files)))
+        })
+        .min_by_key(|a| match a {
+            A::SteamUninstall => 2,
+            A::Epic(EpicAction::ManageInLauncher) => 1,
+            _ => 0,
+        })
+}
+
 impl CollectionView {
     /// What the game's menu, the palette and console mode offer for `game`:
     /// [`Self::every_game_action`] but the parts hidden now.
@@ -129,9 +146,7 @@ impl CollectionView {
     /// Steam's comes last: for a game whose Steam copy is installed too, it
     /// uninstalls that copy, not this one.
     pub(super) fn uninstall_action(&mut self, game: &CollectionGame, cx: &mut Context<Self>) -> Option<GameAction> {
-        let actions: Vec<GameAction> = self.every_game_action(game, cx).into_iter().map(|i| i.action).collect();
-        let own = actions.iter().find(|a| matches!(a, GameAction::LocalUninstall | GameAction::Epic(EpicAction::Uninstall)));
-        own.or_else(|| actions.iter().find(|a| **a == GameAction::SteamUninstall)).cloned()
+        uninstall_from(self.every_game_action(game, cx).into_iter().map(|item| item.action), false)
     }
 
     /// Every action of `game`, hidden parts included.
@@ -425,6 +440,7 @@ impl CollectionView {
         use GameAction as A;
         let installed = |key: &str| self.lib.as_ref().and_then(|l| l.get(key)).is_some_and(|g| g.installed);
         match action {
+            A::LocalAchievements => Some(UiPart::Achievements),
             A::Primary if playing => None,
             A::Primary if game.installed => Some(UiPart::Play),
             A::Primary => Some(UiPart::Install),
@@ -467,6 +483,7 @@ impl CollectionView {
                 let view = cx.new(|cx| crate::dialogs::game_settings::GameSettingsDialog::new(ctx, g, tab, window, cx));
                 self.open_dialog(view, cx);
             }
+            A::LocalAchievements => self.open_achievement_files(key, window, cx),
             A::Mods => self.open_mods(key, window, cx),
             A::Reshade => self.open_reshade(key, window, cx),
             A::EditGame => {
@@ -515,5 +532,25 @@ impl CollectionView {
             self.show_toast(format!("{err:#}"), true, cx);
         }
         self.reload(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{uninstall_from, EpicAction, GameAction};
+
+    #[test]
+    fn uninstall_uses_the_current_store_even_with_another_copy_in_steam() {
+        use GameAction as A;
+        for action in [A::Epic(EpicAction::ManageInLauncher), A::Epic(EpicAction::Uninstall), A::LocalUninstall] {
+            let actions = [A::Primary, A::SteamUninstall, action.clone()];
+            assert_eq!(uninstall_from(actions.into_iter(), false), Some(action));
+        }
+        let v2 = [A::SteamUninstall, A::Epic(EpicAction::ManageInLauncher), A::Epic(EpicAction::Uninstall)];
+        assert_eq!(uninstall_from(v2.into_iter(), false), Some(A::Epic(EpicAction::Uninstall)));
+        let files = A::Epic(EpicAction::Files);
+        assert_eq!(uninstall_from([files.clone()].into_iter(), false), None);
+        assert_eq!(uninstall_from([files.clone()].into_iter(), true), Some(files));
+        assert_eq!(uninstall_from([A::SteamUninstall].into_iter(), false), Some(A::SteamUninstall));
     }
 }

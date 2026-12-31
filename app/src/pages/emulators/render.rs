@@ -152,7 +152,9 @@ impl EmulatorsPage {
             self.selected.is_none(),
         )
         .on_click(cx.listener(|d, _, _, cx| d.select(None, cx)));
-        let mut items = vec![all.into_any_element()];
+        let cards = side_nav::item(rail, "emus-nav-cards", Icon::Save, tr!("Memory cards"), "DuckStation · PCSX2", None, false)
+            .on_click(cx.listener(|d, _, window, cx| d.open_memory_cards(None, window, cx)));
+        let mut items = vec![all.into_any_element(), cards.into_any_element()];
         if !rail {
             items.push(side_nav::group(tr!("Emulators"), Some(n)).into_any_element());
         }
@@ -317,7 +319,7 @@ impl EmulatorsPage {
     /// The page's games: `n` of them, over a row of their covers.
     fn render_games(&mut self, line: String, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let covers = self.shelf.render(covers_width(side_nav::content_width(window)), window, cx)?;
-        Some(games_card(tr!("Your games"), line, div(), Some(covers), None))
+        Some(games_card(tr!("Your games"), line, div(), None, Some(covers), None))
     }
 
     /// The overview: what needs attention, the games, and every ROM folder.

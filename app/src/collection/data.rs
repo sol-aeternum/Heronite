@@ -18,7 +18,7 @@ use crate::icons::Icon;
 use crate::theme;
 use heronite_i18n::{tr, trn};
 
-fn parse_hex(hex: &str) -> Rgba {
+pub(super) fn parse_hex(hex: &str) -> Rgba {
     let h = hex.trim_start_matches('#');
     u32::from_str_radix(h, 16).map(rgb).unwrap_or(rgb(0xe5e7eb))
 }
@@ -77,6 +77,16 @@ fn caption(g: &CollectionGame, sort: SortMode, o: &Organize, locale: DateLocale)
             Some(rating) => Caption { icon: Icon::Star, text: SharedString::default(), muted: false, rating: Some(rating), tint: None },
             None => missing(Icon::StarBorder, tr!("Not rated")),
         },
+        SortMode::ProtonDb => match o.protondb(g) {
+            Some(tier) => Caption {
+                icon: Icon::BrandProtonDb,
+                text: tier.label().into(),
+                muted: false,
+                rating: None,
+                tint: Some(parse_hex(tier.color_hex()).into()),
+            },
+            None => missing(Icon::BrandProtonDb, tr!("No rating")),
+        },
         SortMode::CriticScore => match g.critic_score().filter(|s| *s > 0.) {
             Some(score) => shown(Icon::BarChart, tr!("Score {score}", score = format!("{score:.0}"))),
             None => missing(Icon::BarChart, tr!("No score")),
@@ -102,7 +112,7 @@ fn chosen_caption(g: &CollectionGame, lib: &Library, ui: &UiState, o: &Organize)
             muted: false,
             rating: None,
 
-            tint: Some(theme::status_color(&st.slug).into()),
+            tint: Some(theme::status_color_of(st).into()),
         }),
     }
 }
@@ -110,7 +120,7 @@ fn chosen_caption(g: &CollectionGame, lib: &Library, ui: &UiState, o: &Organize)
 /// The icon a section header of `by` shows instead of the status dot.
 pub(super) fn group_icon(by: GroupBy) -> Option<Icon> {
     Some(match by {
-        GroupBy::None | GroupBy::Status => return None,
+        GroupBy::None | GroupBy::Status | GroupBy::ProtonDb => return None,
         GroupBy::Category => Icon::Label,
         GroupBy::Store => Icon::Storefront,
         GroupBy::Platform => Icon::Tv,
@@ -140,6 +150,7 @@ pub(super) fn view_query(ui: &UiState, search: &str) -> ViewQuery {
         age: ui.age,
         systems: ui.systems.clone(),
         emulators: ui.emulators.clone(),
+        protondb: ui.protondb.clone(),
     }
 }
 
@@ -147,6 +158,7 @@ pub(super) fn view_query(ui: &UiState, search: &str) -> ViewQuery {
 /// update); `order`: an extension's sort order, in the place of `ui.sort`.
 pub(super) fn build_groups(
     lib: &Library,
+    wiki: &WikiCache,
     ui: &UiState,
     search: &str,
     keep: &dyn Fn(&CollectionGame) -> bool,
@@ -156,7 +168,16 @@ pub(super) fn build_groups(
     smart: &[organize::SmartSection],
     order: Option<&collection::RankedOrder<'_>>,
 ) -> Vec<GroupVm> {
-    let mut filtered = collection::filter_games_in_order(&lib.games, &view_query(ui, search), keep, organize, order);
+    let query = view_query(ui, search);
+    let mut filtered = if let Some(field) = ui.column_sort.as_ref().filter(|c| {
+        order.is_none() && c.available(&lib.custom_fields, heronite_data::source_prefs::protondb_library_on(&lib.settings.metadata))
+    }) {
+        let rank = |g: &CollectionGame| heronite_data::table::TableGame { game: g, lib, organize, wiki }.sort_key(field);
+        let order = collection::RankedOrder { rank: &rank, descending: field.descending(ui.sort_descending) };
+        collection::filter_games_in_order(&lib.games, &query, keep, organize, Some(&order))
+    } else {
+        collection::filter_games_in_order(&lib.games, &query, keep, organize, order)
+    };
     if ui.group_copies {
         filtered = lib.copies.collapse(filtered);
     }
@@ -174,7 +195,7 @@ pub(super) fn build_groups(
             show_header: ui.group_by != GroupBy::None,
             id: sg.id.clone().into(),
             name: sg.name.clone().into(),
-            color: sg.color.map(parse_hex).unwrap_or(theme::status_color("custom")),
+            color: sg.color.as_deref().map(parse_hex).unwrap_or(theme::status_color("custom")),
             icon,
             cards: sg.games.iter().map(card).collect(),
         })
@@ -297,6 +318,14 @@ pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, syst
             split: true,
         });
     }
+    if !d.itch_collections.is_empty() {
+        rows.push(DetailRow {
+            field: DetailField::ItchCollections,
+            label: tr!("itch.io collections").into(),
+            value: chips(&d.itch_collections, None),
+            split: true,
+        });
+    }
     // Every board that rated it, in the order they are looked for.
     let age_shown = lib.settings.metadata.show_age_ratings;
     let boards = if age_shown { age_boards(lib, g) } else { Vec::new() };
@@ -371,7 +400,7 @@ pub(super) fn focus_vm(lib: &Library, wiki: &WikiCache, g: &CollectionGame, syst
         status: display_status(g.status_raw.as_deref(), &lib.statuses).map(|st| StatusVm {
             id: st.id.clone().into(),
             name: heronite_data::status::status_label(&st.name).to_string().into(),
-            color: theme::status_color(&st.slug),
+            color: theme::status_color_of(st),
         }),
         score: d.critic_score.filter(|s| *s > 0.),
         score_source: g.metadata.as_ref().and_then(|m| m.field_sources.get("criticScore")).and_then(|s| match s.as_str() {
@@ -440,7 +469,7 @@ fn related_game_vm(lib: &Library, g: &CollectionGame) -> RelatedGameVm {
         key: g.key.clone().into(),
         title: g.title.clone().into(),
         cover_key: g.key.clone().into(),
-        status_color: status.map(|st| theme::status_color(&st.slug)),
+        status_color: status.map(theme::status_color_of),
         line: line.into(),
     }
 }

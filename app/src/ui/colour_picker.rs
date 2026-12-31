@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::appearance::{from_hsv, hex, parse_hex, to_hsv, Rgb};
@@ -72,6 +72,11 @@ impl ColourPicker {
 
     pub fn colour(&self) -> Rgb {
         from_hsv(self.hsv.0, self.hsv.1, self.hsv.2)
+    }
+
+    /// True while the picker's hex input owns keyboard focus.
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.hex.read(cx).focus_handle(cx).is_focused(window)
     }
 
     /// Moves the picker to `c` without an event (the owner changed it).

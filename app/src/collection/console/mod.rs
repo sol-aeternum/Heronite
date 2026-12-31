@@ -2,7 +2,9 @@ mod achievements;
 mod actions;
 mod activity;
 mod art;
+mod audio_output;
 mod backdrop;
+mod captures;
 mod choices;
 mod controls;
 mod customize;
@@ -20,6 +22,7 @@ mod sidebar;
 mod sources;
 mod status;
 mod tile;
+mod worlds;
 
 use std::time::{Duration, Instant};
 
@@ -71,11 +74,13 @@ pub(super) struct ConsoleUi {
     pub overlay: Option<Overlay>,
     overlay_sub: Option<Subscription>,
     game: game::GameNav,
+    captures: captures::Captures,
     /// Search typed on the on-screen keyboard (the Grid filters by it).
     pub search: String,
     pub kept_filters: KeptFilters,
     filters: Option<filters::FiltersNav>,
-    results: bool,
+    results: Option<filters::Results>,
+    worlds: worlds::Nav,
     /// Connected controller name.
     pub controller: Option<String>,
     art_key: Option<SharedString>,
@@ -198,9 +203,12 @@ impl CollectionView {
             self.images.forget_prefix("l:");
             self.images.forget_prefix("cw:");
             self.images.forget_prefix("cr:");
+            self.images.forget_prefix("strip:");
             self.images.forget_matching(|id| backdrop::is_backdrop_id(id) || id.starts_with("a:"));
             self.close_console_dialog();
             self.page = Page::Collection;
+            // A console editor or PIN pad may have taken focus from the collection.
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
         crate::services::extensions::mode_changed(cx, on);
@@ -243,6 +251,7 @@ impl CollectionView {
             self.console.tab = prefs.last_tab.min(prefs.theme.tabs.len().saturating_sub(1));
         }
         self.console.theme_epoch = look::epoch();
+        self.console.worlds.sync_preferences(prefs.theme.layouts.world_axis, prefs.theme.layouts.world_style);
         // Fullscreen (`fullscreen`), unless `--fullscreen` already holds it
         // for the whole run.
         if prefs.fullscreen && !crate::system::fullscreen_asked(cx) {
@@ -388,14 +397,15 @@ impl CollectionView {
     pub(super) fn console_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A key brings back the cursor a controller hid.
         pointer::show_cursor();
-        if let Some(o) = self.console.overlay.clone() {
-            if let Ok(osk) = o.view.downcast::<crate::console::osk::Osk>() {
-                if osk.update(cx, |k, cx| k.type_key(ks, cx)) {
-                    return true;
-                }
-            }
+        let covered = !self.console.launch.cover_is_none() || self.ext_overlay.is_some();
+        if !covered && self.console_activity(cx) {
+            return true;
         }
-        if self.filters_type(ks, cx) {
+        // The editor handles typing and editing. F1 stays the controller's Start.
+        if !covered && ks.key != "f1" && input::text_entry_focused(&window.context_stack(), self.dialog.is_some()) {
+            return false;
+        }
+        if !covered && self.dialog.is_none() && self.filters_type(ks, cx) {
             return true;
         }
         match input::pad_from_key(ks) {
@@ -404,7 +414,7 @@ impl CollectionView {
                 true
             }
             // Ctrl K, Ctrl , ...
-            None => ks.modifiers.control,
+            None => covered || self.dialog.is_some() || ks.modifiers.control,
         }
     }
 
@@ -493,16 +503,24 @@ impl CollectionView {
 
     /// The layout on screen: the tab's, or the filters' results grid over it.
     fn console_shown_tab(&self) -> (usize, TabSpec) {
-        if self.console.results {
+        if self.console.results.is_some() {
             self.filters_target()
         } else {
-            self.console_tab_spec()
+            let (tab, mut spec) = self.console_tab_spec();
+            if spec.layout == Layout::Worlds {
+                spec.layout = self.console.worlds.layout();
+            }
+            (tab, spec)
         }
     }
 
     fn switch_tab(&mut self, delta: isize) {
         let n = look::theme().tabs.len();
-        self.console.results = false;
+        self.console.close_results();
+        if self.console.worlds.open() {
+            self.world_step(delta);
+            return;
+        }
         if n < 2 {
             return;
         }
@@ -558,6 +576,9 @@ impl CollectionView {
             }
             return;
         }
+        if self.capture_pad(pad, window, cx) {
+            return;
+        }
         if self.console.customize.is_some() {
             if !self.customize_pad(pad, window, cx) && matches!(pad, Pad::B | Pad::Start) {
                 self.console.customize = None;
@@ -566,7 +587,7 @@ impl CollectionView {
         }
         if self.console.filters.is_some() {
             if !self.filters_pad(pad, window, cx) {
-                self.console.filters = None;
+                self.console.close_filters();
             }
             return;
         }
@@ -606,7 +627,11 @@ impl CollectionView {
             match pad {
                 Pad::LB => self.switch_tab(-1),
                 Pad::RB => self.switch_tab(1),
-                Pad::B if self.console.results => self.console.results = false,
+                Pad::Select if self.show_audio_output_button() => self.open_audio_outputs(window, cx),
+                // An empty tab can return before the layout handles search.
+                Pad::Y => self.open_console_filters(window, cx),
+                Pad::B if self.console.results.is_some() => self.console.close_results(),
+                Pad::B if self.console.worlds.open() => self.world_back(),
                 Pad::B => self.open_sidebar(cx),
                 _ => {}
             }
@@ -667,11 +692,14 @@ impl CollectionView {
     }
 
     pub(super) fn open_game_page(&mut self, key: SharedString) {
+        self.console.captures.reset_filter();
+        self.console.captures.focus(0);
         self.console.game = game::GameNav::default();
         self.console.screen = Screen::Game(key);
     }
 
     fn close_game_page(&mut self) {
+        self.console.captures.reset_filter();
         self.console.screen = Screen::Tabs;
     }
 
@@ -701,7 +729,9 @@ impl CollectionView {
     pub(super) fn console_tab_hints(&self) -> Vec<Hint> {
         let theme = look::theme();
         let mut h = Vec::new();
-        if theme.tabs.len() > 1 {
+        if self.console.worlds.open() {
+            h.push(hint(Btn::Bumpers, tr!("Tabs")));
+        } else if theme.tabs.len() > 1 {
             let next = &theme.tabs[(self.console.tab + 1) % theme.tabs.len()];
             h.push(hint(Btn::Bumpers, if theme.tabs.len() == 2 { tab_label(next).to_string() } else { tr!("Tabs").to_string() }));
         }
@@ -737,6 +767,9 @@ impl CollectionView {
         if let Some(o) = &self.console.overlay {
             return o.hook.hints(cx);
         }
+        if let Some(hints) = self.capture_hints() {
+            return hints;
+        }
         if self.console.customize.is_some() {
             return self.customize_hints();
         }
@@ -751,7 +784,9 @@ impl CollectionView {
             if !h.iter().any(|h| h.btn == Btn::B) {
                 h.push(hint(Btn::B, tr!("Back")));
             }
-            h.push(hint(Btn::Start, tr!("Menu")));
+            if !h.iter().any(|h| h.btn == Btn::Start) {
+                h.push(hint(Btn::Start, tr!("Menu")));
+            }
             return h;
         }
         if self.console.achievements.is_some() {
@@ -762,7 +797,7 @@ impl CollectionView {
             Screen::Tabs => {
                 let (tab, spec) = self.console_shown_tab();
                 let mut h = self.layout_hints(tab, &spec);
-                if self.console.results {
+                if self.console.results.is_some() || self.console.worlds.open() {
                     h.push(hint(Btn::B, tr!("Back")));
                 }
                 h
@@ -827,12 +862,27 @@ impl CollectionView {
         }
     }
 
-    fn console_top_bar(&self, right: Option<f32>) -> Div {
+    fn console_top_bar(&self, right: Option<f32>, width: f32) -> Div {
         let theme = look::theme();
+        if let Some(bar) = self.world_top_bar() {
+            return bar;
+        }
         let names: Vec<SharedString> = theme.tabs.iter().map(tab_label).collect();
         let label = theme.interface.label.trim().to_string();
         let tab = self.console.tab.min(names.len().saturating_sub(1));
         let tab_bar = theme.interface.tab_bar;
+        let space = self.show_audio_output_button().then(|| {
+            let clock = look::clock_text(chrono::Local::now()).map_or(0., |t| kit::text_w(t.chars().count(), 23.));
+            let end = right.unwrap_or(46.) + self.console_status_width() + 22. + clock;
+            let start = 46. + if label.is_empty() { 0. } else { kit::text_w(label.chars().count(), 18.) + 36. };
+            (width - start - end - 36., width - 2. * end.max(start))
+        });
+        let filters = self.layout_top_filters(space.map(|(room, _)| room));
+        let room = space.map_or(kit::vw() - 420., |(room, _)| room);
+        // Keep the navigation centred on the screen when it fits. At large UI
+        // scales, centre it in the space left by the clock and system controls.
+        let compact = space.is_some_and(|(_, center)| center < if filters.is_some() { 500. } else { 300. }) && self.tabs_centred();
+        let middle = |d: Div| if compact { d.relative().flex_1().min_w_0() } else { d };
         div()
             .relative()
             .flex()
@@ -843,15 +893,15 @@ impl CollectionView {
             .px(u(46.))
             .when_some(right, |d, r| d.pr(u(r)))
             .when(!label.is_empty(), |d| d.child(kit::wordmark(&label)))
-            .when(names.len() > 1 && tab_bar == TabBar::Top, |d| d.child(self.layout_tabs(&names, tab)))
-            .when(names.len() > 1 && tab_bar == TabBar::Names, |d| d.child(kit::tab_names(&names, tab)))
+            .when(names.len() > 1 && tab_bar == TabBar::Top, |d| d.child(middle(self.layout_tabs(&names, tab, room))))
+            .when(names.len() > 1 && tab_bar == TabBar::Names, |d| d.child(kit::tab_names(&names, tab, room)))
             .when_some(theme.tabs.get(tab).filter(|_| tab_bar == TabBar::Heading), |d, t| d.child(kit::tab_heading(&tab_label(t))))
-            .children(self.layout_top_filters())
+            .children(filters.map(middle))
             .when_some(theme.tabs.get(tab).filter(|_| tab_bar == TabBar::Title), |d, t| {
                 let title = kit::tab_title(&tab_label(t), kit::tab_icon(&t.source, t.layout), names.len() > 1);
-                d.child(div().absolute().top_0().bottom_0().left_0().right_0().flex().items_center().justify_center().child(title))
+                d.child(middle(div().absolute().inset_0().flex().items_center().justify_center().child(title)))
             })
-            .child(div().flex_1())
+            .when(!compact, |d| d.child(div().flex_1()))
             .children(self.activity_in_bar())
             .child(div().flex().flex_none().items_center().gap(u(22.)).children(self.console_status_icons()).child(self.layout_clock()))
     }
@@ -859,7 +909,7 @@ impl CollectionView {
     /// The tabs along the bottom (`tab_bar: bottom`), when there are several.
     fn console_bottom_tabs(&self) -> Option<Div> {
         let theme = look::theme();
-        (theme.interface.tab_bar == TabBar::Bottom && theme.tabs.len() > 1).then(|| {
+        (!self.console.worlds.open() && theme.interface.tab_bar == TabBar::Bottom && theme.tabs.len() > 1).then(|| {
             let items: Vec<(SharedString, crate::icons::Icon)> =
                 theme.tabs.iter().map(|t| (tab_label(t), kit::tab_icon(&t.source, t.layout))).collect();
             kit::tabs_bottom(&items, self.console.tab.min(items.len() - 1))
@@ -871,8 +921,19 @@ impl CollectionView {
         let show_media = console::themes::read(&self.app_paths, |prefs| prefs.show_physical_media_logos);
         self.sync_physical_media(show_media, cx);
         self.console_script(window, cx);
+        self.sync_captures();
         let theme = look::theme();
+        // Selecting a different shelf editor target can switch tabs
+        // without changing the theme itself.
+        if self.console.worlds.changed(self.console.tab, &theme.tabs) {
+            self.console.exit_world();
+        }
         if self.console.theme_epoch != look::epoch() {
+            self.console.worlds.sync_preferences(theme.layouts.world_axis, theme.layouts.world_style);
+            // The tab underneath this temporary grid may have moved or gone.
+            if self.console.results_origin_changed(&theme.tabs, theme.shelves_for(self.console.tab)) {
+                self.console.close_results();
+            }
             self.console.theme_epoch = look::epoch();
             self.console.tab = self.console.tab.min(theme.tabs.len().saturating_sub(1));
         }
@@ -914,10 +975,10 @@ impl CollectionView {
         self.sync_console_colour();
         let keeps_tabs = !on_page && !ach && (game_key.is_none() || self.game_page_keeps_tabs());
         // The tabs take clicks only while LB / RB switch them.
-        let tabs_input = self.tabs_in_focus() && !self.console.results;
+        let tabs_input = self.tabs_in_focus() && self.console.results.is_none();
         let blocked = |d: Div| if tabs_input { d } else { d.child(div().absolute().inset_0().occlude()) };
         let bar_right = self.layout_hint_side(window);
-        let top_bar = keeps_tabs.then(|| blocked(self.console_top_bar(bar_right)));
+        let top_bar = keeps_tabs.then(|| blocked(self.console_top_bar(bar_right, layouts::body_width(window))));
         let bottom_tabs = if keeps_tabs { self.console_bottom_tabs().map(|d| blocked(d.relative())) } else { None };
         let scrim = if on_page {
             Scrim::Page
@@ -991,13 +1052,14 @@ impl CollectionView {
                     .when(bar_room && !float, |d| d.child(div().flex_none().h(u(60.)))),
             )
             .children(game_layer)
+            .children(self.capture_layer().map(over))
             .children(self.render_sidebar(cx))
             .children(customize)
             .children(filters)
             .children(self.console.overlay.as_ref().map(|o| over(o.view.clone().into_any_element())))
             .children(self.dialog.clone().map(|d| {
                 let id = SharedString::from(format!("console-dialog-{}", d.entity_id()));
-                over(motion::layer_in(id, d, 240, 12.))
+                over(motion::layer_in(id, d, 240, 12.)).key_context(input::DIALOG)
             }))
             .children(self.render_toast(cx))
             // Above the overlays: the hints of whatever has the focus.

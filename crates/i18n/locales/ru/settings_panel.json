@@ -33,6 +33,8 @@
   "Folder for new Wine prefixes": "Папка для новых префиксов Wine",
   "Steam folder": "Папка Steam",
   "Minimize when a game starts": "Сворачивать при запуске игры",
+  "Close Heronite when a game starts": "Закрывать Heronite при запуске игры",
+  "While closed, Heronite can't track play time, run in-game features or back up and sync saves.": "Пока Heronite закрыт, учёт времени игры, внутриигровые функции, резервное копирование и синхронизация сохранений недоступны.",
   "Start minimized": "Запускать свёрнутым",
   "Hide the window for heronite:// launches": "Скрывать окно при запуске по ссылкам heronite://",
   "Add desktop shortcuts automatically": "Автоматически создавать ярлыки на рабочем столе",
@@ -609,5 +611,7 @@
   "The marked settings go back to how Heronite ships them": "Отмеченные настройки вернутся к исходным значениям Heronite",
   "Try another word: the search looks in every category.": "Попробуйте другое слово: поиск идёт по всем категориям.",
   "Count games started outside Heronite": "Учитывать игры, запущенные вне Heronite",
-  "Notices when a Steam game in your Collection is started from Steam or a shortcut, and adds its session. Works while Heronite is open or in the tray.": "Замечает, когда игра Steam из вашей коллекции запускается через Steam или ярлык, и добавляет её сеанс. Работает, пока Heronite открыт или в трее."
+  "Tracks Steam games and lets you enable detection for other launchers. Heronite must be open or in the tray.": "Учитывает игры Steam и позволяет включить обнаружение игр из других лаунчеров. Heronite должен быть открыт или свёрнут в трей.",
+  "Also check running programs": "Также проверять запущенные программы",
+  "Every 5 seconds, look for games in your Collection opened from other stores, shortcuts or directly. You can exclude individual games in their settings.": "Каждые 5 секунд ищет игры из вашей коллекции, запущенные из других магазинов, через ярлыки или напрямую. Отдельные игры можно исключить в их настройках."
 }

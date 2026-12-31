@@ -4,9 +4,11 @@ mod connectivity;
 pub(crate) use connectivity::has_network;
 mod debug;
 mod eos;
+mod epic_launcher;
 mod ext;
 mod gog_galaxy;
 mod gog_saves;
+mod itch_app;
 mod launch_setup;
 mod library_file;
 mod ops;
@@ -51,6 +53,8 @@ pub struct Downloads {
     /// Pauses the queue while the connection is down.
     offline: connectivity::OfflineWatch,
     updates: HashSet<String>,
+    epic_launcher: bool,
+    launcher_recheck: heronite_epic::egl::Recheck,
     /// `HERONITE_DEBUG_FAKE_UPDATE=<appName>`: shows an update for screenshots.
     fake_update: Option<String>,
     busy: HashMap<String, Busy>,
@@ -70,7 +74,7 @@ pub struct Downloads {
     unhealthy: HashSet<String>,
     pub logging_in: bool,
     /// An Epic logout runs: the account going away is not an expired sign-in.
-    logging_out: bool,
+    pub(super) logging_out: bool,
     /// Last problem of login / refresh, for the Epic page.
     pub last_error: Option<String>,
     eos: EosStatus,
@@ -91,6 +95,8 @@ pub struct Downloads {
     amazon_app_importing: bool,
     /// GOG Galaxy's games are being looked for (`gog_galaxy`).
     gog_galaxy_importing: bool,
+    itch_scanning: bool,
+    itch_rescan: Option<itch_app::Scan>,
 }
 
 impl EventEmitter<DownloadsEvent> for Downloads {}
@@ -137,8 +143,12 @@ impl Downloads {
         .detach();
 
         let snapshot = manager.snapshot();
+        let epic_launcher =
+            cfg!(windows) && heronite_launch::epic_launcher::selected(&heronite_launch::settings::GlobalSettings::load(&data_paths));
         let mut this = Self {
             data_paths,
+            epic_launcher,
+            launcher_recheck: Default::default(),
             manager,
             snapshot,
             progress: HashMap::new(),
@@ -171,6 +181,8 @@ impl Downloads {
             ext_pause: Default::default(),
             amazon_app_importing: false,
             gog_galaxy_importing: false,
+            itch_scanning: false,
+            itch_rescan: None,
         };
         this.reload_local(cx);
         this.eos_reload(false, cx);
@@ -212,7 +224,7 @@ impl Downloads {
     }
 
     pub(super) fn healthy_epic_updates(&self) -> impl Iterator<Item = &String> {
-        self.updates.iter().filter(|a| self.is_healthy("legendary", a))
+        self.updates.iter().filter(|a| !self.epic_launcher_manages(a) && self.is_healthy("legendary", a))
     }
 
     pub(super) fn healthy_store_updates(&self, store: Store) -> impl Iterator<Item = &String> {
@@ -260,7 +272,7 @@ impl Downloads {
     }
 
     fn has_real_update(&self, app_name: &str) -> bool {
-        (self.updates.contains(app_name) && self.is_healthy("legendary", app_name))
+        (!self.epic_launcher_manages(app_name) && self.updates.contains(app_name) && self.is_healthy("legendary", app_name))
             || (self.gog.updates.contains(app_name) && self.is_healthy("gog", app_name))
             || (self.amazon.updates.contains(app_name) && self.is_healthy("nile", app_name))
             || (self.itch.updates.contains(app_name) && self.is_healthy("itch", app_name))
@@ -320,6 +332,10 @@ impl Downloads {
         for store in Store::ALL {
             self.store_reload_local(store, cx);
         }
+        self.epic_reload_local(cx);
+    }
+
+    pub(super) fn epic_reload_local(&self, cx: &mut Context<Self>) {
         let data_paths = self.data_paths.clone();
         cx.spawn(async move |this, cx| {
             let (info, signed_in, updates, stats) = cx

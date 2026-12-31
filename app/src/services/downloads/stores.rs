@@ -20,6 +20,7 @@ struct Local {
 }
 
 fn read_local(paths: &DataPaths, store: Store) -> Local {
+    let reading = store.source().enabled(paths);
     match store {
         Store::Gog => {
             let stats = heronite_gog::library::stats(paths);
@@ -31,7 +32,7 @@ fn read_local(paths: &DataPaths, store: Store) -> Local {
                 }),
                 owned: stats.owned,
                 installed: stats.installed,
-                updates: heronite_gog::updates::cached_updates(paths),
+                updates: if reading { heronite_gog::updates::cached_updates(paths) } else { Vec::new() },
                 pinned: heronite_gog::installed::load(paths).into_iter().filter(|g| g.pinned_version).map(|g| g.app_name).collect(),
             }
         }
@@ -45,7 +46,7 @@ fn read_local(paths: &DataPaths, store: Store) -> Local {
                 }),
                 owned: stats.owned,
                 installed: stats.installed,
-                updates: heronite_amazon::updates::cached_updates(paths),
+                updates: if reading { heronite_amazon::updates::cached_updates(paths) } else { Vec::new() },
                 pinned: Vec::new(),
             }
         }
@@ -59,7 +60,7 @@ fn read_local(paths: &DataPaths, store: Store) -> Local {
                 }),
                 owned: stats.owned,
                 installed: stats.installed,
-                updates: heronite_itch::ops::cached_updates(paths),
+                updates: if reading { heronite_itch::ops::cached_updates(paths) } else { Vec::new() },
                 pinned: Vec::new(),
             }
         }
@@ -68,10 +69,17 @@ fn read_local(paths: &DataPaths, store: Store) -> Local {
 
 /// Library refresh + update check, over the network.
 fn refresh_blocking(paths: &DataPaths, store: Store) -> anyhow::Result<Local> {
+    // Sign-in can finish after the user switched off reading.
+    if !store.source().enabled(paths) {
+        return Ok(read_local(paths, store));
+    }
     match store {
         Store::Gog => {
             let gogdl = Gogdl::locate_or_install(paths)?;
             heronite_gog::library::refresh(paths, &gogdl)?;
+            if !store.source().enabled(paths) {
+                return Ok(read_local(paths, store));
+            }
             // GOG Galaxy's games of the library show as installed (Windows).
             if cfg!(windows) {
                 if let Err(err) = heronite_gog::galaxy::import(paths) {
@@ -85,6 +93,9 @@ fn refresh_blocking(paths: &DataPaths, store: Store) -> anyhow::Result<Local> {
         Store::Amazon => {
             let nile = Nile::locate_or_install(paths)?;
             heronite_amazon::library::refresh(paths, &nile)?;
+            if !store.source().enabled(paths) {
+                return Ok(read_local(paths, store));
+            }
             if let Err(err) = heronite_amazon::updates::check(paths, &nile) {
                 log::warn!("amazon: checking for updates: {err:#}");
             }
@@ -92,6 +103,9 @@ fn refresh_blocking(paths: &DataPaths, store: Store) -> anyhow::Result<Local> {
         Store::Itch => {
             let butler = Butler::locate_or_install(paths)?;
             heronite_itch::library::refresh(paths, &butler)?;
+            if !store.source().enabled(paths) {
+                return Ok(read_local(paths, store));
+            }
             if let Err(err) = heronite_itch::ops::check_updates(paths, &butler) {
                 log::warn!("itch: checking for updates: {err:#}");
             }
@@ -158,12 +172,39 @@ impl Downloads {
     }
 
     /// Account, counts and known updates of `store` from its files.
-    pub(super) fn store_reload_local(&mut self, store: Store, cx: &mut Context<Self>) {
+    pub(in crate::services) fn store_reload_local(&mut self, store: Store, cx: &mut Context<Self>) {
         let paths = self.data_paths.clone();
         cx.spawn(async move |this, cx| {
             let local = cx.background_spawn(async move { read_local(&paths, store) }).await;
             this.update(cx, |this, cx| {
                 this.apply_local(store, local);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Rebuilds itch.io's library file, without the network: which games it has was changed.
+    pub fn itch_rebuild_library(&mut self, cx: &mut Context<Self>) {
+        if !crate::services::store_libraries::enabled(Store::Itch.source(), cx) {
+            return;
+        }
+        let paths = self.data_paths.clone();
+        cx.spawn(async move |this, cx| {
+            let (written, local) = cx
+                .background_spawn(async move {
+                    let written = heronite_itch::library::write_library(&paths);
+                    (written, read_local(&paths, Store::Itch))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(err) = written {
+                    let store = Store::Itch.name();
+                    this.toast(cx, tr!("Could not refresh the {store} library: {error}", store, error = format!("{err:#}")), true);
+                }
+                this.apply_local(Store::Itch, local);
+                this.emit(cx, DownloadsEvent::LibraryChanged);
                 cx.notify();
             })
             .ok();
@@ -355,14 +396,15 @@ impl Downloads {
     }
 
     pub fn store_logout(&mut self, store: Store, cx: &mut Context<Self>) {
-        if store == Store::Itch {
-            if self.itch.logging_in {
-                return;
-            }
-            self.itch_oauth = None;
-            self.itch.logging_in = true;
-            cx.notify();
+        if self.store(store).logging_in {
+            return;
         }
+        if store == Store::Itch {
+            self.itch_oauth = None;
+        }
+        // Logout also rewrites the catalogue to keep just the installed games.
+        self.store_mut(store).logging_in = true;
+        cx.notify();
         let paths = self.data_paths.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -378,9 +420,7 @@ impl Downloads {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if store == Store::Itch {
-                    this.itch.logging_in = false;
-                }
+                this.store_mut(store).logging_in = false;
                 match res {
                     Ok(()) => {
                         *this.store_mut(store) = StoreState::default();
@@ -398,8 +438,14 @@ impl Downloads {
     }
 
     pub fn store_refresh(&mut self, store: Store, quiet: bool, auto_update: bool, cx: &mut Context<Self>) {
+        if !crate::services::store_libraries::enabled(store.source(), cx) {
+            return;
+        }
+        if store == Store::Itch && !quiet {
+            self.itch_refresh_links(cx);
+        }
         let st = self.store_mut(store);
-        if st.refreshing || !st.account.logged_in || (store == Store::Itch && st.logging_in) {
+        if st.refreshing || !st.account.logged_in || st.logging_in {
             return;
         }
         st.refreshing = true;
@@ -418,6 +464,10 @@ impl Downloads {
                 .await;
             this.update(cx, |this, cx| {
                 this.store_mut(store).refreshing = false;
+                if !crate::services::store_libraries::enabled(store.source(), cx) {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(local) => {
                         this.apply_local(store, local);
@@ -545,18 +595,25 @@ impl Downloads {
         );
     }
 
-    /// Uninstalls one of the installed files of an itch.io game (`cave`: its install).
-    pub fn itch_uninstall_file(&mut self, app_name: &str, cave: &str, cx: &mut Context<Self>) {
+    /// Uninstalls a file we manage, or unlinks a copy owned by the itch app.
+    pub fn itch_remove_file(&mut self, app_name: &str, cave: &str, cx: &mut Context<Self>) {
         if self.files_in_use(app_name, cx) {
             return;
         }
         let (app, cave) = (app_name.to_string(), cave.to_string());
+        let linked = heronite_itch::itch_app::linked(&cave);
         self.run_task_then(
             app_name,
-            tr!("Uninstalling"),
+            if linked { tr!("Unlinking file") } else { tr!("Uninstalling") },
             false,
             cx,
-            move |paths, _, _| heronite_itch::ops::uninstall(paths, &app, Some(&cave)).map_or_else(failed, |()| done(tr!("Uninstalled"))),
+            move |paths, _, _| {
+                if linked {
+                    heronite_itch::itch_app::unlink(paths, &app, &cave).map_or_else(failed, |()| done(tr!("File unlinked")))
+                } else {
+                    heronite_itch::ops::uninstall(paths, &app, Some(&cave)).map_or_else(failed, |()| done(tr!("Uninstalled")))
+                }
+            },
             |_, _, _| {},
         );
     }
@@ -642,6 +699,11 @@ impl heronite_launch::galaxy::GalaxyAccount for GogGalaxyAccount {
     fn login(&self) -> Result<Option<heronite_launch::galaxy::GalaxyLogin>, String> {
         let app = heronite_data::AppPaths::for_data(&self.0);
         if !heronite_achievements::prefs::read(&app).gog_comet || !heronite_gog::user::is_logged_in(&self.0) {
+            return Ok(None);
+        }
+        // Comet needs Heronite to stop it when the game exits.
+        use crate::system::settings::{OnGameStart, SysSettings};
+        if SysSettings::load(&self.0).on_game_start == OnGameStart::Close {
             return Ok(None);
         }
         let Some(account) = heronite_gog::user::account(&self.0) else { return Ok(None) };

@@ -139,6 +139,7 @@ fn source_label(meta: Option<&LocalGameMeta>, runner: &str) -> &'static str {
             "bottles" => return "Bottles",
             "faugus" => return "Faugus",
             "playnite" => return "Playnite",
+            "galaxy" => return "GOG Galaxy",
             "itch" => return "itch.io",
             crate::software::SOURCE => return tr!("Software"),
             crate::sideload::RECOMP_SOURCE => return tr!("Recomps"),
@@ -407,6 +408,15 @@ impl CollectionGame {
         self.installed && !self.via_steam
     }
 
+    /// A local Galaxy library entry, including games from its linked platforms.
+    pub fn galaxy_release_key(&self) -> Option<&str> {
+        let meta = self.meta.as_deref()?;
+        if meta.source != crate::launchers::Launcher::Galaxy.id() || meta.launch_kind != crate::launchers::LAUNCH_KIND {
+            return None;
+        }
+        meta.store_game_id.as_deref()
+    }
+
     /// The store records the game's own install at a folder that is no
     /// longer there (deleted, moved or renamed outside the app). One `stat`.
     pub fn install_folder_missing(&self) -> bool {
@@ -502,6 +512,8 @@ struct RawGame {
     folder_name: Option<String>,
     /// Epic: a game and its DLCs have the same one.
     namespace: Option<String>,
+    #[serde(default, rename = "catalogItemId", deserialize_with = "crate::models::lenient::opt_string")]
+    catalog_item_id: Option<String>,
     is_linux_native: Option<bool>,
     description: Option<String>,
     extra: Option<Value>,
@@ -523,6 +535,8 @@ struct RawGame {
     /// Kept in `GameInfo::rest`: [`crate::models::OTHER_INSTALLS`].
     #[serde(rename = "heroniteOtherInstalls")]
     other_installs: Option<Value>,
+    #[serde(default, rename = "heroniteGalaxyAbsent")]
+    galaxy_absent: bool,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -561,6 +575,11 @@ impl From<RawGame> for GameInfo {
             acquired: g.acquired,
             rest: {
                 let mut rest = crate::models::Extra::new();
+                // Epic's protocol addresses a game by namespace, item and app.
+                if let (Some(namespace), Some(item)) = (g.namespace, g.catalog_item_id) {
+                    rest.insert("namespace".into(), Value::String(namespace));
+                    rest.insert("catalogItemId".into(), Value::String(item));
+                }
                 if let Some(b) = g.cloud_save_enabled {
                     rest.insert("cloud_save_enabled".to_string(), Value::Bool(b));
                 }
@@ -581,6 +600,9 @@ impl From<RawGame> for GameInfo {
                 }
                 if let Some(folders) = g.other_installs {
                     rest.insert(crate::models::OTHER_INSTALLS.to_string(), folders);
+                }
+                if g.galaxy_absent {
+                    rest.insert(crate::launchers::GALAXY_ABSENT_KEY.into(), Value::Bool(true));
                 }
                 rest
             },
@@ -765,9 +787,15 @@ fn steam_joins(
                 title: &titles[i],
                 steam_ids,
                 steam_entry: steam_entry_id(g, meta),
+                // Galaxy's linked games are mirrors. Let copies::groups
+                // keep the real Steam entry and its tracked Play action.
                 joinable: !browser
                     && !unlinked
-                    && meta.is_none_or(|m| m.launch_kind != "emulator" && m.launch_kind != crate::software::LAUNCH_KIND),
+                    && meta.is_none_or(|m| {
+                        m.launch_kind != "emulator"
+                            && m.launch_kind != crate::software::LAUNCH_KIND
+                            && m.source != crate::launchers::Launcher::Galaxy.id()
+                    }),
                 year,
             }
         })
@@ -1033,10 +1061,9 @@ impl Library {
     }
 }
 
-/// Reads only the `app_name`s of visible (non-hidden, non-DLC) games across
-/// every store. Used by the Linux system tray so refreshing the tray menu does
-/// not load the full library, metadata, sessions, or Steam tags into memory.
-pub fn load_app_names(paths: &DataPaths) -> Result<HashSet<String>> {
+/// Games that can appear in the Collection, including hidden ones. The
+/// sideload list is the only one that needs no cache timestamp.
+pub(crate) fn store_names(file: &std::path::Path, key: Option<&str>) -> Result<impl Iterator<Item = String>> {
     #[derive(Debug, Default, serde::Deserialize)]
     struct SlimInstall {
         is_dlc: Option<bool>,
@@ -1057,6 +1084,7 @@ pub fn load_app_names(paths: &DataPaths) -> Result<HashSet<String>> {
         #[serde(default, rename = "__timestamp")]
         timestamp: Option<Value>,
     }
+
     fn slim_cache(file: SlimStore, key: &str) -> Vec<SlimGame> {
         let stamped = file.timestamp.as_ref().and_then(|t| t.get(key)).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
         if !stamped {
@@ -1069,28 +1097,37 @@ pub fn load_app_names(paths: &DataPaths) -> Result<HashSet<String>> {
         }
     }
 
+    let store: SlimStore = json_store::read(file)?;
+    let list = match key {
+        Some(key) => slim_cache(store, key),
+        None => store.games,
+    };
+    Ok(list.into_iter().filter(|g| g.install.is_dlc != Some(true) && !g.app_name.is_empty()).map(|g| g.app_name))
+}
+
+/// Reads only the `app_name`s of visible (non-hidden, non-DLC) games across
+/// every store. Used by the Linux system tray so refreshing the tray menu does
+/// not load the full library, metadata, sessions, or Steam tags into memory.
+pub fn load_app_names(paths: &DataPaths) -> Result<HashSet<String>> {
     let config: StoreConfigFile = json_store::read(&paths.store_config())?;
     let zoom_enabled =
         config.settings.as_ref().and_then(|s| s.get("experimentalFeatures")).and_then(|e| e.get("zoomPlatform")).is_some_and(js_truthy);
     let hidden: HashSet<String> = config.games.unwrap_or_default().hidden.into_iter().map(|g| g.app_name).collect();
 
     let mut names = HashSet::new();
-    let mut push = |list: Vec<SlimGame>| {
-        for g in list {
-            if g.install.is_dlc != Some(true) && !g.app_name.is_empty() && !hidden.contains(&g.app_name) {
-                names.insert(g.app_name);
-            }
-        }
-    };
-    let sideload: SlimStore = json_store::read(&paths.sideload_library())?;
-    push(sideload.games);
-    push(slim_cache(json_store::read(&paths.legendary_library())?, "library"));
-    push(slim_cache(json_store::read(&paths.gog_library())?, "games"));
-    push(slim_cache(json_store::read(&paths.nile_library())?, "library"));
-    push(slim_cache(json_store::read(&paths.itch_library())?, "library"));
-    if zoom_enabled {
-        push(slim_cache(json_store::read(&paths.zoom_library())?, "games"));
+    names.extend(store_names(&paths.sideload_library(), None)?);
+    for (file, key) in [
+        (paths.legendary_library(), "library"),
+        (paths.gog_library(), "games"),
+        (paths.nile_library(), "library"),
+        (paths.itch_library(), "library"),
+    ] {
+        names.extend(store_names(&file, Some(key))?);
     }
+    if zoom_enabled {
+        names.extend(store_names(&paths.zoom_library(), Some("games"))?);
+    }
+    names.retain(|app| !hidden.contains(app));
     Ok(names)
 }
 
@@ -1153,6 +1190,8 @@ pub(crate) mod tests_support {
         pub developers: Vec<String>,
         pub genres: Vec<String>,
         pub game_modes: Vec<String>,
+        pub supported_languages: Option<crate::models::SupportedLanguages>,
+        pub custom: Vec<String>,
         pub series: Option<String>,
         pub sort_name: Option<String>,
         pub status: Option<String>,
@@ -1182,6 +1221,7 @@ pub(crate) mod tests_support {
         let has_metadata = !spec.developers.is_empty()
             || !spec.genres.is_empty()
             || !spec.game_modes.is_empty()
+            || spec.supported_languages.is_some()
             || spec.series.is_some()
             || spec.sort_name.is_some();
         let metadata = has_metadata.then(|| {
@@ -1191,6 +1231,7 @@ pub(crate) mod tests_support {
                 developers: spec.developers.clone(),
                 genres: spec.genres.clone(),
                 game_modes: spec.game_modes.clone(),
+                supported_languages: spec.supported_languages,
                 series: spec.series.clone(),
                 sort_name: spec.sort_name.clone(),
                 ..Default::default()
@@ -1228,7 +1269,7 @@ pub(crate) mod tests_support {
             hidden: false,
             statuses: &statuses,
             age_order: &crate::age_rating::board_order(crate::age_rating::AUTO, heronite_i18n::Lang::En),
-            custom: Vec::new(),
+            custom: spec.custom,
         }))
     }
 }

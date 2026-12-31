@@ -37,6 +37,7 @@ fn logo(id: &str) -> Option<Logo> {
         "steam" | ids::STEAM_TAGS => Logo::Icon(Icon::BrandSteam),
         "store" => Logo::Icon(Icon::Storefront),
         ids::WEB_IMAGES => Logo::Icon(Icon::Language),
+        ids::PROTONDB => Logo::Icon(Icon::BrandProtonDb),
         ids::GAMEDB => Logo::LizardByte,
         _ => return None,
     })
@@ -181,12 +182,21 @@ pub(super) fn row_audience(r: &SourceRow) -> String {
     }
 }
 
+pub(crate) fn rom_title_setting_help() -> &'static str {
+    tr!("Keeps custom titles and filenames. For existing games, select ROM titles in Update metadata.")
+}
+
+pub(crate) fn rom_title_help() -> &'static str {
+    tr!("Only scanned ROMs with a reliable match. Custom titles and filenames stay unchanged.")
+}
+
 /// A field a source fills, as its chip says it.
 pub(crate) fn field_name(field: &str) -> &str {
     match field {
         extra_fields::TIME_TO_BEAT => tr!("Time to beat"),
         extra_fields::STEAM_TAGS => tr!("Steam tags"),
         extra_fields::LINUX_RATING => tr!("Linux rating"),
+        extra_fields::SUPPORTED_LANGUAGES => heronite_data::FacetKind::Language.label(),
         other => match details_field_label(other) {
             "" => other,
             label => label,
@@ -258,6 +268,7 @@ pub(crate) fn when_asked(d: &SourceDescriptor) -> Option<String> {
         match d.id.as_str() {
             ids::HOW_LONG_TO_BEAT => tr!("Asks HowLongToBeat about the game you select, then again after a month."),
             ids::STEAM_TAGS => tr!("Asks Steam for the tags of your games now and then."),
+            ids::PROTONDB => tr!("Asks ProtonDB about the game you select, or your whole library when enabled below."),
             _ => return None,
         }
         .into(),

@@ -3,6 +3,7 @@ use gpui_kit::*;
 use heronite_i18n::tr;
 
 use super::DialogEvent;
+use crate::collection::GroupFold;
 use crate::icons::Icon;
 use crate::theme;
 use crate::ui::controls::{caption, card_box, kbd};
@@ -11,10 +12,15 @@ use crate::ui::dialog::{dialog_scrolled, DialogProps};
 struct Line {
     what: SharedString,
     keys: Vec<SharedString>,
+    separator: &'static str,
 }
 
-fn line(what: &'static str, keys: &'static [&'static str]) -> Line {
-    Line { what: what.into(), keys: keys.iter().map(|k| SharedString::from(*k)).collect() }
+fn line(what: &'static str, keys: &[&'static str]) -> Line {
+    Line { what: what.into(), keys: keys.iter().map(|k| SharedString::from(*k)).collect(), separator: "/" }
+}
+
+fn sequence(what: &'static str, keys: &[&'static str]) -> Line {
+    Line { separator: "›", ..line(what, keys) }
 }
 
 fn groups() -> [(&'static str, Vec<Line>); 5] {
@@ -43,8 +49,16 @@ fn groups() -> [(&'static str, Vec<Line>); 5] {
             tr!("Collection"),
             vec![
                 line(tr!("Search"), &["/", "Ctrl F"]),
+                sequence(tr!("Switch view"), &["Ctrl L", "← →", "Enter"]),
+                sequence(tr!("List columns"), &["Ctrl L", "Tab", "Enter"]),
                 line(tr!("Start a search by typing"), &["A–Z"]),
+                line(tr!("Select a list column"), &["Ctrl ← →"]),
+                line(tr!("Sort by the selected column"), &["Ctrl Enter"]),
+                line(tr!("Resize the selected column"), &["Ctrl Shift ← →"]),
+                line(tr!("Reset column width"), &["Ctrl Backspace"]),
                 line(tr!("Move between games"), &["↑ ↓ ← →", "Home", "End", "PgUp", "PgDn"]),
+                line(GroupFold::CollapseAll.name(), &[GroupFold::CollapseAll.shortcut()]),
+                line(GroupFold::ExpandAll.name(), &[GroupFold::ExpandAll.shortcut()]),
                 line(tr!("Play or install the game"), &["Enter"]),
                 line(tr!("Select or unselect the game"), &["Space"]),
                 line(tr!("Select every game up to here"), &["Shift ↑ ↓ ← →"]),
@@ -105,7 +119,7 @@ fn group(title: &'static str, lines: Vec<Line>) -> Div {
         let mut keys = div().flex().flex_none().flex_wrap().justify_end().items_center().gap(px(5.)).max_w(px(190.));
         for (j, k) in l.keys.into_iter().enumerate() {
             if j > 0 {
-                keys = keys.child(div().text_size(px(11.)).text_color(theme::text_dim()).child("/"));
+                keys = keys.child(div().text_size(px(11.)).text_color(theme::text_dim()).child(l.separator));
             }
             keys = keys.child(kbd(k));
         }
@@ -142,7 +156,11 @@ impl Render for ShortcutsDialog {
             .child(group(field.0, field.1))
             .child(group(settings.0, settings.1))
             .when(!self.ext.is_empty(), |d| {
-                let lines = self.ext.iter().map(|(what, key)| Line { what: what.clone().into(), keys: vec![key.clone().into()] }).collect();
+                let lines = self
+                    .ext
+                    .iter()
+                    .map(|(what, key)| Line { what: what.clone().into(), keys: vec![key.clone().into()], separator: "/" })
+                    .collect();
                 d.child(group(tr!("Extensions"), lines))
             });
         let body = div().flex().items_start().gap(px(18.)).child(left).child(right);
@@ -212,7 +230,7 @@ mod tests {
                 }
             }
         }
-        for key in ["ctrl+k", "ctrl+n", "ctrl+1", "ctrl+6", "ctrl+0", "ctrl+f", "ctrl+a", "ctrl+z"] {
+        for key in ["ctrl+k", "ctrl+l", "ctrl+n", "ctrl+1", "ctrl+6", "ctrl+0", "ctrl+f", "ctrl+a", "ctrl+z"] {
             assert!(seen.iter().any(|s| s == key), "{key} was not read from the dialog");
         }
     }

@@ -534,8 +534,8 @@ when = "data.ready"       # optional
   as `ctrl+alt+shift+<key>` (`shift+ctrl+e` is `ctrl+shift+e`). It holds
   `ctrl` or `alt`: a key alone, or with `shift` only, types into the search
   field.
-- Heronite's own shortcuts never run an extension's command: those the
-  `?` dialog lists (`ctrl+k`, `ctrl+n`, `ctrl+0` to `ctrl+6`, `ctrl+f`,
+- Heronite reserves its own shortcuts for the app. These include the ones
+  in the `?` dialog (`ctrl+k`, `ctrl+l`, `ctrl+n`, `ctrl+0` to `ctrl+6`, `ctrl+f`,
   `ctrl+a`, `ctrl+z`), the text-editing ones (`ctrl+c`, `ctrl+v`, `ctrl+x`,
   `ctrl+y`, `ctrl+shift+z`) and `alt+f4`. `heronite-rs ext check` refuses a
   manifest that names one, with the error naming the shortcut. Heronite's
@@ -1021,6 +1021,7 @@ A few of them in more detail:
 | `files.space` | `{ handle }` | `{ free, total }`: bytes of the disk the picked folder or file is on (`free`: what the user may still write) |
 | `games.addLocal` | `{ title, exePath, workDir?, args?, platform?, coverPath?, handleId }` | `{ key }`. `exePath` and `workDir` are relative to the handle and must exist inside it; `workDir` must be a folder |
 | `games.findByPath` | `{ handle, rel? }` (needs `read = ["games"]`) | the keys of the games whose executable or install folder is that path or inside it; hidden games only with `read = ["hidden"]` |
+| `games.achievements` (or `library.achievements`) | `{ key, source? }` with `read = ["games"]` | `[{ id, name, unlocked, unlockedAt, source, progress? }]` from the last saved list. See [Reading achievement lists](#reading-achievement-lists). |
 | `games.setAchievements` (or `library.setAchievements`) | `{ key, achievements, label? }`, or `{ games: [{ key, achievements }], label? }` for up to 200 games (needs `write = ["achievements"]`, no user action) | `{ total, unlocked }`, or `{ games: [{ key, total, unlocked }] }`. See [Achievements a game has no source for](#achievements-a-game-has-no-source-for) |
 | `games.updateAchievements` (or `library.updateAchievements`) | `{ key, achievements: [{ id, unlocked?, unlockedAt?, progress? }] }`, up to 200 (needs `write = ["unlocks"]`, no user action) | `{ unlocked, announced }`. See [A live source of achievements](#a-live-source-of-achievements) |
 | `games.addSessions` (or `library.addSessions`) | `{ games: [{ key, sessions?, playtimeMins?, lastPlayed?, added? }], label? }` for up to 200 games (needs `write = ["playtime"]`, no user action) | `{ games: [{ key, added, skipped, playtimeMins }] }`. See [A game's play history](#a-games-play-history) |
@@ -1329,9 +1330,9 @@ extension is turned off, stopped or removed while its question is open, the
 dialog closes, and the call fails as every pending call of a stopped
 extension does. The time the user takes
 to answer is not counted in the handler's limits (see [Limits](#limits)).
-In console mode the question is a console dialog: the controller (or Enter
-and Esc) answers it, and `ui.prompt`'s text is typed on the on-screen
-keyboard.
+In console mode, the user can answer with the controller or with Enter and
+Esc. In `ui.prompt`, the on-screen keys and a physical keyboard both edit
+the same text.
 
 `ui.notify` may give the toast one button: `{ message, title?, tone?,
 action: { label, command, args? } }`. A click runs `command` as its palette
@@ -1415,7 +1416,7 @@ text or list.
 | --- | --- |
 | `title` | a text: the name shown |
 | `sortName` | a text: the name the A–Z order uses |
-| `description` | a text, line breaks allowed. It shows with the formatting of the Details tab: `**bold**`, `*italic*`, `<u>underline</u>`, `~~strikethrough~~`, `# heading` and `- list` |
+| `description` | a text, line breaks allowed. It shows with the formatting of the Details tab: `**bold**`, `*italic*`, `<u>underline</u>`, `~~strikethrough~~`, `# heading` and `- list`. A description from a [metadata source](metadata.md) can also be a text-only HTML fragment. Preserve its markup when writing it back. |
 | `releaseDate` | a text (`"2023-11-04"`) |
 | `series` | a text |
 | `developers`, `publishers`, `genres`, `themes`, `gameModes`, `platforms`, `features` | a list of names |
@@ -1431,6 +1432,34 @@ written. A value of the wrong shape fails it the same way, saying which
 field and why (`metadata.ageRatings: PEGI has no rating "13" (it has 3, 7,
 12, 16, 18)`). Each call is one entry of the extension's undo history,
 which puts back what each field held before.
+
+### Reading achievement lists
+
+`games.achievements({ key })` returns the game's default list. Pass
+`source: "local"` to inspect game files or
+`source: "imported"` for an extension's list even when a store takes
+precedence. Other selectors are `"steam"`, `"gog"`, `"epic"`,
+`"retroachievements"`, `"rpcs3"`, `"shadps4"` and `"xenia"`.
+`"primary"` is the default. Each record names its actual source.
+
+The call reads Heronite's saved copy. It does not trigger a scan, contact a
+store or give the extension access to paths, save files or account settings.
+An absent or disabled source and a hidden game the extension cannot read
+return an empty array. Unknown selectors cause an error.
+
+`progress`, when present, is `[current, maximum]` as in
+`games.setAchievements`. A locked secret has an empty name and no progress.
+`unlockedAt` is an RFC 3339 timestamp or `null` when unknown.
+
+With `read = ["games"]`, an extension can compare two lists for a game
+without requesting permission to read local paths.
+
+```js
+const local = await ctx.call("games.achievements", { key, source: "local" })
+const imported = await ctx.call("games.achievements", { key, source: "imported" })
+const count = list => list.filter(a => a.unlocked).length
+return { local: count(local), imported: count(imported) }
+```
 
 ### Achievements a game has no source for
 
@@ -1480,14 +1509,13 @@ list of games) and changes nothing; so does a game the extension may not
 see. There are no pictures yet: an imported achievement is drawn with
 Heronite's own badge.
 
-**What wins.** The achievements stay apart from what Heronite reads, as one
-more source of the game, "Imported", named with the extension. They never
-change, merge into or hide what the game's own sources give: a game with
-achievements at its store, RetroAchievements, its files or its emulator
-shows those, exactly as before, and the imported ones only show where none
-of them has any. They are never sent to a store or any site, and no refresh
-reads them again. `games.achievements` answers what the game shows, so the
-imported achievements for such a game. One extension's achievements per
+**Which list is shown.** Heronite keeps an extension's list separately,
+under **Imported**, with the name of the extension. The Collection,
+notifications and the default `games.achievements` call use the game's own
+achievements when available. Otherwise the imported list is the default.
+The achievements dialog can show either list in its own tab. Heronite
+never sends imported achievements to a store and a refresh leaves them
+alone. One extension's achievements per
 game: when another extension already imported a game's achievements, the
 call is refused ("… already has achievements imported by <name>") and
 nothing of it is written, so two extensions never overwrite each other; an
@@ -2257,7 +2285,9 @@ accepted by older releases, where it does nothing.
 ## Surfaces (HUI)
 
 Use [responsive HUI layouts](hui-layout.md) to wrap a row of controls,
-constrain page width or collapse a group of fields.
+constrain page width or collapse a group of fields. A `card` or `layout`
+can show [art behind its contents](hui-layout.md#background-images)
+with `backgroundImage`.
 
 A surface is drawn by Heronite from a JSON frame the script returns; the
 script never touches pixels. `onSurface` answers
@@ -2302,12 +2332,16 @@ export function onSurface({ surface, phase, state, msg }, ctx) {
   id>"/>`, in its `focus.xml` or `drawer.xml` (see
   [Using what extensions add](themes.md#using-what-extensions-add)).
 - **Nodes**: `layout`, `disclosure`, `stack`, `row`, `section`, `card`, `tabs`, `divider`, `spacer`,
-  `text`, `rich` (markdown), `image` (`ext-asset:`, `game-art:<key>`,
-  `https://`), `video` (`ext-asset:` or `handle:<picked file>`, `onEnd`),
+  `text`, `rich` (markdown), `image` (`ext-asset:`, `game-art:<key>`, `game-hero:<key>`,
+  public `https://`), `video` (`ext-asset:` or `handle:<picked file>`, `onEnd`),
   `icon`, `badge`, `kv`, `stat`, `banner`, `empty`, `progress`, `list`,
   `table`, `chart`, `diff`, `gameGrid`, `externalGrid`, `textInput`, `search`,
   `number`, `switch`, `select`, `segmented`, `checkbox`, `folderPicker`,
   `filePicker`, `button` (`confirm` asks first), `link`.
+- **Remote pictures** in `image`, `externalGrid` and `backgroundImage`
+  use direct HTTPS connections to public addresses. The image loader
+  bypasses proxies and checks each redirect. Package artwork you need
+  offline under `assets/`.
 - **Messages**: a button sends `{ action, values }` (the text fields'
   values); an input with `onChange` sends `{ action, name, value }`.
 - **Effects**: `close`, `toast`, `navigate`, `openSurface`, `schedule`
@@ -2624,6 +2658,9 @@ or show "loading" and continue with a `schedule` effect.
 | HUI text | 4,000 characters (`rich` markdown 32,768); titles and most labels 120; button labels, `badge` text and `stat` values 64 (a list item's badge 40); a toast 500; no control or invisible characters (zero-width spaces, direction marks): a frame with one is refused whole |
 | Text in one host call or answer (so a file `files.saveAs` writes, as `text` or base64 `bytes`) | 8 MB |
 
+Running out of memory ends the call, even after an `await`. A script
+cannot catch this error with `try`/`catch`.
+
 Work that runs while no call is waiting for it (a timer set when the
 module loads, a loop left running after its call returned or timed out)
 may make 100 host calls and take 2 s of work in each 10 s; past that, or
@@ -2667,6 +2704,9 @@ copy). What it keeps (settings, storage, grants) is in
 saved stay in the system's keyring.
 
 ## Sharing it
+
+[Publish compatible releases](catalog-releases.md) to keep earlier versions
+installable when a new release needs a newer Heronite.
 
 ```sh
 heronite-rs ext pack my-extension dist                      # dist/my-extension-1.0.0.heronite-ext

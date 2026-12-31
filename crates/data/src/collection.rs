@@ -8,7 +8,8 @@ use crate::age_rating::AgeFilter;
 use crate::library::CollectionGame;
 use crate::models::{CollectionGameMetadata, CompletionStatus, GameInfo};
 use crate::organize::{compare_keyed, Keyed, Organize};
-use crate::status::{resolve_status_id, status_color, status_label, UNKNOWN_GROUP_ID};
+use crate::protondb::ProtonDbTier;
+use crate::status::{resolve_status_id, status_color_of, status_label, UNKNOWN_GROUP_ID};
 use crate::text::{facet_key, locale_cmp, split_names, unique_names};
 
 pub type Game = Arc<CollectionGame>;
@@ -65,13 +66,15 @@ pub enum SortMode {
     Rating,
     #[serde(rename = "criticScore")]
     CriticScore,
+    #[serde(rename = "protonDb")]
+    ProtonDb,
     /// The latest of the last play and the day the game was added.
     #[serde(rename = "recentActivity")]
     RecentActivity,
 }
 
 impl SortMode {
-    pub const ALL: [SortMode; 10] = [
+    pub const ALL: [SortMode; 11] = [
         SortMode::Title,
         SortMode::LastPlayed,
         SortMode::RecentActivity,
@@ -82,6 +85,7 @@ impl SortMode {
         SortMode::ReleaseDate,
         SortMode::Rating,
         SortMode::CriticScore,
+        SortMode::ProtonDb,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +99,7 @@ impl SortMode {
             Self::ReleaseDate => "releaseDate",
             Self::Rating => "rating",
             Self::CriticScore => "criticScore",
+            Self::ProtonDb => "protonDb",
             Self::RecentActivity => "recentActivity",
         }
     }
@@ -120,10 +125,11 @@ pub enum FacetKind {
     Tag,
     /// The user's own fields, as `<field id>:<value>` ([`crate::custom_fields::filter_value`]).
     Custom,
+    Language,
 }
 
 /// How many kinds there are.
-pub(crate) const FACET_COUNT: usize = 11;
+pub(crate) const FACET_COUNT: usize = 12;
 
 /// `FACET_KINDS`, in the order the filter menu lists them.
 pub const FACET_KINDS: [FacetKind; FACET_COUNT] = [
@@ -137,6 +143,7 @@ pub const FACET_KINDS: [FacetKind; FACET_COUNT] = [
     FacetKind::GameMode,
     FacetKind::Tag,
     FacetKind::Platform,
+    FacetKind::Language,
     FacetKind::Custom,
 ];
 
@@ -158,11 +165,30 @@ impl FacetKind {
             Self::GameMode => "gameMode",
             Self::Tag => "tag",
             Self::Custom => "custom",
+            Self::Language => "language",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         FACET_KINDS.into_iter().find(|k| k.as_str() == value)
+    }
+
+    /// The shared filter and smart-category field label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Series => tr!("Series"),
+            Self::Developer => tr!("Developer"),
+            Self::Publisher => tr!("Publisher"),
+            Self::Genre => tr!("Genre"),
+            Self::Platform => tr!("Platform"),
+            Self::Store => tr!("Store"),
+            Self::Theme => tr!("Theme"),
+            Self::Feature => tr!("Feature"),
+            Self::GameMode => tr!("Game mode"),
+            Self::Tag => tr!("Steam tag"),
+            Self::Custom => tr!("Custom field"),
+            Self::Language => tr!("Supported language"),
+        }
     }
 }
 
@@ -183,6 +209,7 @@ pub struct FacetFilters {
     pub game_mode: Vec<String>,
     pub tag: Vec<String>,
     pub custom: Vec<String>,
+    pub language: Vec<String>,
 }
 
 impl FacetFilters {
@@ -199,6 +226,7 @@ impl FacetFilters {
             FacetKind::GameMode => &self.game_mode,
             FacetKind::Tag => &self.tag,
             FacetKind::Custom => &self.custom,
+            FacetKind::Language => &self.language,
         }
     }
 
@@ -215,6 +243,7 @@ impl FacetFilters {
             FacetKind::GameMode => &mut self.game_mode,
             FacetKind::Tag => &mut self.tag,
             FacetKind::Custom => &mut self.custom,
+            FacetKind::Language => &mut self.language,
         }
     }
 
@@ -309,6 +338,15 @@ pub fn matches_name(selected: &[String], value: Option<&str>) -> bool {
     value.is_some_and(|v| contains_name(selected, v))
 }
 
+/// Only the explicit "unrated" selection matches a missing tier when filtering.
+pub fn matches_protondb(selected: &[String], tier: Option<ProtonDbTier>) -> bool {
+    selected.is_empty()
+        || selected.iter().any(|s| match tier {
+            Some(t) => ProtonDbTier::parse(s) == Some(t),
+            None => s.trim().eq_ignore_ascii_case("unrated"),
+        })
+}
+
 /// One facet value of a game with its normalised key, interned across games
 /// so repeated tags, genres and stores share a single allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +427,40 @@ impl std::ops::Index<usize> for GameFacets {
     }
 }
 
+/// The saved filter value for missing or unrecognised language information.
+pub const UNKNOWN_LANGUAGE: &str = "unknown";
+
+/// A language filter stores the stable Steam language ID, never its display
+/// name. The label can thus change without breaking saved filters.
+pub fn language_facet_label(id: &str) -> &str {
+    if id == UNKNOWN_LANGUAGE {
+        tr!("Language support incomplete or unknown")
+    } else {
+        crate::models::supported_language_label(id, heronite_i18n::current().code()).unwrap_or(id)
+    }
+}
+
+fn language_facets(metadata: Option<&CollectionGameMetadata>, interner: &mut FacetInterner) -> Vec<FacetItem> {
+    let Some(languages) = metadata.and_then(|m| m.supported_languages.as_ref()) else {
+        return vec![interner.get(UNKNOWN_LANGUAGE)];
+    };
+    // Provider data is normally deduplicated, but old or edited files may not be.
+    let mut seen = HashSet::new();
+    let mut incomplete = languages.incomplete;
+    let mut items = Vec::new();
+    for language in &languages.known {
+        if crate::models::supported_language_name(&language.id).is_none() {
+            incomplete = true;
+        } else if seen.insert(language.id.as_str()) {
+            items.push(interner.get(&language.id));
+        }
+    }
+    if incomplete || items.is_empty() {
+        items.push(interner.get(UNKNOWN_LANGUAGE));
+    }
+    items
+}
+
 /// `gameFacets`: the Collection metadata wins, the store's own info fills the
 /// gaps (developer, genres).
 pub fn game_facets(game: &GameInfo, metadata: Option<&CollectionGameMetadata>) -> GameFacets {
@@ -439,6 +511,7 @@ pub(crate) fn game_facet_lists(
         Vec::new(),
         // Filled from `custom_fields` at load.
         Vec::new(),
+        language_facets(metadata, interner),
     ]
 }
 
@@ -473,6 +546,7 @@ pub(crate) fn store_facet_interned(
         ("bottles", _) => "Bottles",
         ("faugus", _) => "Faugus",
         ("playnite", _) => "Playnite",
+        ("galaxy", _) => "GOG Galaxy",
         ("battlenet", _) => "Battle.net",
         ("ea", _) => "EA app",
         ("ubisoft", _) => "Ubisoft Connect",
@@ -524,6 +598,7 @@ pub struct FacetOptions {
     pub game_mode: Vec<FacetOption>,
     pub tag: Vec<FacetOption>,
     pub custom: Vec<FacetOption>,
+    pub language: Vec<FacetOption>,
 }
 
 impl FacetOptions {
@@ -540,6 +615,7 @@ impl FacetOptions {
             FacetKind::GameMode => &self.game_mode,
             FacetKind::Tag => &self.tag,
             FacetKind::Custom => &self.custom,
+            FacetKind::Language => &self.language,
         }
     }
 }
@@ -557,24 +633,29 @@ pub fn collect_facet_options(games: &[Game]) -> FacetOptions {
             }
         }
     }
-    let finish = |bucket: &HashMap<&str, (usize, &str)>| -> Vec<FacetOption> {
+    let finish = |kind: FacetKind| -> Vec<FacetOption> {
         let mut out: Vec<FacetOption> =
-            bucket.values().map(|(count, value)| FacetOption { value: (*value).to_owned(), count: *count }).collect();
-        out.sort_by(|a, b| locale_cmp(&a.value, &b.value));
+            buckets[kind.index()].values().map(|(count, value)| FacetOption { value: (*value).to_owned(), count: *count }).collect();
+        if kind == FacetKind::Language {
+            out.sort_by(|a, b| locale_cmp(language_facet_label(&a.value), language_facet_label(&b.value)));
+        } else {
+            out.sort_by(|a, b| locale_cmp(&a.value, &b.value));
+        }
         out
     };
     FacetOptions {
-        series: finish(&buckets[0]),
-        developer: finish(&buckets[1]),
-        publisher: finish(&buckets[2]),
-        genre: finish(&buckets[3]),
-        platform: finish(&buckets[4]),
-        store: finish(&buckets[5]),
-        theme: finish(&buckets[6]),
-        feature: finish(&buckets[7]),
-        game_mode: finish(&buckets[8]),
-        tag: finish(&buckets[9]),
-        custom: finish(&buckets[10]),
+        series: finish(FacetKind::Series),
+        developer: finish(FacetKind::Developer),
+        publisher: finish(FacetKind::Publisher),
+        genre: finish(FacetKind::Genre),
+        platform: finish(FacetKind::Platform),
+        store: finish(FacetKind::Store),
+        theme: finish(FacetKind::Theme),
+        feature: finish(FacetKind::Feature),
+        game_mode: finish(FacetKind::GameMode),
+        tag: finish(FacetKind::Tag),
+        custom: finish(FacetKind::Custom),
+        language: finish(FacetKind::Language),
     }
 }
 
@@ -640,6 +721,7 @@ pub struct ViewQuery {
     pub age: AgeFilter,
     pub systems: Vec<String>,
     pub emulators: Vec<String>,
+    pub protondb: Vec<String>,
 }
 
 /// Whether the game plays without a connection: the library's
@@ -678,24 +760,23 @@ pub fn filter_games_where(games: &[Game], query: &ViewQuery, keep: &dyn Fn(&Coll
 }
 
 pub fn filter_games_organized(games: &[Game], query: &ViewQuery, keep: &dyn Fn(&CollectionGame) -> bool, organize: &Organize) -> Vec<Game> {
-    filter_games_in_order(games, query, keep, organize, None)
+    filter_games_in_order::<usize>(games, query, keep, organize, None)
 }
 
-/// A sort order from outside the library's own (an extension's), as
-/// [`filter_games_in_order`] takes it: each game's rank, lower first, read
+/// A column's sort key or an extension's rank, lower first, read
 /// once per game listed; a game without one goes last in both directions,
 /// and equal ranks go by title.
-pub struct RankedOrder<'a> {
-    pub rank: &'a dyn Fn(&CollectionGame) -> Option<usize>,
+pub struct RankedOrder<'a, K = usize> {
+    pub rank: &'a dyn Fn(&CollectionGame) -> Option<K>,
     pub descending: bool,
 }
 
-impl RankedOrder<'_> {
-    fn compare(&self, a: (Option<usize>, &CollectionGame), b: (Option<usize>, &CollectionGame)) -> std::cmp::Ordering {
+impl<K: Ord> RankedOrder<'_, K> {
+    fn compare(&self, a: (&Option<K>, &CollectionGame), b: (&Option<K>, &CollectionGame)) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         let by_rank = match (a.0, b.0) {
-            (Some(x), Some(y)) if self.descending => y.cmp(&x),
-            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(x), Some(y)) if self.descending => y.cmp(x),
+            (Some(x), Some(y)) => x.cmp(y),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => Ordering::Equal,
@@ -706,12 +787,12 @@ impl RankedOrder<'_> {
 
 /// [`filter_games_organized`] with `order` in the place of the query's sort
 /// when it is given. While searching, the best matches still come first.
-pub fn filter_games_in_order(
+pub fn filter_games_in_order<K: Ord>(
     games: &[Game],
     query: &ViewQuery,
     keep: &dyn Fn(&CollectionGame) -> bool,
     organize: &Organize,
-    order: Option<&RankedOrder<'_>>,
+    order: Option<&RankedOrder<'_, K>>,
 ) -> Vec<Game> {
     let folded = crate::fuzzy::fold(query.search.trim());
     let tokens = crate::fuzzy::tokens(&folded);
@@ -726,6 +807,7 @@ pub fn filter_games_in_order(
                 && matches_facets(g, &query.facets)
                 && matches_name(&query.systems, extras.and_then(|e| e.systems.get(&g.key)).map(String::as_str))
                 && matches_name(&query.emulators, extras.and_then(|e| e.emulators.get(&g.key)).map(String::as_str))
+                && matches_protondb(&query.protondb, organize.protondb(g))
                 && keep(g)
         })
         .filter_map(|g| {
@@ -735,8 +817,8 @@ pub fn filter_games_in_order(
     // What each game sorts by is read once, not per comparison.
     match order {
         Some(order) => {
-            let mut out: Vec<(i32, Option<usize>, &Game)> = kept.map(|(s, g)| (s, (order.rank)(g), g)).collect();
-            out.sort_by(|(sa, ra, a), (sb, rb, b)| sb.cmp(sa).then_with(|| order.compare((*ra, a), (*rb, b))));
+            let mut out: Vec<(i32, Option<K>, &Game)> = kept.map(|(s, g)| (s, (order.rank)(g), g)).collect();
+            out.sort_by(|(sa, ra, a), (sb, rb, b)| sb.cmp(sa).then_with(|| order.compare((ra, a), (rb, b))));
             out.into_iter().map(|(_, _, g)| g.clone()).collect()
         }
         None => {
@@ -755,7 +837,7 @@ pub struct StatusGroup {
     pub name: String,
     /// Status slug; `None` for "Other" (it has no color dot).
     pub slug: Option<String>,
-    pub color: Option<&'static str>,
+    pub color: Option<String>,
     pub games: Vec<Game>,
 }
 
@@ -793,7 +875,7 @@ pub fn group_by_status(filtered: &[Game], statuses: &[CompletionStatus]) -> Vec<
             id: status.id.clone(),
             name: status_label(&status.name).to_string(),
             slug: Some(status.slug.clone()),
-            color: status_color(&status.slug),
+            color: status_color_of(status),
             games: std::mem::take(&mut buckets[i]),
         });
     }
@@ -921,6 +1003,35 @@ mod tests {
     }
 
     #[test]
+    fn protondb_filters_by_any_selected_tier_and_sorts_unrated_last_both_ways() {
+        use crate::organize::GameExtras;
+        use crate::protondb::ProtonDbRatings;
+
+        let games = ["1", "2", "3", "4"].map(|id| game(id, id, |s| s.steam_launch = Some(id.into())));
+        let extras = GameExtras {
+            protondb: ProtonDbRatings::from_map([(2, ProtonDbTier::Borked), (3, ProtonDbTier::Native), (4, ProtonDbTier::Gold)].into()),
+            ..Default::default()
+        };
+        let organize = Organize { extras: Some(&extras), ..Default::default() };
+        let run = |descending, selected: &[&str]| {
+            let query = ViewQuery {
+                sort: SortMode::ProtonDb,
+                descending,
+                protondb: selected.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            filter_games_organized(&games, &query, &|_| true, &organize).iter().map(|g| g.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(false, &[]), ["3", "4", "2", "1"]);
+        assert_eq!(run(true, &[]), ["2", "4", "3", "1"]);
+        assert_eq!(run(false, &[" GOLD ", "native"]), ["3", "4"]);
+        assert_eq!(run(false, &["borked", "Unrated"]), ["2", "1"]);
+        assert_eq!(run(false, &["unrated"]), ["1"]);
+        assert!(run(false, &["unknown"]).is_empty());
+        assert_eq!(serde_json::to_value(SortMode::ProtonDb).unwrap(), "protonDb");
+    }
+
+    #[test]
     fn a_ranked_order_puts_the_games_without_a_rank_last_both_ways_and_ties_by_title() {
         let games = vec![g("a", "Zelda", |_| {}), g("b", "alpha", |_| {}), g("c", "Beta", |_| {}), g("d", "Delta", |_| {})];
         let rank = |game: &CollectionGame| match game.app_name.as_str() {
@@ -937,6 +1048,68 @@ mod tests {
         assert_eq!(listed(false, ""), ["b", "c", "a", "d"]);
         assert_eq!(listed(true, ""), ["c", "a", "b", "d"], "turned around, ties still by title, the one without last");
         assert_eq!(listed(false, "delta"), ["d"], "the search still filters");
+    }
+
+    #[test]
+    fn itch_collection_names_are_not_mislabeled_as_steam_tags() {
+        let info = GameInfo {
+            runner: "itch".into(),
+            app_name: "1".into(),
+            extra: Some(serde_json::json!({"itchCollections": ["Backlog", "Favourites", "backlog"]})),
+            ..Default::default()
+        };
+        let facets = game_facets(&info, None);
+        assert!(facets[FacetKind::Tag.index()].is_empty());
+        let details = crate::focus::Details::compute(&info, None, None, None, None);
+        assert_eq!(details.itch_collections, ["Backlog", "Favourites"]);
+    }
+
+    #[test]
+    fn language_choices_are_stable_distinct_and_combine_with_other_facets() {
+        use crate::models::{SupportedLanguage, SupportedLanguages};
+
+        let language = |id: &str, full_audio| SupportedLanguage { id: id.to_owned(), full_audio };
+        let list = |known, incomplete| Some(SupportedLanguages { known, incomplete });
+        let games = vec![
+            g("a", "A", |s| {
+                s.supported_languages =
+                    list(vec![language("japanese", false), language("japanese", true), language("schinese", false)], false);
+                s.custom = vec!["mode:favourite".into()];
+                s.genres = vec!["Puzzle".into()];
+            }),
+            g("b", "B", |s| {
+                s.supported_languages = list(vec![language("tchinese", true), language("japanese", true)], true);
+                s.genres = vec!["RPG".into()];
+            }),
+            g("c", "C", |_| {}),
+            g("d", "D", |s| {
+                s.genres = vec!["Puzzle".into()];
+                s.supported_languages = list(vec![language("english", false)], false);
+            }),
+            g("e", "E", |s| s.supported_languages = list(vec![language("bad-id", false)], false)),
+            g("f", "F", |s| s.supported_languages = list(vec![language("english", false), language("bad-id", false)], false)),
+            g("g", "G", |s| s.supported_languages = list(vec![], true)),
+        ];
+        let run = |facets| {
+            let query = ViewQuery { facets, ..Default::default() };
+            filter_games(&games, &query).iter().map(|g| g.app_name.clone()).collect::<Vec<_>>()
+        };
+        let language = |id| FacetFilters::default().toggled(FacetKind::Language, id);
+        assert_eq!(run(FacetFilters::default()), ["a", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(run(language("japanese")), ["a", "b"]);
+        assert_eq!(run(language("schinese")), ["a"]);
+        assert_eq!(run(language("tchinese")), ["b"]);
+        assert_eq!(run(language("english")), ["d", "f"]);
+        assert_eq!(run(language(UNKNOWN_LANGUAGE)), ["b", "c", "e", "f", "g"]);
+        assert_eq!(run(language("japanese").toggled(FacetKind::Language, UNKNOWN_LANGUAGE)), ["a", "b", "c", "e", "f", "g"]);
+        assert_eq!(run(language("schinese").toggled(FacetKind::Language, "tchinese")), ["a", "b"]);
+        assert_eq!(run(language("japanese").toggled(FacetKind::Genre, "Puzzle").toggled(FacetKind::Custom, "mode:favourite")), ["a"]);
+        let options = collect_facet_options(&games);
+        assert_eq!(options.language.iter().find(|o| o.value == "japanese").unwrap().count, 2);
+        assert_eq!(options.language.iter().find(|o| o.value == UNKNOWN_LANGUAGE).unwrap().count, 5);
+        assert_eq!(options.custom, vec![FacetOption { value: "mode:favourite".into(), count: 1 }]);
+        assert_ne!(language_facet_label("schinese"), language_facet_label("tchinese"));
+        assert_ne!(language_facet_label("japanese"), "japanese");
     }
 
     #[test]
@@ -1074,5 +1247,18 @@ mod tests {
         assert_eq!(packed[FacetKind::Store.index()][0].value.as_ref(), "Steam");
         assert_eq!(packed[FacetKind::Genre.index()].len(), 2);
         assert_eq!(packed[FacetKind::Tag.index()].len(), 1);
+    }
+
+    #[test]
+    fn group_by_status_uses_custom_status_color_when_set() {
+        let mut statuses = crate::status::default_statuses();
+        let playing = statuses.iter_mut().find(|s| s.id == "playing").unwrap();
+        playing.color = Some("#FF55AA".into());
+        let games = vec![g("a", "Alpha", |s| s.status = Some("playing".into())), g("b", "Beta", |s| s.status = Some("beaten".into()))];
+        let groups = group_by_status(&games, &statuses);
+        let playing_g = groups.iter().find(|gr| gr.id == "playing").unwrap();
+        let beaten_g = groups.iter().find(|gr| gr.id == "beaten").unwrap();
+        assert_eq!(playing_g.color.as_deref(), Some("#ff55aa"));
+        assert_eq!(beaten_g.color.as_deref(), Some("#f4d35e"));
     }
 }

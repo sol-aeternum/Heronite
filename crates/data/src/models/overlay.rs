@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Extra;
+use super::{Extra, SupportedLanguages};
 use crate::age_rating::AgeRating;
 use crate::num::JsNum;
 
@@ -125,18 +125,57 @@ pub struct StatusesFile {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawCompletionStatus")]
 pub struct CompletionStatus {
     pub id: String,
     pub name: String,
     pub slug: String,
     pub sort_order: JsNum,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playnite_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playnite_ids: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCompletionStatus {
+    id: String,
+    name: String,
+    slug: String,
+    sort_order: JsNum,
+    #[serde(default, deserialize_with = "super::lenient::opt_string_strict")]
+    color: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient::opt_string_strict")]
+    colour: Option<String>,
+    #[serde(default)]
+    playnite_id: Option<String>,
+    #[serde(default)]
+    playnite_ids: Option<Vec<String>>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+impl From<RawCompletionStatus> for CompletionStatus {
+    fn from(raw: RawCompletionStatus) -> Self {
+        // Prefer a valid `color`, falling back to `colour` so both spellings work without duplicate-field errors.
+        let valid = |s: &Option<String>| s.as_deref().and_then(|c| crate::status::normalize_status_color(Some(c)));
+        let color = valid(&raw.color).or_else(|| valid(&raw.colour)).or(raw.color).or(raw.colour);
+        Self {
+            id: raw.id,
+            name: raw.name,
+            slug: raw.slug,
+            sort_order: raw.sort_order,
+            color,
+            playnite_id: raw.playnite_id,
+            playnite_ids: raw.playnite_ids,
+            extra: raw.extra,
+        }
+    }
 }
 
 // local_library/metadata.json
@@ -169,6 +208,9 @@ pub struct CollectionGameMetadata {
     pub sort_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Only set for a validated descriptionHtml from a metadata extension.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub description_is_html: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_date: Option<String>,
     #[serde(default)]
@@ -191,6 +233,9 @@ pub struct CollectionGameMetadata {
     pub critic_score: Option<JsNum>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub age_ratings: Vec<AgeRating>,
+    /// Steam's reported game languages. A missing list is unknown; a partial list records its known members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_languages: Option<SupportedLanguages>,
     #[serde(default)]
     pub websites: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +258,35 @@ pub struct CollectionGameMetadata {
     pub fetch_error: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl CollectionGameMetadata {
+    pub fn extension_html(&self) -> Option<&str> {
+        // An older app can keep the unknown flag when replacing the description.
+        if !self.description_is_html || self.field_sources.get("description").is_some_and(|s| s == "manual") {
+            return None;
+        }
+        self.description.as_deref().filter(|s| s.starts_with("<div>") && s.ends_with("</div>"))
+    }
+
+    /// Seed both the editable value and its initial snapshot with the same text.
+    pub fn editable_description(&self) -> Option<String> {
+        use crate::rich_text;
+        let Some(html) = self.extension_html() else { return self.description.clone() };
+        let blocks = rich_text::html::parse_text(html);
+        let text = rich_text::to_text(&blocks);
+        // Keep the original if conversion could turn escaped text into active
+        // HTML (in particular an image) or lose formatting on the first edit.
+        let equivalent = match rich_text::parse(&text) {
+            Some(parsed) => parsed == blocks,
+            None => blocks.iter().all(|b| matches!(b, rich_text::Block::Para(spans) if spans.iter().all(|s| s.is_plain()))),
+        };
+        if equivalent && !rich_text::is_html(&text) && !rich_text::plain(&blocks).contains('<') {
+            Some(text)
+        } else {
+            Some(html.to_owned())
+        }
+    }
 }
 
 // local_library/art.json

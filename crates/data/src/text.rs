@@ -2,36 +2,49 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::{Collator, CollatorBorrowed};
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
+use icu_collator::CollatorBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 
-thread_local! {
-    // `CollatorBorrowed` is neither `Send` nor `Sync`, so one per thread.
-    static COLLATOR: CollatorBorrowed<'static> =
-        Collator::try_new(Default::default(), CollatorOptions::default())
-            .expect("compiled collation data");
-    static COLLATOR_BASE: CollatorBorrowed<'static> = {
-        let mut options = CollatorOptions::default();
-        options.strength = Some(Strength::Primary);
-        Collator::try_new(Default::default(), options).expect("compiled collation data")
-    };
+// Root-only baked collators: zero per-locale tailoring tables in the binary.
+const COLLATOR: CollatorBorrowed<'static> = CollatorBorrowed::new_root(CollatorOptions::default());
+const COLLATOR_BASE: CollatorBorrowed<'static> = {
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Primary);
+    CollatorBorrowed::new_root(options)
+};
+const NFD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfd();
+const NFKD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfkd();
+const NFC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfc();
+const GENERAL_CATEGORY: CodePointMapDataBorrowed<'static, GeneralCategory> = CodePointMapData::<GeneralCategory>::new();
+
+pub(crate) fn nfd_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    NFD.normalize_iter(s.chars())
+}
+
+pub(crate) fn nfc_chars(iter: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    NFC.normalize_iter(iter)
+}
+
+fn is_combining_mark(c: char) -> bool {
+    GeneralCategoryGroup::Mark.contains(GENERAL_CATEGORY.get(c))
 }
 
 /// `a.localeCompare(b)` (ICU root collation, like V8 with an `en` locale).
 pub fn locale_cmp(a: &str, b: &str) -> Ordering {
-    COLLATOR.with(|c| c.compare(a, b))
+    COLLATOR.compare(a, b)
 }
 
 /// `a.localeCompare(b, undefined, { sensitivity: 'base' })`.
 pub fn locale_cmp_base(a: &str, b: &str) -> Ordering {
-    COLLATOR_BASE.with(|c| c.compare(a, b))
+    COLLATOR_BASE.compare(a, b)
 }
 
 /// `facetKey` of `collectionFacets.ts`: NFD, no combining marks, collapsed
 /// whitespace, trimmed, lower-cased.
 pub fn facet_key(value: &str) -> String {
-    let stripped: String = value.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
+    let stripped: String = nfd_chars(value).filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
     let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.to_lowercase()
 }
@@ -46,6 +59,26 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || is_combining_mark(c)
 }
 
+/// Put the article of a dump name back before its title, leaving any subtitle
+/// and the tags that distinguish versions in place.
+pub fn rom_article_first(title: &str) -> String {
+    const ARTICLES: &[&str] = &["The", "A", "An", "Die", "Der", "Das", "Le", "La", "Les", "L'", "El", "Los", "Las", "Il", "Lo", "Gli"];
+    for (at, _) in title.match_indices(", ") {
+        let head = &title[..at];
+        if head.is_empty() || head.contains(['(', '[']) {
+            continue;
+        }
+        for &article in ARTICLES {
+            let Some(rest) = title[at + 2..].strip_prefix(article) else { continue };
+            if rest.is_empty() || [" - ", ": ", " (", " ["].iter().any(|sep| rest.starts_with(sep)) {
+                let space = if article.ends_with('\'') { "" } else { " " };
+                return format!("{article}{space}{head}{rest}");
+            }
+        }
+    }
+    title.to_owned()
+}
+
 /// The words of a game title in a form two spellings of it share: lower case,
 /// accents of Latin and Greek letters folded (`Pokémon` = `Pokemon`, `Straße`
 /// = `Strasse`), width and compatibility forms unified (`Ⅱ` = `II`), and every
@@ -57,7 +90,7 @@ pub fn title_key(value: &str) -> String {
     let mut gap = false;
     let mut folds = false;
     // Lower case again: NFKD brings capitals (`№` = `No`, `ℂ` = `C`).
-    for c in lower.nfkd().flat_map(char::to_lowercase) {
+    for c in NFKD.normalize_iter(lower.chars()).flat_map(char::to_lowercase) {
         if matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}') {
             continue;
         }
@@ -87,7 +120,7 @@ pub fn title_key(value: &str) -> String {
         }
     }
     // NFC joins what NFKD took apart and was kept: kana voicing, Hangul, `й`.
-    out.nfc().collect()
+    NFC.normalize(&out).into_owned()
 }
 
 /// `splitNames`: comma separated list, trimmed, empty items dropped.

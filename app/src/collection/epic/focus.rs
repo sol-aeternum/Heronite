@@ -186,6 +186,30 @@ impl CollectionView {
         if busy || queued {
             return v;
         }
+        let uninstall =
+            || item(EpicAction::Uninstall, "uninstall", Icon::DeleteForever, tr!("Uninstall"), "remove delete desinstalar remover excluir");
+        if game.runner == "legendary" && svc.read(cx).epic_launcher_manages(&game.app_name) {
+            if flags.uninstall_in_epic() {
+                v.push(uninstall());
+            }
+            v.push(item(
+                EpicAction::ManageInLauncher,
+                "manage-in-launcher",
+                Icon::OpenInNew,
+                tr!("Manage in Epic Games Launcher"),
+                "update verify move uninstall atualizar verificar mover desinstalar",
+            ));
+            return v;
+        }
+        if itch {
+            v.push(item(
+                EpicAction::Files,
+                "files",
+                Icon::Folder,
+                tr!("Files and versions\u{2026}"),
+                "itch upload download version choose another arquivo versao escolher outro",
+            ));
+        }
         match crate::services::launch_blocker::game_presence(cx, game) {
             heronite_data::install_health::InstallPresence::StorageUnavailable { .. }
             | heronite_data::install_health::InstallPresence::Missing(heronite_data::install_health::MissingReason::FolderGone) => {
@@ -276,15 +300,6 @@ impl CollectionView {
                 ));
             }
         }
-        if itch {
-            v.push(item(
-                EpicAction::Files,
-                "files",
-                Icon::Folder,
-                tr!("Files and versions\u{2026}"),
-                "itch upload download version choose another arquivo versao escolher outro",
-            ));
-        }
         if has_dlcs && !third_party {
             v.push(item(EpicAction::Modify, "modify", Icon::Tune, tr!("Modify installation"), "dlc content modificar instalacao conteudo"));
         }
@@ -309,19 +324,24 @@ impl CollectionView {
                 "upload download saves sincronizar nuvem salvamentos",
             ));
         }
-        v.push(item(
-            EpicAction::Uninstall,
-            "uninstall",
-            Icon::DeleteForever,
-            tr!("Uninstall"),
-            "remove delete desinstalar remover excluir",
-        ));
+        if heronite_itch::itch_app::has_links(&game.game) {
+            // Mixed installs are managed individually in Files and versions.
+            if game.game.other_installs().is_empty() && !playing {
+                v.push(item(EpicAction::Forget, "forget", Icon::Close, tr!("Unlink"), "unlink remove desvincular remover"));
+            }
+            return v;
+        }
+        v.push(uninstall());
         v
     }
 
     pub(in crate::collection) fn run_epic_action(&mut self, key: &str, action: EpicAction, cx: &mut Context<Self>) {
         let k = key.to_string();
         self.epic.pending = match action {
+            EpicAction::ManageInLauncher => {
+                self.manage_in_epic_launcher(cx);
+                None
+            }
             EpicAction::ShowInDownloads => Some(Request::OpenDownloads),
             EpicAction::Import => Some(Request::Install { key: k, import: true }),
             EpicAction::Verify => Some(Request::Verify(k)),

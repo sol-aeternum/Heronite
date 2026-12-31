@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::support::{endpoints, manifest, Resp, Server};
+use super::support::{endpoints, manifest, Resp, Server};
 use heronite_data::json_store;
 use heronite_data::paths::DataPaths;
 use heronite_metadata::record;
@@ -163,6 +163,53 @@ fn a_game_is_found_and_saved_from_the_extension() {
     assert!(matches!(state(&preview, "exampledb"), SourceAnswer::Found { used: true, .. }));
     let order = s.svc.field_order(&s.svc.metadata_settings(), "description");
     assert_eq!(order.last().map(String::as_str), Some("exampledb"));
+}
+
+#[test]
+fn formatted_description_reaches_the_game_page_and_respects_manual_edits() {
+    use heronite_data::focus::Details;
+    use heronite_data::rich_text::Block;
+
+    let s = setup();
+    let script = r#"
+        export function find(game) { return [{ id: "p2", title: game.title }]; }
+        export function fetch() {
+            return { description: "Fallback", descriptionHtml:
+                "<h2>Fabuła</h2><p>A <strong>bold</strong> idea &amp; more.</p><ul><li>One</li></ul>" };
+        }
+    "#;
+    let ext = source("article", &["description"], "", script, Limits::default());
+    s.svc.add_source(Arc::new(ext)).unwrap();
+    let mut request = args("portal2");
+    request.source = Some("article".into());
+    s.svc.apply_game_metadata(&request).unwrap();
+    let saved = store::get_game_metadata(&s.paths, "sideload", "portal2").unwrap().unwrap();
+    assert_eq!(saved.field_sources["description"], "article");
+    let details = Details::compute(&Default::default(), None, Some(&saved), None, None);
+    assert_eq!(details.description, "Fabuła\n\nA bold idea & more.\n\n• One");
+    assert!(matches!(details.description_rich.as_deref(),
+        Some([Block::Heading(_), Block::Para(spans), Block::ListItem(_)]) if spans.iter().any(|s| s.bold && s.text == "bold")));
+
+    request.source = Some("exampledb".into());
+    let plain = s.svc.apply_game_metadata(&request).unwrap();
+    assert_eq!(plain.description.as_deref(), Some("Think with portals."));
+    assert!(!plain.description_is_html);
+
+    request.source = Some("article".into());
+    assert!(s.svc.apply_game_metadata(&request).unwrap().description_is_html);
+    s.svc
+        .update_game_details(&DetailsPatch {
+            app_name: "portal2".into(),
+            runner: "sideload".into(),
+            description: Some("My **story**".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    request.preserve_manual = Some(true);
+    let edited = s.svc.apply_game_metadata(&request).unwrap();
+    assert_eq!(edited.field_sources["description"], "manual");
+    assert!(!edited.description_is_html);
+    assert_eq!(edited.description.as_deref(), Some("My **story**"));
 }
 
 #[test]

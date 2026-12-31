@@ -1,7 +1,7 @@
 //! Paired, offline GameDB request/byte replay. Run this same test against
 //! both revisions with `--ignored --nocapture`. Neither depends on live data.
 
-use crate::common::{Req, Resp, Server};
+use super::super::common::{Req, Resp, Server};
 use heronite_data::paths::DataPaths;
 use heronite_metadata::{MatchedBy, MetadataApplyArgs, MetadataService};
 use serde::Serialize;

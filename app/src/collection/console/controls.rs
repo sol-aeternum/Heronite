@@ -67,21 +67,19 @@ impl CollectionView {
         let before = self.console.controls.pointer.replace(at);
         let far = |p: Point<Pixels>| f32::from(p.x - at.x).abs().max(f32::from(p.y - at.y).abs()) > POINTER_SLACK;
         if before.is_some_and(far) {
-            self.console_pointer_used(cx);
+            self.console_activity(cx);
         }
     }
 
-    /// The mouse was used: like a press, it puts the idle screen away and
-    /// starts the quiet time again.
-    pub(super) fn console_pointer_used(&mut self, cx: &mut Context<Self>) {
+    /// Reset the idle timer. The input that dismissed the idle screen goes no further.
+    pub(super) fn console_activity(&mut self, cx: &mut Context<Self>) -> bool {
         self.console.controls.last_press = Instant::now();
-        self.wake_idle(cx);
+        self.wake_idle(cx)
     }
 
     /// Every press, before it is routed.
     pub(super) fn console_controls_press(&mut self, pad: Pad, cx: &mut Context<Self>) -> bool {
-        self.console.controls.last_press = Instant::now();
-        if self.wake_idle(cx) {
+        if self.console_activity(cx) {
             return true;
         }
         let theme = look::theme();
@@ -105,7 +103,7 @@ impl CollectionView {
             }
             return;
         }
-        if behind {
+        if behind || self.console.captures.playing() {
             st.last_press = Instant::now();
             return;
         }

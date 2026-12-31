@@ -13,8 +13,8 @@
 %undefine _auto_set_build_flags
 
 Name:           heronite
-Version:        2.5.0
-Release:        2%{?dist}
+Version:        2.6.0
+Release:        1%{?dist}
 Summary:        Fast native game launcher for Steam, Epic, GOG, emulators and more
 
 License:        GPL-3.0-only
@@ -83,7 +83,7 @@ export CARGO_HOME="$PWD/.cargo-home"
 # Keep the three binaries within COPR's five-hour build limit.
 export CARGO_PROFILE_RELEASE_LTO=off
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 cargo build --release --locked -p heronite -p heronite-epic-login -p heronite-ext-host
 
 %install
@@ -120,6 +120,9 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/app.heronite.H
 %{_bindir}/heronite-epic-login
 
 %changelog
+* Wed Dec 30 2026 RafaGoulartB <rafagoulartb@gmail.com> - 2.6.0-1
+- Update to 2.6.0
+
 * Sat Dec 26 2026 RafaGoulartB <rafagoulartb@gmail.com> - 2.5.0-2
 - Reduce compiler work to avoid COPR timeouts on Fedora 43 and 44
 

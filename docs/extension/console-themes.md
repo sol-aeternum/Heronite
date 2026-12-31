@@ -64,7 +64,7 @@ right:
 
 - `id`: 2 to 40 lowercase letters, digits and dashes. Never change it: it
   is how updates find the theme. It cannot be a built-in theme's id
-  (`classic`, `minimal`, `pulse`, `cinema`, `arcade`, `hub`,
+  (`classic`, `minimal`, `pulse`, `cinema`, `worlds`, `arcade`, `hub`,
   `living-room`).
 - `name` up to 40 characters, `author` 64, `description` 300.
 - `version`: `1.0.0`, `1.0.1`, `1.1.0`... Raise it for every release.
@@ -91,10 +91,10 @@ in **All options** and export.
 
 | Key | What it sets |
 | --- | --- |
-| `tabs` | 1 to 6 tabs: `name`, `layout`, `source` (`all`, `installed`, `favourites`, `status:<id>`, `category:<name>`, `platform:<system>`, `genre:<name>`...) |
-| `shelves`, `shelfLimit`, `dimOthers` | the rows of covers of the Shelves, Cinema, Spotlight and Series X layouts (`statuses` and `systems` stand for one row per status and per emulated system) |
+| `tabs` | One or more tabs, each with a `name`, `layout`, `source` (`all`, `installed`, `favourites`, `status:<id>`, `category:<name>`, `platform:<system>`, `genre:<name>`…) and optional `shelves` |
+| `shelves`, `shelfLimit`, `dimOthers` | The shared rows of covers in Shelves, Cinema, Series X and Worlds. Use `statuses` for one row per status and `systems` for one per emulated system. |
 | `hero` | the focused game's name or logo, facts and overview |
-| `tiles` | the covers: `shape`, `size`, `titles`, `badges`, `corners`, `focus` |
+| `tiles` | `shape`, `fit` (`crop` by default or `whole` to show the full cover in its original proportions), `size`, `titles`, `badges`, `corners`, `focus` |
 | `background` | `source` (`art`, `cover`, `screenshots`, `game-colour`, `solid`, `image`), `dim`, `blur`, `motion`, `image`, `silhouette` |
 | `interface` | `accent`, `font`, `scale`, `clock`, `date`, `statusIcons` (controller, Bluetooth, network and battery), `tabBar`, `headings` |
 | `colors` | `background`, `panel`, `text`, `muted`, `focusText`, `on` (`#rrggbb`) |
@@ -105,7 +105,84 @@ in **All options** and export.
 | `launch` | the screen while a game starts and the card when it ends |
 
 The layouts are `shelves`, `spotlight`, `cinema`, `dashboard`, `grid`,
-`wheel`, `carousel` and `xbox` (shown as Series X).
+`wheel`, `carousel`, `xbox` (shown as Series X) and `worlds`.
+
+### Rows for individual tabs
+
+In **Customize → Screens → Shelves**, choose the tab under **Edit shelves for**
+and turn on **Custom shelves**. This copies the shared rows once. Changing
+their titles, order or visibility now affects only that tab. Turning the
+option off discards its copy and reconnects the tab to the shared rows.
+On desktop, open the theme editor in [**Settings → Console mode**](../../assets/screenshots/console-shelf-settings.webp)
+and search for **Shelves** to find the same controls.
+
+On a controller, press RT to rename a shelf, X to move it or LT to
+remove it. The keyboard equivalents for LT and RT are Shift+Page Up
+and Shift+Page Down. Leave a title blank to use the default name.
+
+For example, this theme fragment gives the PlayStation 2 tab two rows.
+The RPG tab inherits the shared rows. Each row only contains games that
+match its tab's source, including when you open **View all**.
+
+```json
+{
+  "tabs": [
+    {
+      "name": "PS2", "layout": "cinema", "source": "platform:PlayStation 2",
+      "shelves": [{ "kind": "recent" }, { "kind": "genre:RPG", "title": "Quests" }]
+    },
+    { "name": "RPG", "layout": "shelves", "source": "genre:RPG" }
+  ],
+  "shelves": [{ "kind": "favourites" }, { "kind": "added" }]
+}
+```
+
+Omit `shelves` on a tab to inherit. An empty array hides every shelf on that
+tab. The theme's `shelfLimit` still controls the number of covers per row.
+
+### Worlds
+
+Pick the **Worlds** theme, or give any tab the `worlds` layout. The
+picker groups the games in that tab’s `source`. For instance, a tab with
+`"source": "installed"` counts only installed games. If you group copies,
+one game can appear under two systems and still count once in a genre.
+
+- Use left and right to choose a world, LT or RT to switch between
+  systems and genres, and X to switch between the panorama and gallery.
+  The genre list uses the games’ metadata. Games without a genre are
+  still available under their system. Press Y here to search the whole tab.
+- Press A to enter. LB and RB cycle through Home, All games and the
+  second picker. If you entered a system, the second picker shows its
+  genres. If you entered a genre, it shows the systems with that genre.
+  A world with no matching shelves opens All games.
+- Pick a second group to see the intersection. Y opens the usual search
+  and filters. Clearing a filter keeps the world and the tab’s source.
+  B returns to the previous picker.
+
+With the game panel on the right, Worlds shows the focused game’s genre,
+critic rating, release year and developer when available. The overview
+uses the theme’s usual `hero.overview` option.
+
+In the [desktop theme editor](../../assets/screenshots/console-worlds-settings.webp),
+search for **World** to choose the starting group and artwork. The example
+below opens the gallery of genres and shows the focused game beside its grid.
+
+```json
+{
+  "tabs": [{ "name": "Worlds", "layout": "worlds", "source": "all" }],
+  "layouts": {
+    "worldAxis": "genres",
+    "worldStyle": "gallery",
+    "gridPanel": "right"
+  }
+}
+```
+
+`worldAxis` defaults to `systems` and `worldStyle` to `panorama`. Per-tab
+shelves work here too. For different rows on particular systems, give
+each one its own tab with a `platform:<system>` source.
+
+### Layout options
 
 A few options exist for themes that copy a console's look:
 
@@ -134,6 +211,9 @@ At most 32 files and 24 MB in all; `console-theme.json` 256 KB. Nothing
 but the files above: no other folders, no links.
 
 ## Sharing
+
+[Publish compatible releases](catalog-releases.md) to keep earlier versions
+installable when a new release needs a newer Heronite.
 
 - **A file**: send the `.heronite-console-theme` file that `theme pack`
   writes.

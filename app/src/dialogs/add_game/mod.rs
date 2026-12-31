@@ -2,7 +2,7 @@ mod actions;
 mod art;
 mod console;
 mod debug;
-pub(crate) mod dropped;
+mod dropped;
 mod form;
 mod logic;
 pub mod picker;
@@ -10,7 +10,7 @@ mod reactions;
 
 use std::path::Path;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::collection::Game;

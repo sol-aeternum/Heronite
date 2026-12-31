@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::*;
 use heronite_data::models::CompletionStatus;
 use heronite_data::ui_state::{SavedView, ViewFilters};
@@ -68,7 +68,7 @@ impl CollectionView {
     fn view_color(&self, f: &ViewFilters) -> Rgba {
         let statuses = self.lib.as_deref().map(|l| l.statuses.as_slice()).unwrap_or(&[]);
         match statuses.iter().find(|s| f.statuses.contains(&s.id)) {
-            Some(s) => theme::status_color(&s.slug),
+            Some(s) => theme::status_color_of(s),
             None if f.only.favourites => theme::status_color("completed"),
             None => theme::accent(),
         }
@@ -104,6 +104,7 @@ impl CollectionView {
     pub(in crate::collection) fn apply_view_filters(&mut self, filters: &ViewFilters, cx: &mut Context<Self>) {
         let hidden = self.ui.show_hidden;
         self.ui.apply_view(filters);
+        self.prune_protondb_view();
         let want_hidden = std::mem::replace(&mut self.ui.show_hidden, hidden);
         if self.ui.only.updates {
             self.update_apps = crate::services::downloads(cx).read(cx).update_apps();

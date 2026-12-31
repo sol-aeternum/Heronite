@@ -1,4 +1,4 @@
-//! The Collection entries of the games Lutris, Bottles, Faugus and Playnite start: a sideload
+//! The Collection entries of games started by other launchers: a sideload
 //! entry (`sideload_apps/library.json`) and its Collection metadata
 //! (`local_library/library.json`) with the launcher's command line
 //! ([`LAUNCH_KIND`]), plus the launcher's play time when it is ahead.
@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
-use heronite_data::launchers::{brought_over, Launcher, LAUNCH_KIND, PREFIX_KEY, RUNS_FROM_KEY};
+use heronite_data::launchers::{
+    brought_over, Launcher, BACKUP_ONLY_KEY, GALAXY_ABSENT_KEY, LAUNCH_KIND, PREFIX_KEY, PROGRAM_KEY, RUNS_FROM_KEY,
+};
 use heronite_data::models::{
     GameInfo, InstallInfo, LocalGameMeta, LocalGameSession, LocalMetaFile, SessionsFile, TimestampFile, MAX_SESSIONS_PER_GAME,
 };
@@ -48,6 +50,8 @@ fn entry(launcher: Launcher, game: &Game, here: Option<&Own>) -> GameInfo {
     info.rest.insert("canRunOffline".into(), Value::Bool(true));
     if let Some(t) = &game.transfer {
         transfer::entry(&mut info, game, t);
+    } else if let Some(details) = &game.galaxy {
+        details.apply(&mut info, game);
     } else if let Some(own) = here {
         own_entry(&mut info, game, own);
     }
@@ -118,9 +122,10 @@ fn meta(launcher: Launcher, game: &Game, status: &str) -> LocalGameMeta {
         runner: "sideload".into(),
         source: launcher.id().into(),
         launch_kind: LAUNCH_KIND.into(),
-        store_game_id: Some(game.id.clone()),
+        store_game_id: Some(game.galaxy.as_ref().map_or(&game.id, |g| &g.release).clone()),
+        steam_app_id: game.galaxy.as_ref().and_then(|g| g.release.strip_prefix("steam_")).map(str::to_string),
         title: game.title.clone(),
-        launcher_args: Some(game.command.clone()),
+        launcher_args: (!game.command.is_empty()).then(|| game.command.clone()),
         completion_status_id: Some(status.to_string()),
         ..Default::default()
     };
@@ -129,7 +134,8 @@ fn meta(launcher: Launcher, game: &Game, status: &str) -> LocalGameMeta {
 }
 
 fn set_paths(meta: &mut LocalGameMeta, game: &Game) {
-    for (key, value) in [(PREFIX_KEY, &game.prefix), (RUNS_FROM_KEY, &game.runs_from)] {
+    let program = game.own.as_ref().filter(|_| meta.launch_kind == LAUNCH_KIND).map(|own| &own.program);
+    for (key, value) in [(PREFIX_KEY, game.prefix.as_ref()), (RUNS_FROM_KEY, game.runs_from.as_ref()), (PROGRAM_KEY, program)] {
         match value {
             Some(v) => meta.extra.insert(key.into(), Value::String(v.clone())),
             None => meta.extra.remove(key),
@@ -149,6 +155,17 @@ fn refresh(entry: &mut Map<String, Value>, fresh: &GameInfo) -> bool {
     if fresh.art_background.is_some() {
         entry.insert("art_background".into(), json!(fresh.art_background));
     }
+    for (key, value) in [("description", &fresh.description), ("developer", &fresh.developer), ("acquired", &fresh.acquired)] {
+        if let Some(value) = value {
+            entry.insert(key.into(), json!(value));
+        }
+    }
+    if let Some(Value::Object(fields)) = &fresh.extra {
+        let extra = entry.entry("extra").or_insert_with(|| json!({}));
+        if let Some(extra) = extra.as_object_mut() {
+            extra.extend(fields.clone());
+        }
+    }
     let install = entry.entry("install").or_insert_with(|| json!({}));
     if !install.is_object() {
         *install = json!({});
@@ -165,6 +182,7 @@ fn refresh(entry: &mut Map<String, Value>, fresh: &GameInfo) -> bool {
     }
     // Back from starting here: the launcher starts it in its own folder.
     entry.remove(WORKING_DIR_KEY);
+    entry.remove(GALAXY_ABSENT_KEY);
     *entry != before
 }
 
@@ -188,19 +206,38 @@ pub fn sync(
     removed: &BTreeSet<String>,
     start_here: bool,
 ) -> Result<Report> {
-    let mut report = Report::default();
-    let start_here = start_here && launcher.can_start_here();
     let games: Vec<&Game> = games.iter().filter(|g| !removed.contains(&app_name(launcher, &g.id))).collect();
+    merge(paths, launcher, &games, Source::Launcher { home, start_here })
+}
+
+/// A snapshot can add games and carry their history, but says nothing about
+/// what is currently installed or how to launch it.
+pub(crate) fn import_playnite_backup(paths: &DataPaths, games: &[Game]) -> Result<Report> {
+    merge(paths, Launcher::Playnite, &games.iter().collect::<Vec<_>>(), Source::Backup)
+}
+
+enum Source<'a> {
+    Launcher { home: &'a Path, start_here: bool },
+    Backup,
+}
+
+fn merge(paths: &DataPaths, launcher: Launcher, games: &[&Game], source: Source) -> Result<Report> {
+    let mut report = Report::default();
+    let backup = matches!(source, Source::Backup);
+    let start_here = matches!(source, Source::Launcher { start_here: true, .. }) && launcher.can_start_here();
     let metas: LocalMetaFile = json_store::read(&paths.local_meta())?;
     let ours: HashSet<String> = metas.games.values().filter(|m| m.source == launcher.id()).map(|m| m.app_name.clone()).collect();
     let own: HashSet<String> = metas
         .games
         .values()
-        .filter(|m| m.source == launcher.id() && brought_over(m) && (start_here || !launcher.can_start_here()))
+        .filter(|m| m.source == launcher.id() && (backup || (brought_over(m) && (start_here || !launcher.can_start_here()))))
         .map(|m| m.app_name.clone())
         .collect();
     let fresh: Vec<(GameInfo, &Game)> =
         games.iter().filter(|g| !own.contains(&app_name(launcher, &g.id))).map(|g| (entry(launcher, g, here(g, start_here)), *g)).collect();
+    if launcher == Launcher::Galaxy {
+        crate::galaxy::settle(paths, &fresh, &ours)?;
+    }
     let wanted: HashSet<&str> = fresh.iter().map(|(i, _)| i.app_name.as_str()).collect();
     // Playnite's games: all of them carry what Playnite knew (also the ones
     // brought over before); the ones of `fresh` that start here are brought
@@ -209,8 +246,20 @@ pub fn sync(
         games.iter().filter_map(|g| Some((app_name(launcher, &g.id), *g, g.transfer.as_deref()?))).collect();
     let copying: Vec<(String, &Game, &Transfer)> =
         carrying.iter().filter(|(app, _, t)| t.start.is_some() && wanted.contains(app.as_str())).cloned().collect();
-    let settling: Vec<(String, &Game, &Transfer)> =
-        carrying.iter().filter(|(app, _, _)| transfer::needs_settle(metas.games.get(app))).cloned().collect();
+    let mut settling = Vec::new();
+    let mut actions = Vec::new();
+    for (app, game, t) in &carrying {
+        let current = metas.games.get(app);
+        let first = transfer::needs_settle(current);
+        if first {
+            settling.push((app.clone(), *game, *t));
+        }
+        // A ZIP already supplied user data, but only a local installation
+        // can supply play actions. Never reapply flags the user changed.
+        if !backup && !t.actions.is_empty() && (first || current.is_some_and(|m| m.launch_kind == "unavailable")) {
+            actions.push((app.as_str(), *t));
+        }
+    }
     let bringing: Vec<(String, &Game, &Own)> =
         fresh.iter().filter_map(|(i, g)| Some((i.app_name.clone(), *g, here(g, start_here)?))).collect();
     let statuses = playnite_statuses(paths, &carrying);
@@ -218,12 +267,19 @@ pub fn sync(
     // What they carry goes first: a game is brought over (or settled) once
     // its entry is written, and never again (writing it twice changes
     // nothing). Settled only when all of it was written.
-    let settled = transfer::settle(paths, &settling);
-    transfer::settle_starts(paths, home, &copying);
-    transfer::seed(paths, &carrying);
-    settle_own(paths, home, &bringing);
+    let settled = transfer::settle(paths, &settling, &actions);
+    if let Source::Launcher { home, .. } = source {
+        transfer::settle_starts(paths, home, &copying);
+        settle_own(paths, home, &bringing);
+    }
+    if let Err(e) = transfer::seed(paths, &carrying) {
+        if backup {
+            return Err(e);
+        }
+        log::warn!("Bringing Playnite's games over: details: {e:#}");
+    }
     let rated = copy_ratings(paths, &metas, &fresh);
-    let sessions_until = copy_sessions(paths, launcher, &metas, &games);
+    let sessions = copy_sessions(paths, launcher, &metas, games, backup);
 
     json_store::update_if_changed::<LocalMetaFile, _>(&paths.local_meta(), |file| {
         for (info, game) in &fresh {
@@ -233,12 +289,15 @@ pub fn sync(
             match (file.games.get_mut(&info.app_name), here(game, start_here)) {
                 (Some(m), Some(own)) => set_own_meta(m, game, own),
                 (Some(m), None) => {
+                    // A ZIP never refreshes an existing Playnite launch setup.
+                    // This branch takes the settings from the local launcher.
+                    m.extra.remove(BACKUP_ONLY_KEY);
                     let settle = transfer::needs_settle(Some(m));
                     if game.transfer.as_ref().is_none_or(|t| t.start.is_none()) {
                         // Also one that started here before the launcher was picked again.
                         m.launch_kind = LAUNCH_KIND.into();
                         m.remapped_executable = None;
-                        m.launcher_args = Some(game.command.clone());
+                        m.launcher_args = (!game.command.is_empty()).then(|| game.command.clone());
                         set_paths(m, game);
                     }
                     if let Some(t) = &game.transfer {
@@ -251,6 +310,11 @@ pub fn sync(
                 (None, own) => {
                     let status = heronite_data::status::inferred_status_id(game.minutes as f64, &statuses.now);
                     let mut m = meta(launcher, game, &status);
+                    if backup {
+                        m.launch_kind = "unavailable".into();
+                        m.launcher_args = None;
+                        m.extra.insert(BACKUP_ONLY_KEY.into(), Value::Bool(true));
+                    }
                     if let Some(t) = &game.transfer {
                         if let Some(start) = &t.start {
                             transfer::set_start(&mut m, start);
@@ -279,9 +343,12 @@ pub fn sync(
             }
         }
         // Also the games brought over before: their sessions keep coming.
-        for (app, until) in &sessions_until {
+        for (app, copied) in &sessions {
             if let Some(m) = file.games.get_mut(app) {
-                m.extra.insert(SESSIONS_KEY.into(), Value::String(until.clone()));
+                if m.extra.get(SESSIONS_KEY).and_then(Value::as_str).is_some_and(|old| old >= copied.until.as_str()) {
+                    continue;
+                }
+                m.extra.insert(SESSIONS_KEY.into(), Value::String(copied.until.clone()));
             }
         }
         Ok(())
@@ -319,13 +386,15 @@ pub fn sync(
                         report.updated += 1;
                     }
                 }
-            } else if ours.contains(&app)
-                && !own.contains(&app)
-                && !wanted.contains(app.as_str())
-                && obj.get("is_installed") != Some(&json!(false))
-            {
-                obj.insert("is_installed".into(), json!(false));
-                report.updated += 1;
+            } else if !backup && ours.contains(&app) && !own.contains(&app) && !wanted.contains(app.as_str()) {
+                let absent = launcher == Launcher::Galaxy && !obj.contains_key(GALAXY_ABSENT_KEY);
+                if absent {
+                    obj.insert(GALAXY_ABSENT_KEY.into(), json!(true));
+                }
+                if absent || obj.get("is_installed") != Some(&json!(false)) {
+                    obj.insert("is_installed".into(), json!(false));
+                    report.updated += 1;
+                }
             }
         }
         for (info, _) in fresh.iter().filter(|(i, _)| !seen.contains(&i.app_name)) {
@@ -336,7 +405,7 @@ pub fn sync(
     })?;
 
     report.updated += rated.iter().filter(|app| ours.contains(*app)).count();
-    report.updated += sessions_until.keys().filter(|app| ours.contains(*app)).count();
+    report.updated += sessions.iter().filter(|(app, copied)| copied.added > 0 && ours.contains(*app)).count();
     let played: Vec<_> = games
         .iter()
         .map(|g| {
@@ -422,22 +491,41 @@ fn copy_ratings(paths: &DataPaths, metas: &LocalMetaFile, fresh: &[(GameInfo, &G
     }
 }
 
-fn copy_sessions(paths: &DataPaths, launcher: Launcher, metas: &LocalMetaFile, games: &[&Game]) -> BTreeMap<String, String> {
+struct CopiedSessions {
+    until: String,
+    added: usize,
+}
+
+fn copy_sessions(
+    paths: &DataPaths,
+    launcher: Launcher,
+    metas: &LocalMetaFile,
+    games: &[&Game],
+    backup: bool,
+) -> BTreeMap<String, CopiedSessions> {
     let mut new: BTreeMap<String, Vec<LocalGameSession>> = BTreeMap::new();
     for g in games {
         let app = app_name(launcher, &g.id);
         let until = metas.games.get(&app).and_then(|m| m.extra.get(SESSIONS_KEY)).and_then(Value::as_str).unwrap_or_default();
-        // RFC 3339 in UTC with milliseconds: compared as text.
-        let later: Vec<_> = g.sessions.iter().filter(|s| s.started_at.as_str() > until).cloned().collect();
-        if !later.is_empty() {
-            new.insert(app, later);
+        // A backup can fill gaps before the last live sync. add_sessions
+        // compares the actual journal entries, including overlapping plays.
+        let sessions: Vec<_> = g.sessions.iter().filter(|s| backup || s.started_at.as_str() > until).cloned().collect();
+        if !sessions.is_empty() {
+            new.insert(app, sessions);
         }
     }
     if new.is_empty() {
         return BTreeMap::new();
     }
     match add_sessions(paths, &new) {
-        Ok(_) => new.into_iter().filter_map(|(app, s)| Some((app, s.into_iter().map(|s| s.started_at).max()?))).collect(),
+        Ok(added) => new
+            .into_iter()
+            .filter_map(|(app, sessions)| {
+                let until = sessions.into_iter().map(|s| s.started_at).max()?;
+                let copied = CopiedSessions { until, added: added[&app] };
+                Some((app, copied))
+            })
+            .collect(),
         Err(e) => {
             log::warn!("Copying the launcher's play sessions: {e:#}");
             BTreeMap::new()
@@ -838,6 +926,7 @@ mod tests {
         assert_eq!(celeste.launch_kind.as_deref(), Some(LAUNCH_KIND));
         let m = celeste.meta.as_ref().unwrap();
         assert_eq!((m.launcher_args.as_deref(), m.remapped_executable.as_deref()), (Some("lutris lutris:rungameid/1"), None));
+        assert_eq!(m.extra.get(PROGRAM_KEY), Some(&json!("/elsewhere/game.exe")));
         assert_eq!(celeste.game.install.executable.as_deref(), Some(""));
         assert_eq!(heronite_data::sideload::working_dir_of(&celeste.game), None);
 
@@ -846,6 +935,7 @@ mod tests {
         let celeste = lib.get("sideload_lutris_1").unwrap();
         assert_eq!(celeste.launch_kind.as_deref(), Some("executable"));
         assert_eq!(celeste.game.install.executable.as_deref(), Some("/elsewhere/game.exe"));
+        assert_eq!(celeste.meta.as_ref().unwrap().extra.get(PROGRAM_KEY), None);
         let config = heronite_data::game_config::game_overrides(&paths, "lutris_1");
         assert_eq!(config["enviromentOptions"].as_array().unwrap().len(), 2);
     }

@@ -28,6 +28,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::cover_family::CoverFamily;
 use heronite_i18n::tr;
+use heronite_metadata::sources::extra_fields::ROM_TITLE;
 use heronite_metadata::{BulkItem, GameCounts, SourceDescriptor, UpdateMode};
 
 use self::hub::{hub, HubEvent, MetadataHub};
@@ -85,7 +86,6 @@ pub struct MetadataUpdate {
     gamedb_artwork_upgrade: bool,
     /// Replace everything is asked about before it starts (once).
     confirm_replace: bool,
-    replace_ok: bool,
     started: Option<u64>,
     filter: Option<Bucket>,
     confirm_undo: bool,
@@ -130,7 +130,6 @@ impl MetadataUpdate {
             sources_off: HashSet::new(),
             gamedb_artwork_upgrade: false,
             confirm_replace: false,
-            replace_ok: false,
             started: None,
             filter: None,
             confirm_undo: false,
@@ -151,14 +150,18 @@ impl MetadataUpdate {
         let task = cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    let sources = service.bulk_sources(&service.metadata_settings());
+                    let settings = service.metadata_settings();
+                    let sources = service.bulk_sources(&settings);
                     let attention = service.needs_attention(&all).unwrap_or_default();
                     let counts = service.bulk_counts(&all).ok();
-                    (sources, attention, counts, service.cover_families().kept())
+                    (sources, attention, counts, service.cover_families().kept(), settings.use_rom_titles)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                let (sources, attention, counts, kept) = read;
+                let (sources, attention, counts, kept, rom_titles) = read;
+                if this.sources.is_none() && !rom_titles {
+                    this.fields_off.insert(ROM_TITLE.into());
+                }
                 this.sources = Some(sources);
                 this.kept = kept;
                 this.attention = Some(attention);

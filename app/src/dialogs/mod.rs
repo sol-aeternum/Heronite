@@ -22,14 +22,17 @@ pub mod game_links;
 pub mod game_settings;
 pub mod hidden_pin;
 pub mod hltb_match;
+mod install_sizes;
 pub mod itch_files;
 pub mod launch_problem;
 pub mod launch_state;
+pub mod list_columns;
 pub mod log_viewer;
 pub mod ludusavi_backup;
 pub mod manage_categories;
 pub mod manage_fields;
 pub mod manage_statuses;
+pub mod memory_cards;
 pub mod merge_versions;
 pub mod metadata;
 pub mod metadata_review;
@@ -68,7 +71,7 @@ pub use metadata_update::hub as metadata_wizard;
 
 use std::sync::Arc;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::input::InputState;
 use gpui_kit::*;
 use heronite_data::{AppPaths, DataPaths, Library};
 
@@ -83,6 +86,10 @@ pub enum DialogEvent {
 /// dialog used the key: it closed something inside itself (an image picker,
 /// a question) or asked before throwing away what was typed.
 pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool {
+    if let Ok(d) = view.clone().downcast::<achievements::AchievementsDialog>() {
+        d.update(cx, |d, cx| d.on_escape(window, cx));
+        return true;
+    }
     if let Ok(d) = view.clone().downcast::<extensions_manager::ExtQuestionDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
@@ -92,6 +99,9 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
     if let Ok(d) = view.clone().downcast::<add_game::AddGameDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
+    if let Ok(d) = view.clone().downcast::<memory_cards::MemoryCardsDialog>() {
+        return d.update(cx, |d, cx| d.back(cx));
+    }
     if let Ok(d) = view.clone().downcast::<emulator_install::EmulatorInstallDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
@@ -99,7 +109,7 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
         return d.update(cx, |d, cx| d.on_escape(cx));
     }
     if let Ok(d) = view.clone().downcast::<manage_statuses::ManageStatusesDialog>() {
-        return d.update(cx, |d, cx| d.on_escape(cx));
+        return d.update(cx, |d, cx| d.on_escape(window, cx));
     }
     if let Ok(d) = view.clone().downcast::<edit_description::EditDescriptionDialog>() {
         return d.update(cx, |d, cx| d.on_escape(cx));
@@ -155,8 +165,12 @@ pub fn handle_escape(view: &AnyView, window: &mut Window, cx: &mut App) -> bool 
 
 /// A key other than Esc, offered to the open dialog before the Collection
 /// sees it. True when the dialog used it ("Review matches": ↑ ↓, Enter, S;
-/// "Choose how to start the game": ↑ ↓, Enter, 1–9; Game settings: Ctrl F).
+/// "Choose how to start the game": ↑ ↓, Enter, 1–9; Game settings: Ctrl F;
+/// "What's new": ↑ ↓).
 pub fn handle_key(view: &AnyView, ev: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+    if let Ok(d) = view.clone().downcast::<achievements::AchievementsDialog>() {
+        return d.update(cx, |d, cx| d.on_key(ev, window, cx));
+    }
     if let Ok(d) = view.clone().downcast::<hidden_pin::HiddenPinDialog>() {
         return d.update(cx, |d, cx| d.on_key(ev, cx));
     }
@@ -164,10 +178,12 @@ pub fn handle_key(view: &AnyView, ev: &KeyDownEvent, window: &mut Window, cx: &m
         return d.update(cx, |d, cx| d.on_key(ev, window, cx));
     }
     if let Ok(d) = view.clone().downcast::<game_settings::GameSettingsDialog>() {
-        let m = &ev.keystroke.modifiers;
-        return ev.keystroke.key == "f" && m.control && !m.alt && !m.shift && d.update(cx, |d, cx| d.focus_search(window, cx));
+        return d.update(cx, |d, cx| d.on_key(ev, window, cx));
     }
     if let Ok(d) = view.clone().downcast::<play_choice::PlayChoiceDialog>() {
+        return d.update(cx, |d, cx| d.on_key(ev, cx));
+    }
+    if let Ok(d) = view.clone().downcast::<whats_new::WhatsNewDialog>() {
         return d.update(cx, |d, cx| d.on_key(ev, cx));
     }
     if let Ok(d) = view.clone().downcast::<extensions_manager::ExtQuestionDialog>() {
@@ -182,6 +198,8 @@ pub struct DialogCtx {
     pub data_paths: DataPaths,
     pub app: AppPaths,
     pub lib: Arc<Library>,
+    /// Where keyboard events go when a dialog leaves one of its fields.
+    pub host_focus: FocusHandle,
 }
 
 /// What the stores' dialogs say when they import a game instead of installing it.

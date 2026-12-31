@@ -61,11 +61,15 @@ fn handoff(client: Client, folder: Option<String>, join: Command) -> Handoff {
     Handoff { folder, client: Some(client), ..Default::default() }
 }
 
+pub(crate) fn link_command(uri: &str) -> Command {
+    let args = vec!["url.dll,FileProtocolHandler".to_string(), uri.to_string()];
+    Command { program: "rundll32.exe".into(), args, ..Default::default() }
+}
+
 /// How Windows opens the link `uri`, with which `client` starts a game of `folder` (an Epic game that
 /// the store manages), and how the game is followed.
 pub(crate) fn linked(client: Client, uri: &str, folder: String) -> (Command, Handoff) {
-    let args = vec!["url.dll,FileProtocolHandler".to_string(), uri.to_string()];
-    let command = Command { program: "rundll32.exe".into(), args, ..Default::default() };
+    let command = link_command(uri);
     (command.clone(), handoff(client, Some(folder), command))
 }
 
@@ -139,7 +143,7 @@ fn wine_plan(
     let Some(exe) = client_exe(probe, client, &prefix.to_string_lossy()) else { return not_set_up(client) };
 
     // The game gets the environment its client was started with.
-    let mut map = client_settings_map(&ctx.paths, client.config_app(), &ctx.global);
+    let mut map = client_settings_map(&ctx.paths, client.config_app(), &ctx.global, &probe.home());
     let own = match own {
         Some(own) => own.clone(),
         None => crate::client_game::own(&heronite_data::game_config::game_overrides(&ctx.paths, &game.app_name), &map),

@@ -14,7 +14,7 @@ use heronite_launch::settings::GlobalSettings;
 use heronite_launch::steam::SteamLocator;
 
 use crate::model::{LocalPin, Source};
-use crate::prefs::Prefs;
+use crate::prefs::{MomentMode, Prefs};
 use crate::sources::{comet, local, steam, trophies, Ctx};
 use crate::sync::Problem;
 use crate::target::SourceTarget;
@@ -59,9 +59,10 @@ pub fn sources(prefs: &Prefs) -> Vec<Source> {
     out
 }
 
-/// A running game is checked at all: something would announce what it finds.
+/// Notices and automatic captures can each need a live check on their own.
 pub fn wanted(prefs: &Prefs) -> bool {
-    (prefs.overlay_notices || prefs.notify) && !sources(prefs).is_empty()
+    let capture = prefs.moments != MomentMode::Off && prefs.moments.available();
+    (prefs.overlay_notices || prefs.notify || capture) && !sources(prefs).is_empty()
 }
 
 /// The sources of a game a live check reads.
@@ -93,7 +94,9 @@ pub fn watched_files(ctx: &Ctx, target: &SourceTarget, pin: Option<&LocalPin>) -
             }
             let mut t = t.clone();
             t.pin = pin.cloned();
-            local::locate::locate_watching(&t, &local::places(ctx, &t)).map(|(_, files)| files).unwrap_or_default()
+            let mut found = local::locate::locate(&t, &local::places(ctx, &t));
+            found.candidates.extend(found.schema);
+            found.candidates
         }
         SourceTarget::Steam { app_id } => {
             let locator = SteamLocator::detect(&GlobalSettings::load(ctx.paths), &SystemProbe);
@@ -101,7 +104,8 @@ pub fn watched_files(ctx: &Ctx, target: &SourceTarget, pin: Option<&LocalPin>) -
                 .installs()
                 .into_iter()
                 .filter_map(|root| {
-                    let account = heronite_steam::files::current_user(&root, &locator.home)?;
+                    let account =
+                        steam::selected_account(ctx.accounts).or_else(|| heronite_steam::files::current_user(&root, &locator.home))?;
                     Some(steam::local::user_file(&root, &account, app_id))
                 })
                 .collect()
@@ -268,6 +272,10 @@ mod tests {
         assert!(!wanted(&Prefs { gog_comet: false, emulator_trophies: false, live_epic: false, ..Prefs::default() }));
         assert!(wanted(&Prefs { gog_comet: false, emulator_trophies: false, ..Prefs::default() }));
         assert!(!wanted(&Prefs { overlay_notices: false, notify: false, ..p }));
+        let silent = Prefs { overlay_notices: false, notify: false, moments: MomentMode::Screenshot, ..p };
+        assert!(wanted(&silent));
+        assert!(!wanted(&Prefs { game_files: false, ..silent }));
+        assert_eq!(wanted(&Prefs { moments: MomentMode::Replay, ..silent }), MomentMode::Replay.available());
         assert!(wanted(&Prefs { overlay_notices: false, notify: true, ..p }));
         let targets = [
             SourceTarget::Gog { product_id: "1".into() },

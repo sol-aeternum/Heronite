@@ -89,8 +89,8 @@ fn menu_place(action: &GameAction) -> (usize, u8) {
         A::Metadata => (2, 2),
         A::OpenFolder => (2, 3),
         A::Ludusavi | A::AutoBackup { .. } => (2, 4),
-        A::Details | A::Covers | A::EditPlaytime | A::Epic(E::Sync) => (2, 5),
-        A::Epic(E::Verify | E::Files) => (3, 0),
+        A::LocalAchievements | A::Details | A::Covers | A::EditPlaytime | A::Epic(E::Sync) => (2, 5),
+        A::Epic(E::Verify | E::Files | E::ManageInLauncher) => (3, 0),
         A::Epic(E::Modify) => (3, 1),
         A::Epic(E::Move) => (3, 2),
         A::Epic(E::Relocate) => (3, 3),
@@ -457,7 +457,7 @@ impl CollectionView {
                 fly = fly.child(
                     item(SharedString::from(format!("cm-st-{}", st.id)))
                         .py(px(8.))
-                        .child(div().size(px(10.)).rounded_full().bg(theme::status_color(&st.slug)))
+                        .child(div().size(px(10.)).rounded_full().bg(theme::status_color_of(st)))
                         .child(heronite_data::status::status_label(&st.name).to_string())
                         .when(st.id == current, |d| d.child(div().flex_1()).child(icon(Icon::Check, px(18.), theme::accent())))
                         .on_click(cx.listener(move |this, _, _, cx| {

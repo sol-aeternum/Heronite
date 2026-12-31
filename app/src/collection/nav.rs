@@ -594,13 +594,9 @@ impl CollectionView {
     }
 
     fn uninstall_game(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        use super::game_actions::GameAction as A;
         let Some(game) = self.lib.as_ref().and_then(|l| l.get(key)).cloned() else { return };
-        let action = self
-            .game_actions(&game, cx)
-            .into_iter()
-            .map(|i| i.action)
-            .find(|a| matches!(a, A::SteamUninstall | A::LocalUninstall | A::Epic(super::epic::EpicAction::Uninstall)));
+        let actions = self.game_actions(&game, cx).into_iter().map(|item| item.action);
+        let action = super::game_actions::uninstall_from(actions, heronite_itch::itch_app::has_links(&game.game));
         match action {
             Some(action) => self.run_game_action(key, &action, window, cx),
             None => self.show_toast(tr!("This game cannot be uninstalled from here").to_string(), true, cx),
@@ -697,12 +693,7 @@ impl CollectionView {
         self.refresh_groups();
         // Every group folded away would leave "See all" with nothing to see.
         if self.groups.iter().all(|g| g.collapsed && g.show_header) {
-            for g in &mut self.groups {
-                g.collapsed = false;
-                self.ui.toggle_group(&g.id);
-            }
-            self.save_ui();
-            self.rebuild_items();
+            self.fold_groups(super::vm::GroupFold::ExpandAll, cx);
         }
         self.scroll_list_to_top();
         cx.notify();
@@ -727,6 +718,7 @@ impl CollectionView {
             PageEvent::RestoreRemoved => self.open_restore_removed(cx),
             PageEvent::CustomFields => self.open_custom_fields(None, window, cx),
             PageEvent::ShowGame(key) => self.show_game(key, window, cx),
+            PageEvent::OpenMoment(path) => self.open_moment(path.clone(), cx),
             PageEvent::ShowGames(of) => self.show_games(of, window, cx),
             PageEvent::Play(key) => {
                 if self.lib.as_ref().and_then(|l| l.get(key)).is_some_and(|g| g.installed) {

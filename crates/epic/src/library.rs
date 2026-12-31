@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use heronite_data::json_store;
+use heronite_data::store_libraries::Source;
 use heronite_data::DataPaths;
 use heronite_i18n::tr;
 use serde_json::{json, Map, Value};
@@ -25,7 +26,7 @@ pub fn installed_games(data_paths: &DataPaths) -> BTreeMap<String, Value> {
 }
 
 /// [`installed_games`] that fails when a file is there but unreadable.
-fn read_installed_games(data_paths: &DataPaths) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn read_installed_games(data_paths: &DataPaths) -> Result<BTreeMap<String, Value>> {
     let dir = data_paths.legendary_config_dir();
     let installed = read_tool_file(&dir.join("installed.json"), Value::is_object)?;
     let third_party = read_tool_file(&dir.join("third-party-installed.json"), Value::is_array)?;
@@ -152,6 +153,7 @@ pub fn game_info(app_name: &str, file: &Value, installed: Option<&Value>) -> Opt
     g.insert("install".into(), install_fields(info, metadata.get("mainGameItem").is_some_and(|m| !m.is_null())));
     g.insert("is_installed".into(), json!(info.is_some()));
     put(&mut g, "namespace", namespace.map(Value::String));
+    put(&mut g, "catalogItemId", text(metadata, "id").map(Value::String));
     g.insert(
         "is_mac_native".into(),
         json!(if info.is_some() { platform.as_deref() == Some("Mac") } else { metadata_platform.iter().any(|p| p == "Mac") }),
@@ -207,7 +209,8 @@ fn acquired_by_namespace(data_paths: &DataPaths) -> HashMap<String, String> {
 
 /// Every game of the account in Heroic's `GameInfo` format.
 pub fn build_library(data_paths: &DataPaths) -> Vec<Value> {
-    let installed = installed_games(data_paths);
+    let mut installed = installed_games(data_paths);
+    crate::egl::use_local_versions(&mut installed);
     let acquired = acquired_by_namespace(data_paths);
     let mut names: Vec<String> = std::fs::read_dir(metadata_dir(data_paths))
         .map(|d| {
@@ -239,9 +242,7 @@ pub fn build_library(data_paths: &DataPaths) -> Vec<Value> {
 /// Rebuilds `store_cache/legendary_library.json` from legendary's files (no network).
 pub fn write_library(data_paths: &DataPaths) -> Result<usize> {
     let games = build_library(data_paths);
-    let n = games.len();
-    CacheStore::library(data_paths).set("library", Value::Array(games))?;
-    Ok(n)
+    CacheStore::library(data_paths).set_games(Source::Epic, "library", games)
 }
 
 /// Updates the library file after a local change to legendary's installed
@@ -254,13 +255,14 @@ pub fn sync_local(data_paths: &DataPaths) -> Result<()> {
     if !library.path().exists() {
         return Ok(());
     }
-    let installed = match read_installed_games(data_paths) {
+    let mut installed = match read_installed_games(data_paths) {
         Ok(installed) => installed,
         Err(err) => {
             log::warn!("left the Epic library as it is: {err:#}");
             return Ok(());
         }
     };
+    crate::egl::use_local_versions(&mut installed);
     library.sync_installed_games("library", |app, game| {
         let (Some(info), Some(obj)) = (installed.get(app), game.as_object_mut()) else { return false };
         let is_dlc = obj.get("install").and_then(|i| i.get("is_dlc")).and_then(Value::as_bool).unwrap_or(false);
@@ -336,11 +338,14 @@ fn connection_broke(why: &str) -> bool {
 
 /// `refresh`: `legendary list --third-party`, then rebuild the library file.
 pub fn refresh(data_paths: &DataPaths, legendary: &Legendary) -> Result<RefreshResult> {
-    if !user::is_logged_in(data_paths) {
+    if !Source::Epic.enabled(data_paths) || !user::is_logged_in(data_paths) {
         return Ok(RefreshResult::default());
     }
     log::info!("Refreshing Epic Games...");
     let mut list_error = list_games(legendary);
+    if !Source::Epic.enabled(data_paths) {
+        return Ok(RefreshResult::default());
+    }
     // legendary keeps what it fetched before the connection broke, so a
     // second run goes on from there.
     if let Some(e) = list_error.as_deref().filter(|e| connection_broke(e)) {
@@ -350,14 +355,7 @@ pub fn refresh(data_paths: &DataPaths, legendary: &Legendary) -> Result<RefreshR
     if let Some(e) = &list_error {
         log::error!("Failed to refresh library: {e}");
     }
-    // Windows: reconcile games uninstalled in the Epic Games Launcher (local
-    // only, safe even when `legendary list` fails), then update ones it patched
-    // and take in new ones.
-    crate::egl::reconcile_uninstalled(data_paths);
-    if list_error.is_none() {
-        crate::egl::retake_updated(data_paths, legendary);
-    }
-    let launcher_import = if list_error.is_none() { crate::egl::import_new(data_paths, legendary) } else { None };
+    let launcher_import = crate::egl::refresh(data_paths, list_error.is_none().then_some(legendary));
     if let Some(r) = launcher_import.as_ref().filter(|r| !r.ok) {
         log::warn!("taking in the Epic Games Launcher's games: {}", r.message);
     }
@@ -365,7 +363,7 @@ pub fn refresh(data_paths: &DataPaths, legendary: &Legendary) -> Result<RefreshR
     log::info!("Game list updated, got {games} games & DLCs");
     // With a fresh list legendary's token is fresh too. A failure here only
     // costs the play time, never the refresh.
-    if list_error.is_none() {
+    if list_error.is_none() && Source::Epic.enabled(data_paths) {
         match crate::playtime::import(data_paths) {
             Ok(0) => {}
             Ok(n) => log::info!("Epic play time taken in for {n} game(s) never played here"),
@@ -378,15 +376,19 @@ pub fn refresh(data_paths: &DataPaths, legendary: &Legendary) -> Result<RefreshR
 /// App names whose installed version differs from the latest one in
 /// `assets.json` (`listUpdateableGames` after `list` has refreshed it).
 pub fn updates_available(data_paths: &DataPaths) -> Vec<String> {
+    if !Source::Epic.enabled(data_paths) {
+        return Vec::new();
+    }
     let dir = data_paths.legendary_config_dir();
-    let installed = json_store::read_value(&dir.join("installed.json")).unwrap_or(Value::Null);
+    let mut installed = join_installed(json_store::read_value(&dir.join("installed.json")).ok(), None);
+    crate::egl::use_local_versions(&mut installed);
     let assets = json_store::read_value(&dir.join("assets.json")).unwrap_or(Value::Null);
-    let (Some(installed), Some(assets)) = (installed.as_object(), assets.as_object()) else { return Vec::new() };
+    let Some(assets) = assets.as_object() else { return Vec::new() };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (platform, list) in assets {
         let Some(list) = list.as_array() else { continue };
-        for (app, data) in installed {
+        for (app, data) in &installed {
             if data.get("platform").and_then(Value::as_str) != Some(platform.as_str()) {
                 continue;
             }
@@ -461,6 +463,19 @@ mod tests {
         let games = build_library(&data_paths);
         assert_eq!(games.len(), 1);
         assert_eq!(games[0]["acquired"], "2019-04-19T22:31:31.735Z");
+    }
+
+    #[test]
+    fn disabled_reading_skips_legendary_and_keeps_the_cache_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path().join("h"));
+        setup(&paths);
+        let tool = fake_tool(dir.path());
+        let lg = legendary_of(&tool, dir.path());
+        Source::Epic.set_enabled(&paths, false).unwrap();
+        assert_eq!(refresh(&paths, &lg).unwrap().games, 0);
+        assert!(tool.calls().is_empty());
+        assert!(!paths.legendary_library().exists());
     }
 
     #[test]

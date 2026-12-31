@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::{png_of, Resp, Server};
+use super::common::{png_of, Resp, Server};
 use heronite_data::{
     json_store,
     models::{CollectionGameMetadata, MetadataFile},

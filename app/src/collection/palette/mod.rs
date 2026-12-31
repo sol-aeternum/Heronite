@@ -62,7 +62,9 @@ pub(crate) fn global_entries(cx: &App) -> Vec<Entry> {
     let mut v = sources::static_entries();
     let signed_in = crate::services::downloads_started(cx).map(|s| s.read(cx).account().logged_in);
     if let Some(e) = v.iter_mut().find(|e| e.act == Act::EpicUpdates) {
-        if signed_in == Some(false) {
+        if let Some(reason) = crate::pages::store_reading::disabled_reason(heronite_data::store_libraries::Source::Epic, cx) {
+            e.disable(reason);
+        } else if signed_in == Some(false) {
             e.disable(tr!("Sign in to Epic Games first"));
         }
     }
@@ -256,8 +258,18 @@ impl CollectionView {
         v.extend(self.page_commands(cx).iter().map(|(page, c)| sources::page_entry(*page, c)));
         let Some(lib) = self.lib.clone() else { return v };
         v.extend(self.random_entries());
+        if self.has_group_headers() {
+            v.extend(sources::fold_entries(&self.groups));
+        }
         let smart: Vec<(String, String)> = self.smart_groups.groups.iter().map(|g| (g.id.clone(), g.name.clone())).collect();
-        v.extend(sources::view_entries(&self.ui, &collect_facet_options(&lib.games), &lib.custom_fields, &self.categories, &smart));
+        v.extend(sources::view_entries(
+            &self.ui,
+            &collect_facet_options(&lib.games),
+            &lib.custom_fields,
+            &self.categories,
+            &smart,
+            self.protondb_library_on(),
+        ));
         v.extend(ext_views::entries(&self.ui, &self.ext_views));
         let (systems, emulators) = (&self.game_extras.systems, &self.game_extras.emulators);
         v.extend(sources::emulated_filter_entries(
@@ -272,6 +284,9 @@ impl CollectionView {
 
     /// Every keystroke of the window, before anything else sees it.
     fn palette_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if crate::ui::input_context_menu_open(window, cx) {
+            return false;
+        }
         // F11: fullscreen on / off, in both modes (`--fullscreen` starts there).
         let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
         if ks.key == "f11" && plain {
@@ -300,7 +315,7 @@ impl CollectionView {
         if self.modal_open(cx) {
             return false;
         }
-        if self.view_menu_key(ks, window, cx) {
+        if self.view_mode_key(ks, window, cx) || self.view_menu_key(ks, window, cx) {
             return true;
         }
         if ctrl {
@@ -362,6 +377,7 @@ impl CollectionView {
             Act::YearReview => self.open_year_review(window, cx),
             Act::Onboarding => self.open_onboarding(cx),
             Act::Shortcuts => self.open_shortcuts(cx),
+            Act::ReleaseNotes => self.open_release_notes(None, window, cx),
             Act::ManageStatuses => self.open_manage_statuses(window, cx),
             Act::ManageFields => self.open_manage_fields(None, window, cx),
             Act::CustomFields => self.open_custom_fields(None, window, cx),
@@ -406,9 +422,12 @@ impl CollectionView {
             ViewCmd::Sort(mode) => self.set_sort(mode, cx),
             ViewCmd::Show(filter) => self.set_install_filter(filter, cx),
             ViewCmd::Group(by) => self.set_group_by(by, cx),
-            ViewCmd::GridView => self.set_grid_view(!self.ui.grid_view, cx),
+            // Keep the same group at the top, just like a click in the View menu.
+            ViewCmd::Fold(action) => return self.fold_groups(action, cx),
+            ViewCmd::Mode(mode) => self.set_mode(mode, cx),
+            ViewCmd::Columns => self.open_list_columns(window, cx),
             ViewCmd::FocusList => {
-                self.set_grid_view(false, cx);
+                self.set_mode(super::CollectionMode::Focus, cx);
                 self.set_focus_list(!self.ui.focus_list, cx);
             }
             ViewCmd::ShowHidden => self.set_show_hidden(!self.ui.show_hidden, cx),
@@ -419,6 +438,7 @@ impl CollectionView {
                 self.ui.statuses.clear();
                 self.ui.systems.clear();
                 self.ui.emulators.clear();
+                self.ui.protondb.clear();
                 self.ui.ext_filters.clear();
                 self.save_ui();
                 self.refresh_groups();

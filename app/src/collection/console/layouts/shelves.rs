@@ -82,7 +82,7 @@ pub(super) fn more_tile(id: impl Into<ElementId>, focused: bool, shelf: &Shelf, 
                 .text_color(theme::text_primary())
                 .child(if shelf.surface.is_some() { tr!("More") } else { tr!("View all") }),
         )
-        .child(div().text_size(u(13.)).text_color(theme::text_muted()).child(trn!(shelf.total, "{n} game", "{n} games")));
+        .child(div().text_size(u(13.)).text_color(theme::text_muted()).child(trn!(shelf.total(), "{n} game", "{n} games")));
     div().flex_none().relative().w(u(w)).h(u(h)).child(focus_frame(id, focused, w, h, face))
 }
 
@@ -94,7 +94,7 @@ fn shelf_summary(shelf: &Shelf, si: usize, how: HeroMotion) -> AnyElement {
         .gap(u(10.))
         .max_w(u(760.))
         .child(kit::title(kit::heading_text(&shelf.title), 46.))
-        .child(div().text_size(u(16.)).text_color(theme::text_muted()).child(trn!(shelf.total, "{n} game", "{n} games")))
+        .child(div().text_size(u(16.)).text_color(theme::text_muted()).child(trn!(shelf.total(), "{n} game", "{n} games")))
         .child(kit::body_text(if shelf.surface.is_some() { tr!("Press A to open it.") } else { tr!("Press A to see them all.") }));
     let (dx, dy) = how.slide;
     motion::enter_from(SharedString::from(format!("hero-more-{si}-{}", how.replay)), block, 300, dx, dy, 0.25)
@@ -102,9 +102,15 @@ fn shelf_summary(shelf: &Shelf, si: usize, how: HeroMotion) -> AnyElement {
 
 impl CollectionView {
     pub(super) fn render_shelves(&mut self, tab: usize, spec: &TabSpec, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let shelves = self.console_shelves(&spec.source);
+        let shelves = self.console_shelves(tab, &spec.source);
         if shelves.is_empty() {
-            return super::no_games();
+            self.console_focus_game(None, cx);
+            return if self.console_games(&spec.source).is_empty() {
+                super::no_games()
+            } else {
+                kit::empty(Icon::ViewList, tr!("No shelves to show"), tr!("Add a shelf or change which games this tab shows in Customize."))
+                    .into_any_element()
+            };
         }
         let theme = look::theme();
         let (tw, mut th) = self.console_tile_size();
@@ -145,13 +151,13 @@ impl CollectionView {
             let near = i + 1 >= si && i <= si + 2;
             let offset = rows[i].handle().offset().x;
             let seen = super::in_sight(offset, tw + GAP, crate::ui::content_size(window).width);
-            let adaptive = self.adaptive_row(&shelf.keys, th, GAP, adaptive_cover_room(window), shelf.cut());
+            let adaptive = self.adaptive_row(shelf.keys(), th, GAP, adaptive_cover_room(window), shelf.cut());
             let view = adaptive_view_width(window);
             if i == si {
                 let focus = adaptive.as_ref().map(|row| row.focus(i, cols[i], PAD, view));
                 super::adaptive_row::Focus::update(&mut self.tab_nav(tab).shelves.adaptive_focus, focus, &rows[i], cols[i], tw * 0.6);
             }
-            for (c, key) in shelf.keys.iter().enumerate() {
+            for (c, key) in shelf.keys().iter().enumerate() {
                 let on = i == si && c == cols[i];
                 let tile = if let Some(row) = &adaptive {
                     let visible = near && row.loads(c, -f32::from(offset) / kit::scale(), view, PAD, cols[i]);
@@ -164,7 +170,7 @@ impl CollectionView {
                 row = row.child(tile.on_pads(super::shelf_click(si, &cols, i, c)));
             }
             if shelf.cut() {
-                let c = shelf.keys.len();
+                let c = shelf.keys().len();
                 let (w, h) = adaptive.as_ref().map_or((tw, th), |row| row.size(c));
                 let tile = more_tile(("shelf-more", i), i == si && cols[i] == c, shelf, w, h);
                 row = row.child(tile.on_pads(super::shelf_click(si, &cols, i, c)));
@@ -172,7 +178,7 @@ impl CollectionView {
             row = row.child(rows[i].driver());
             let on = i == si;
             let dim = theme.dim_others;
-            let (title, count) = (shelf.title.clone(), shelf.total);
+            let (title, count) = (shelf.title.clone(), shelf.total());
             // The focused shelf is bright; the others step back.
             list = list.child(motion::spring(("shelf-fx", i), div().flex().flex_col(), motion::SOFT, on, move |d, t| {
                 let t = if dim { t.clamp(0., 1.) } else { 1. };
@@ -220,11 +226,16 @@ impl CollectionView {
 
     /// A / X on a cover, or "View all" on a shelf's last tile; Y, the tabs.
     pub(super) fn shelves_hints(&self, tab: usize, spec: &TabSpec) -> Vec<Hint> {
-        let shelves = self.console_shelves(&spec.source);
+        let shelves = self.console_shelves(tab, &spec.source);
+        if shelves.is_empty() {
+            let mut h = vec![hint(Btn::Y, tr!("Search"))];
+            h.extend(self.console_tab_hints());
+            return h;
+        }
         let on_more = self.console.tab_navs.get(tab).is_some_and(|n| {
             let nav = &n.shelves;
             let si = nav.shelf.min(shelves.len().saturating_sub(1));
-            shelves.get(si).is_some_and(|s| nav.lines.cols.get(si).is_some_and(|&c| c.min(columns(s, true) - 1) >= s.keys.len()))
+            shelves.get(si).is_some_and(|s| nav.lines.cols.get(si).is_some_and(|&c| c.min(columns(s, true) - 1) >= s.keys().len()))
         });
         if !on_more {
             return self.console_cover_hints();

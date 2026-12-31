@@ -13,14 +13,15 @@ use heronite_i18n::tr;
 use indexmap::IndexMap;
 
 use super::gather::{Asked, Gathered};
-use super::{MetadataService, Offline, NO_DATA};
+use super::{rom_titles, MetadataService, Offline, NO_DATA};
 use crate::confidence::{judge, same_game, Guess, Verdict};
 use crate::images::{materialize_gamedb_image, materialize_metadata_image, record_gamedb_art_source};
 use crate::merge::{clear_field, copy_field, merge_metadata, with_preferred_source, MergeArgs, MergeCandidate, CLEAR};
 use crate::record::{self, SourceMatch};
-use crate::review::{ReviewEntry, ReviewReason};
+use crate::review::ReviewReason;
+use crate::sources::extra_fields::ROM_TITLE;
 use crate::sources::{is_field_on, is_on, SourceKind, SourceRegistry};
-use crate::store::{as_runner, current_or_blank, get_game_metadata, upsert_game_metadata};
+use crate::store::{as_runner, current_or_blank, get_game_metadata};
 use crate::types::*;
 use crate::util::now_iso;
 
@@ -124,7 +125,7 @@ pub(super) fn decide(
 }
 
 pub(super) fn asks_details(fields: Option<&[String]>) -> bool {
-    fields.is_none_or(|fields| fields.iter().any(|f| METADATA_FIELDS.contains(&f.as_str())))
+    fields.is_none_or(|fields| fields.iter().any(|f| f == ROM_TITLE || METADATA_FIELDS.contains(&f.as_str())))
 }
 
 pub(super) fn mark_not_found(md: &mut CollectionGameMetadata, title: &str) {
@@ -145,14 +146,6 @@ pub(super) fn found(sources: &SourceRegistry, fields: Option<&[String]>, candida
     } else {
         !candidates.is_empty()
     }
-}
-
-pub(super) fn decide_in(sources: &SourceRegistry, candidates: &[MetadataCandidate], current: Option<&CollectionGameMetadata>) -> Decision {
-    decide(candidates, current, &|s| is_picture_source(sources, s))
-}
-
-pub(super) fn review_candidates(sources: &SourceRegistry, candidates: &[MetadataCandidate]) -> Vec<MetadataCandidate> {
-    candidates.iter().filter(|c| !is_picture_source(sources, &c.source)).cloned().collect()
 }
 
 impl MetadataService {
@@ -218,7 +211,7 @@ impl MetadataService {
         current: Option<&CollectionGameMetadata>,
         candidates: &[MetadataCandidate],
     ) -> CollectionGameMetadata {
-        self.propose_with(sources, args, current, candidates, None)
+        self.propose_with(sources, args, current, candidates, None).0
     }
 
     /// [`Self::propose`], emptying the fields no candidate fills whose value `stale` says is
@@ -230,11 +223,25 @@ impl MetadataService {
         current: Option<&CollectionGameMetadata>,
         candidates: &[MetadataCandidate],
         stale: Option<&dyn Fn(&str, &str) -> bool>,
-    ) -> CollectionGameMetadata {
+    ) -> (CollectionGameMetadata, IndexMap<String, String>) {
         let has_picks = args.field_picks.as_ref().is_some_and(|p| !p.is_empty());
         let overwrite = args.overwrite_existing != Some(false);
         let preserve_manual = if has_picks { false } else { args.preserve_manual.unwrap_or(args.overwrite_existing == Some(false)) };
         let settings = self.metadata_settings();
+        let titles = self.rom_titles(sources, &settings, args, current, candidates);
+        if rom_titles::only(args.only_fields.as_deref()) {
+            // A title-only update must not change links, pictures, or the
+            // last full lookup, even if the provider returned a whole record.
+            let mut proposed = current.cloned().unwrap_or_else(|| crate::util::blank_metadata(&args.app_name, &args.runner));
+            let titles = titles.unwrap_or_default();
+            rom_titles::apply(&mut proposed, args, &settings, &titles);
+            // Confirming a match in review also pins that specific game.
+            if let Some(pins) = &args.pins {
+                let chosen: Vec<_> = candidates.iter().filter(|c| pins.get(&c.source).is_some_and(Option::is_some)).cloned().collect();
+                record_matches(args, current, &chosen, &mut proposed);
+            }
+            return (proposed, titles);
+        }
         let priority = with_preferred_source(&self.game_orders(sources, args, current, candidates, &settings), args.source.as_deref());
         let mut usable = Self::usable(&settings, candidates);
         let series_pick = args.field_picks.as_ref().and_then(|p| p.get("series"));
@@ -262,6 +269,12 @@ impl MetadataService {
             fields: Some(&fields),
             stale,
         });
+        if let Some(titles) = &titles {
+            // The ordinary merge seeds a missing title from the first
+            // candidate, which for a ROM is often the scan name itself.
+            copy_field(current, &mut proposed, ROM_TITLE);
+            rom_titles::apply(&mut proposed, args, &settings, titles);
+        }
         NameRules::load(&self.paths).apply_metadata(&mut proposed);
         if args.only_fields.is_some() {
             for field in METADATA_FIELDS.iter().filter(|f| !fields.iter().any(|c| c == *f)) {
@@ -270,7 +283,7 @@ impl MetadataService {
         }
         let named = |f: &str| args.locks.as_ref().is_some_and(|l| l.contains_key(f));
         for field in current.map(record::locked_fields).unwrap_or_default() {
-            if ALL_FIELDS.contains(&field.as_str()) && !named(&field) {
+            if (field == ROM_TITLE || ALL_FIELDS.contains(&field.as_str())) && !named(&field) {
                 copy_field(current, &mut proposed, &field);
             }
         }
@@ -315,7 +328,7 @@ impl MetadataService {
             proposed.fetched_at = current.and_then(|c| c.fetched_at.clone());
             proposed.fetch_error = current.and_then(|c| c.fetch_error.clone());
         }
-        proposed
+        (proposed, titles.unwrap_or_default())
     }
 
     /// `previewGameMetadata`: what each provider returned and what the merge
@@ -332,14 +345,15 @@ impl MetadataService {
         args.runner = runner;
         let Gathered { candidates, offline, asked, mut states, sources, unreachable, .. } = self.gather(&args);
         let anchors = without_unlinked(&args, current.as_ref());
-        let decision = decide_in(&sources, &candidates, anchors.as_ref().or(current.as_ref()));
+        let decision = self.decide_game(&sources, &args, &candidates, anchors.as_ref().or(current.as_ref()));
         for state in &mut states {
             if let SourceAnswer::Found { used, .. } = &mut state.answer {
                 *used = decision.used.iter().any(|c| c.source == state.source);
             }
         }
-        let proposed = self.propose(&sources, &args, current.as_ref(), &decision.used);
+        let (proposed, rom_titles) = self.propose_with(&sources, &args, current.as_ref(), &decision.used, None);
         let preview = MetadataPreview {
+            rom_titles,
             app_name: args.app_name.clone(),
             locks: current.as_ref().map(record::locked_fields).unwrap_or_default(),
             current,
@@ -399,7 +413,7 @@ impl MetadataService {
             if asked.missed(fields) {
                 return Err(SourceUnreachable.into());
             }
-            if !asks_details(fields) {
+            if !asks_details(fields) || rom_titles::only(fields) {
                 bail!(NO_DATA);
             }
             let mut failed = if asked.used {
@@ -408,15 +422,23 @@ impl MetadataService {
                 current_or_blank(&self.paths, runner, &args.app_name)?
             };
             mark_not_found(&mut failed, &args.title);
-            return upsert_game_metadata(&self.paths, failed);
+            return self.save_fetched(preview.current, failed).map(|(_, saved)| saved);
         }
         if let Some(reason) = preview.review {
-            let candidates = review_candidates(&asked.sources, &preview.candidates);
-            self.queue_review(ReviewEntry::new(&args.app_name, runner, &args.title, reason, &candidates))?;
+            let mut entry = self.review_for(args, reason, &asked.sources, &preview.candidates);
+            self.queue_review(&mut entry)?;
             return Err(SentToReview(reason).into());
         }
-        let saved = upsert_game_metadata(&self.paths, self.persist_images(preview.proposed, download()))?;
-        self.unqueue(&metadata_key(runner, &args.app_name))?;
+        let proposed = if rom_titles::only(fields) {
+            if preview.rom_titles.is_empty() {
+                bail!(NO_DATA);
+            }
+            preview.proposed
+        } else {
+            self.persist_images(preview.proposed, download())
+        };
+        let (_, saved) = self.save_fetched(preview.current, proposed)?;
+        self.unqueue_after_fetch(&metadata_key(runner, &args.app_name), args)?;
         Ok(saved)
     }
 
@@ -434,7 +456,7 @@ impl MetadataService {
         args.runner = runner;
         let sources = self.sources();
         let anchors = without_unlinked(&args, current.as_ref());
-        let decision = decide_in(&sources, &preview.candidates, anchors.as_ref().or(current.as_ref()));
+        let decision = self.decide_game(&sources, &args, &preview.candidates, anchors.as_ref().or(current.as_ref()));
         let pinned: HashSet<&str> =
             args.pins.iter().flat_map(|p| p.iter().filter(|(_, id)| id.is_some()).map(|(s, _)| s.as_str())).collect();
         let picked: HashSet<&str> = args.field_picks.iter().flat_map(|p| p.values()).map(String::as_str).collect();
@@ -448,7 +470,7 @@ impl MetadataService {
         let mut proposed = self.propose(&sources, &args, current.as_ref(), &used);
         record::clear_no_match(&mut proposed);
         let download = args.download_images.unwrap_or(self.metadata_settings().download_images);
-        let saved = upsert_game_metadata(&self.paths, self.persist_images(proposed, download))?;
+        let (_, saved) = self.save_fetched(current, self.persist_images(proposed, download))?;
         let cleared = args.field_picks.iter().flatten().filter(|(_, pick)| *pick == CLEAR).map(|(field, _)| field.as_str());
         self.remove_cleared_art(&saved, cleared);
         self.unqueue(&metadata_key(&args.runner, &args.app_name))?;
@@ -496,6 +518,12 @@ fn record_matches(
         let m = SourceMatch { id, title: c.match_name.clone(), year: c.match_year, matched_by, pinned };
         record::set_source_match(proposed, &c.source, m, Some(&c.metadata));
     }
+    // Filling what is missing keeps the languages there are, unless they are of another game.
+    if args.overwrite_existing == Some(false) {
+        if let Some(md) = current.filter(|md| md.supported_languages.is_some() && md.steam_app_id == proposed.steam_app_id) {
+            proposed.supported_languages.clone_from(&md.supported_languages);
+        }
+    }
     for (source, pin) in args.pins.iter().flatten() {
         if pin.is_none() {
             record::unpin(proposed, source);
@@ -513,6 +541,37 @@ mod tests {
         md.title = Some(title.into());
         md.release_date = Some(year.into());
         MetadataCandidate::new(source, md, Some(MatchedBy::FuzzyTitle))
+    }
+
+    #[test]
+    fn records_languages_only_for_the_linked_steam_candidate() {
+        let args = MetadataApplyArgs { app_name: "a".into(), runner: "sideload".into(), ..Default::default() };
+        use heronite_data::models::{SupportedLanguage, SupportedLanguages};
+        let candidate = |id: &str, languages: Option<SupportedLanguages>| {
+            let mut md = blank_metadata("a", "sideload");
+            md.steam_app_id = Some(id.into());
+            md.supported_languages = languages;
+            MetadataCandidate::new(record::STEAM, md, Some(MatchedBy::SteamId)).with_id(Some(id.into()))
+        };
+        let languages =
+            SupportedLanguages { known: vec![SupportedLanguage { id: "japanese".into(), full_audio: false }], incomplete: true };
+        let mut proposed = blank_metadata("a", "sideload");
+        record_matches(&args, None, &[candidate("42", Some(languages.clone()))], &mut proposed);
+        assert_eq!(proposed.steam_app_id.as_deref(), Some("42"));
+        assert_eq!(proposed.supported_languages, Some(languages.clone()));
+        let roundtrip: CollectionGameMetadata = serde_json::from_value(serde_json::to_value(&proposed).unwrap()).unwrap();
+        assert_eq!(roundtrip.supported_languages, Some(languages.clone()));
+        let current = proposed.clone();
+        record_matches(&args, Some(&current), &[candidate("42", None)], &mut proposed);
+        assert_eq!(proposed.supported_languages, Some(languages.clone()), "a missing result does not disprove known support");
+        let complete = SupportedLanguages { known: languages.known.clone(), incomplete: false };
+        record_matches(&args, Some(&current), &[candidate("42", Some(complete.clone()))], &mut proposed);
+        assert_eq!(proposed.supported_languages, Some(complete), "a complete refresh resolves incomplete data");
+        record_matches(&args, Some(&current), &[candidate("43", None)], &mut proposed);
+        assert!(proposed.supported_languages.is_none(), "another game cannot inherit language support");
+        record_matches(&args, Some(&current), &[candidate("43", Some(languages))], &mut proposed);
+        record::drop_link(&mut proposed, record::STEAM);
+        assert!(proposed.supported_languages.is_none());
     }
 
     fn decide_details(candidates: &[MetadataCandidate], current: Option<&CollectionGameMetadata>) -> Decision {

@@ -47,7 +47,7 @@ mod grid_policy;
 mod header;
 mod hltb_ui;
 mod home;
-mod html;
+use heronite_data::rich_text::html;
 mod install_options;
 mod journal;
 mod keys;
@@ -100,6 +100,7 @@ mod steam_pill;
 mod store_badges;
 pub(crate) mod store_media;
 mod system_glue;
+mod table;
 mod theme_controls;
 mod theme_layout;
 mod timeline;
@@ -112,7 +113,7 @@ mod view_menu;
 mod view_mode;
 mod view_options;
 mod welcome;
-mod whole_cover;
+pub(crate) mod whole_cover;
 pub(crate) use console::launch_screen::covers as launch_screen_covers;
 pub(crate) use console::now_playing::note as note_launch_event;
 pub(crate) use console::session_card::remember as remember_session_end;
@@ -122,16 +123,17 @@ pub use screenshots::screenshots_global;
 pub mod stage;
 mod stage_preview;
 mod vm;
+pub(crate) use vm::GroupFold;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::hltb::WikiCache;
-use heronite_data::ui_state::UiState;
+use heronite_data::ui_state::{CollectionMode, UiState};
 use heronite_data::{AppPaths, DataPaths, Library};
 
 use crate::images::ImageStore;
@@ -190,7 +192,7 @@ pub struct CollectionView {
     /// Games whose HowLongToBeat times were looked up this session.
     hltb_tried: std::collections::HashSet<String>,
     ui: UiState,
-    ui_focus_dirty: bool,
+    ui_dirty: bool,
     ext_grid: crate::services::extensions::GridProposal,
     /// The window is black for an extension's boot moment (`boot.rs`).
     boot_cover: Option<boot::BootCover>,
@@ -299,6 +301,7 @@ pub struct CollectionView {
     columns: usize,
     card_w: f32,
     grid: grid::GridUi,
+    table: table::TableState,
     /// Settings → Appearance applied to the Collection (`look.rs`).
     look: look::LookState,
     /// The picture behind the Collection with no game selected (`home.rs`).
@@ -352,7 +355,7 @@ pub struct CollectionView {
 }
 
 impl CollectionView {
-    pub fn new(started: Instant, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(started: Instant, opening: WindowBounds, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list_state = ListState::new(0, ListAlignment::Top, px(500.));
         let weak = cx.entity().downgrade();
         list_state.set_scroll_handler(move |_, _, cx| {
@@ -372,7 +375,7 @@ impl CollectionView {
                 log::warn!("saving ui state: {err:#}");
             }
         }
-        let drawer_closed = !ui.grid_open_on_select;
+        let drawer_closed = ui.mode == CollectionMode::List || !ui.grid_open_on_select;
         // Interface / Collection-art appearance (this app's own file, tiny).
         crate::theme::set_appearance(heronite_data::appearance::Appearance::load(&app_paths));
         // The file may have changed while the app was in the tray.
@@ -457,6 +460,7 @@ impl CollectionView {
             if window.is_window_active() && this.playing.is_empty() && !crate::env::flag("HERONITE_DISABLE_IDLE_JOBS") {
                 this.scan_install_health(true, cx);
                 this.recheck_steam_installs(cx);
+                this.recheck_epic_installs(cx);
             }
         });
 
@@ -479,7 +483,7 @@ impl CollectionView {
             wiki: Arc::new(WikiCache::default()),
             hltb_tried: Default::default(),
             ui,
-            ui_focus_dirty: false,
+            ui_dirty: false,
             ext_grid: Default::default(),
             boot_cover: None,
             ext_overlay: None,
@@ -551,8 +555,9 @@ impl CollectionView {
             items: Vec::new(),
             columns: 3,
             card_w: theme::CARD_W,
+            table: Default::default(),
             grid: grid::GridUi { drawer_closed, ..Default::default() },
-            look: Default::default(),
+            look: look::LookState::new(opening),
             home: Default::default(),
             resizing: None,
             theme_resizing: None,
@@ -602,6 +607,8 @@ impl CollectionView {
         this.start_idle_jobs(cx);
         this.watch_launcher_imports(cx);
         this.watch_clients(cx);
+        let libraries = crate::services::store_libraries::get(cx);
+        cx.subscribe(&libraries, |this, _, _: &crate::services::store_libraries::GamesRemoved, cx| this.reload(cx)).detach();
         this.watch_recomps(cx);
         this.watch_library_sync(cx);
         this.init_metadata(window, cx);
@@ -781,6 +788,12 @@ impl CollectionView {
             cx.stop_propagation();
             return;
         }
+        // Dismiss the section menu before Esc clears a selection or closes the game drawer.
+        if ev.keystroke.key == "escape" && self.list_free() && self.facts.titles.open.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if ev.keystroke.key != "escape" {
             if let Some(dialog) = self.dialog.clone() {
                 if crate::dialogs::handle_key(&dialog, ev, window, cx) {
@@ -792,9 +805,11 @@ impl CollectionView {
         if self.shortcuts_key(ev, window, cx) {
             return;
         }
-        if self.shots_key(ev, cx)
+        if self.view_mode_shortcut(ev, window, cx)
+            || self.shots_key(ev, cx)
             || self.search_key(ev, window, cx)
             || self.selection_key(ev, window, cx)
+            || self.table_key(ev, window, cx)
             || self.list_key(ev, window, cx)
             || self.grid_key(ev, window, cx)
             // An extension's shortcut: only a key Heronite left (`ext_keys`).
@@ -805,9 +820,14 @@ impl CollectionView {
         }
         if ev.keystroke.key == "escape" {
             if let Some(dialog) = self.dialog.clone() {
-                if !crate::dialogs::handle_escape(&dialog, window, cx) {
+                if crate::dialogs::handle_escape(&dialog, window, cx) {
+                    if window.focused(cx).is_none() {
+                        window.focus(&self.focus_handle, cx);
+                    }
+                } else {
                     self.dialog = None;
                     self.dialog_sub = None;
+                    window.focus(&self.focus_handle, cx);
                 }
             } else if self.context_menu.is_some() {
                 self.context_menu = None;
@@ -835,9 +855,9 @@ impl Render for CollectionView {
         if self.boot_cover_active() {
             return self.render_boot_cover(cx);
         }
-        self.schedule_ui_save(cx);
         self.ensure_hltb_for_focus(cx);
         let main = self.render_desktop(window, cx);
+        self.schedule_ui_save(cx);
         crate::ui::hui::widgets::finish_desktop_frame(cx);
         self.with_ext_overlay(main)
     }
@@ -845,7 +865,7 @@ impl Render for CollectionView {
 
 impl Drop for CollectionView {
     fn drop(&mut self) {
-        if self.ui_focus_dirty {
+        if self.ui_dirty {
             self.save_ui();
         }
     }
@@ -866,7 +886,7 @@ impl CollectionView {
         self.desktop_script(window, cx);
         self.images.drop_evicted(window);
         self.open_pending_debug_dialog(window, cx);
-        self.open_whats_new(cx);
+        self.open_whats_new(window, cx);
         self.start_debug_keys(window, cx);
         self.drive_epic(window, cx);
         self.sync_extras(window, cx);
@@ -896,9 +916,12 @@ impl CollectionView {
         let vw = f32::from(area.width);
         let vh = f32::from(area.height);
         let scale = window.scale_factor();
-        self.sync_auto_view(vw, cx);
+        if self.lib.is_some() && window.is_visible() {
+            self.sync_auto_view(vw, window, cx);
+        }
         self.sync_desktop_view(cx);
         // A custom shell or another page can show widgets without the stock header.
+        crate::ui::hui::pictures::sync_library(self.lib.as_ref(), &self.art, cx);
         crate::ui::hui::slots::seed_prefs(&self.ui.ext_slots);
         let shared = crate::ui::hui::slots::prefs();
         if self.ui.ext_slots != shared {
@@ -913,7 +936,7 @@ impl CollectionView {
         if let Some(sh) = &shell {
             if let Some(s) = sh.slots.get("library.body") {
                 (list_w, columns) = self.list_layout(s.w);
-            } else if let Some(s) = sh.slots.get("library.panel").filter(|_| !self.ui.grid_view) {
+            } else if let Some(s) = sh.slots.get("library.panel").filter(|_| !self.ui.mode.uses_drawer()) {
                 (list_w, columns) = self.fit_theme_list(s.w);
             }
         }
@@ -942,7 +965,7 @@ impl CollectionView {
             Some(div().absolute().inset_0().flex().flex_col().child(self.render_theme_shell(sh, list_w, vw, vh, scale, window, cx)))
         } else {
             // The grid keeps the search as wide as next to the list.
-            let header_w = if self.ui.grid_view { theme::LIST_COL_W.min(vw * 0.35) } else { list_w };
+            let header_w = if self.ui.mode.uses_drawer() { theme::LIST_COL_W.min(vw * 0.35) } else { list_w };
             let header = self.render_header(header_w, window, cx);
             let regions = self.desktop_regions(vh, cx);
             // A new setup without games gets the welcome across the whole width.
@@ -950,7 +973,7 @@ impl CollectionView {
                 self.render_welcome(vw, vh - 42., cx)
             } else if let Some(err) = self.lib.is_none().then(|| self.welcome.load_error.clone()).flatten() {
                 self.render_load_error(err, cx)
-            } else if self.ui.grid_view {
+            } else if self.ui.mode.uses_drawer() {
                 self.render_grid_body(list_w, vw, vh, scale, cx)
             } else {
                 self.render_split_body(list_w, vw, vh, scale, cx)
@@ -1081,7 +1104,7 @@ impl CollectionView {
         let (root, contents, library) = self.theme_state.resolve_layout(&tree, &mut values, &mut self.theme_tabs, |values, tabs| {
             let mut ctx = drawn.eval_ctx((vw, vh), vw);
             ctx.values = Some(values);
-            ctx.is_grid = self.ui.grid_view;
+            ctx.is_grid = self.ui.mode.uses_drawer();
             ctx.game_selected = self.focus.is_some();
             if let Some(f) = &self.focus {
                 ctx.game_installed = f.installed;
@@ -1092,7 +1115,7 @@ impl CollectionView {
             }
             let mut root = tree.evaluate(&ctx);
             // The native and themed library share the user's column width.
-            let library = if self.ui.grid_view {
+            let library = if self.ui.mode.uses_drawer() {
                 theme_layout::grid_body(&mut root);
                 None
             } else {
@@ -1158,7 +1181,7 @@ impl CollectionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let grid = self.ui.grid_view;
+        let grid = self.ui.mode.uses_drawer();
         let mut regions = self.theme_regions(&sh, vh, cx);
         let mut widgets: HashMap<&str, AnyElement> = HashMap::with_capacity(sh.contents.widgets.len());
         for id in &sh.contents.widgets {

@@ -2,6 +2,7 @@
 //! giving it back ("Back to game" in the overlay and the Collection, Enter on
 //! a running game in the quick launcher).
 
+pub mod capture;
 mod focus;
 
 use std::process::Command;
@@ -12,6 +13,7 @@ use serde_json::Value;
 
 use crate::procs::belongs_to;
 
+pub(crate) use focus::hyprland_ask;
 pub use focus::{active_pids, tells_focus, window_pids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

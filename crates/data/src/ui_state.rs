@@ -12,6 +12,31 @@ use crate::console_theme::{AutoConsole, ConfirmButton, ConsoleButton, Controller
 use crate::json_store;
 use crate::organize::GroupBy;
 use crate::paths::AppPaths;
+use crate::table::{Column, ListColumns};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectionMode {
+    Focus,
+    #[default]
+    Grid,
+    List,
+}
+
+impl CollectionMode {
+    pub fn from_grid(grid: bool) -> Self {
+        if grid {
+            Self::Grid
+        } else {
+            Self::Focus
+        }
+    }
+
+    /// Grid and List share the full-width library and the game's drawer.
+    pub fn uses_drawer(self) -> bool {
+        self != Self::Focus
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
@@ -20,6 +45,8 @@ pub struct UiState {
     /// Facet kinds of `facetFilters` this version does not know, kept as read.
     pub unknown_facets: Map<String, Value>,
     pub sort: SortMode,
+    /// An order picked in a List column with no equivalent in the Sort menu.
+    pub column_sort: Option<Column>,
     pub sort_descending: bool,
     pub only: OnlyFilters,
     pub age: AgeFilter,
@@ -31,6 +58,7 @@ pub struct UiState {
     pub smart_groups: BTreeSet<String>,
     pub systems: Vec<String>,
     pub emulators: Vec<String>,
+    pub protondb: Vec<String>,
     /// The extensions' filters that are on (`[[contributes.filters]]`):
     /// the value picked of each (`"true"` for a switch), by
     /// `ext:<extension id>.<filter id>`.
@@ -62,7 +90,8 @@ pub struct UiState {
     /// `ext:<extension id>/<page id>`), `stores` for the store pages, and
     /// the actions' (`add-game`, `add-folder`, `console`, `palette`).
     pub pinned_tabs: Vec<String>,
-    pub grid_view: bool,
+    pub mode: CollectionMode,
+    pub list_columns: ListColumns,
     /// Smallest cover width of the grid, in logical px ([`GRID_COVER_W`]).
     pub grid_cover_w: f32,
     pub grid_label: GridLabel,
@@ -95,31 +124,39 @@ pub struct UiState {
 /// A view a desktop theme set when it was turned on: the user's value
 /// before, and the theme's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReplacedView {
-    pub before: bool,
-    pub theme: bool,
+pub struct ReplacedView<T> {
+    pub before: T,
+    pub theme: T,
 }
 
 /// The views the desktop theme in use set with its `[start]`
 /// ([`UiState::view_before_theme`]); `None`: it left that one alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ViewBeforeTheme {
-    pub grid_view: Option<ReplacedView>,
-    pub focus_list: Option<ReplacedView>,
+    pub mode: Option<ReplacedView<CollectionMode>>,
+    pub focus_list: Option<ReplacedView<bool>>,
 }
 
 impl ViewBeforeTheme {
     fn from_value(v: Option<&Value>) -> Self {
-        let one = |key: &str| {
-            let o = v?.get(key)?;
-            Some(ReplacedView { before: o.get("before")?.as_bool()?, theme: o.get("theme")?.as_bool()? })
-        };
-        Self { grid_view: one("gridView"), focus_list: one("focusList") }
+        let mode = v.and_then(|v| v.get("gridView")).and_then(|o| {
+            let read = |value: &Value| match value.as_str() {
+                Some("list") => Some(CollectionMode::List),
+                _ => value.as_bool().map(CollectionMode::from_grid),
+            };
+            Some(ReplacedView { before: read(o.get("before")?)?, theme: read(o.get("theme")?)? })
+        });
+        let focus_list = v
+            .and_then(|v| v.get("focusList"))
+            .and_then(|o| Some(ReplacedView { before: o.get("before")?.as_bool()?, theme: o.get("theme")?.as_bool()? }));
+        Self { mode, focus_list }
     }
 
     fn to_value(self) -> Value {
-        let one = |r: Option<ReplacedView>| r.map(|r| json!({"before": r.before, "theme": r.theme}));
-        json!({"gridView": one(self.grid_view), "focusList": one(self.focus_list)})
+        let encode = |mode: CollectionMode| if mode == CollectionMode::List { json!("list") } else { json!(mode == CollectionMode::Grid) };
+        let grid = self.mode.map(|r| json!({"before": encode(r.before), "theme": encode(r.theme)}));
+        let rows = self.focus_list.map(|r| json!({"before": r.before, "theme": r.theme}));
+        json!({"gridView": grid, "focusList": rows})
     }
 }
 
@@ -406,6 +443,7 @@ impl Default for UiState {
             facet_filters: FacetFilters::default(),
             unknown_facets: Map::new(),
             sort: SortMode::Title,
+            column_sort: None,
             sort_descending: false,
             only: OnlyFilters::default(),
             age: AgeFilter::default(),
@@ -414,6 +452,7 @@ impl Default for UiState {
             smart_groups: BTreeSet::new(),
             systems: Vec::new(),
             emulators: Vec::new(),
+            protondb: Vec::new(),
             ext_filters: BTreeMap::new(),
             ext_sort: None,
             ext_sort_before_listed: None,
@@ -429,7 +468,8 @@ impl Default for UiState {
             console_mode: false,
             palette_recent: Vec::new(),
             pinned_tabs: Vec::new(),
-            grid_view: true,
+            mode: CollectionMode::default(),
+            list_columns: ListColumns::default(),
             grid_cover_w: GRID_COVER_W.2,
             grid_label: GridLabel::default(),
             grid_open_on_select: true,
@@ -499,8 +539,14 @@ impl UiState {
                 }
             }
         }
-        // The grid until the user picks the Focus view.
-        state.grid_view = value.get("gridView").and_then(Value::as_bool).unwrap_or(true);
+        state.mode = if flag("listView") {
+            CollectionMode::List
+        } else {
+            CollectionMode::from_grid(value.get("gridView").and_then(Value::as_bool).unwrap_or(true))
+        };
+        if let Some(columns) = value.get("listColumns") {
+            state.list_columns = ListColumns::from_value(columns);
+        }
         if let Some(w) = value.get("gridCoverWidth").and_then(Value::as_f64).filter(|w| w.is_finite()) {
             state.grid_cover_w = (w as f32).clamp(GRID_COVER_W.0, GRID_COVER_W.1);
         }
@@ -557,7 +603,9 @@ impl UiState {
             "groupCopies": self.group_copies,
             "consoleMode": self.console_mode,
             "paletteRecent": self.palette_recent,
-            "gridView": self.grid_view,
+            "gridView": self.mode.uses_drawer(),
+            "listView": self.mode == CollectionMode::List,
+            "listColumns": self.list_columns,
             "gridCoverWidth": self.grid_cover_w,
             "gridLabel": self.grid_label.as_str(),
             "gridOpenOnSelect": self.grid_open_on_select,
@@ -639,27 +687,20 @@ impl UiState {
         GridPolicy::new(self.grid_columns, self.grid_gap, self.grid_drawer_mode.unwrap_or_default())
     }
 
-    /// A desktop theme was turned on, with the views of its `[start]`
-    /// (`grid`: the grid or the Focus view; `rows`: the Focus list as rows
-    /// or covers; `None` for one it leaves, and for Heronite's own look).
-    pub fn start_theme(&mut self, grid: Option<bool>, rows: Option<bool>) {
+    /// Apply a desktop theme's `[start]` defaults. Each omitted option
+    /// restores the user's previous choice, unless they changed it since.
+    pub fn start_theme(&mut self, mode: Option<CollectionMode>, rows: Option<bool>) {
         let earlier = std::mem::take(&mut self.view_before_theme);
-        let give_back = |now: &mut bool, set: Option<ReplacedView>| {
-            if let Some(r) = set.filter(|r| *now == r.theme) {
+        fn replace<T: Copy + Eq>(now: &mut T, previous: Option<ReplacedView<T>>, theme: Option<T>) -> Option<ReplacedView<T>> {
+            if let Some(r) = previous.filter(|r| *now == r.theme) {
                 *now = r.before;
             }
+            theme.map(|theme| ReplacedView { before: std::mem::replace(now, theme), theme })
+        }
+        self.view_before_theme = ViewBeforeTheme {
+            mode: replace(&mut self.mode, earlier.mode, mode),
+            focus_list: replace(&mut self.focus_list, earlier.focus_list, rows),
         };
-        give_back(&mut self.grid_view, earlier.grid_view);
-        give_back(&mut self.focus_list, earlier.focus_list);
-        let take = |now: &mut bool, theme: Option<bool>| {
-            theme.map(|theme| {
-                let replaced = ReplacedView { before: *now, theme };
-                *now = theme;
-                replaced
-            })
-        };
-        self.view_before_theme =
-            ViewBeforeTheme { grid_view: take(&mut self.grid_view, grid), focus_list: take(&mut self.focus_list, rows) };
     }
 
     /// Loads the state; a missing or unreadable file gives the defaults.
@@ -681,7 +722,7 @@ impl UiState {
             let obj = doc.as_object_mut().expect("object");
             // Not written when no group is picked (see `ViewFilters::to_value`):
             // the groups picked before would come back on the next start.
-            for key in [SMART_GROUPS_KEY, SYSTEMS_KEY, EMULATORS_KEY, EXT_FILTERS_KEY, EXT_SORT_KEY] {
+            for key in [SMART_GROUPS_KEY, SYSTEMS_KEY, EMULATORS_KEY, PROTONDB_KEY, EXT_FILTERS_KEY, EXT_SORT_KEY, COLUMN_SORT_KEY] {
                 if !known.contains_key(key) {
                     obj.remove(key);
                 }
@@ -880,6 +921,53 @@ impl UiState {
         changed
     }
 
+    /// A public sort id, if one exists. Custom fields and extension names
+    /// stay private when a theme or another extension reads the desktop view.
+    pub fn builtin_sort(&self) -> Option<SortMode> {
+        (self.ext_sort.is_none() && self.column_sort.is_none()).then_some(self.sort)
+    }
+
+    /// Shared by the Sort menu, header, palette and desktop integrations.
+    pub fn set_sort(&mut self, sort: SortMode) {
+        self.set_ext_sort(None);
+        self.column_sort = None;
+        self.sort = sort;
+    }
+
+    /// A header click starts a new order in its natural direction or reverses it.
+    pub fn sort_by_column(&mut self, field: Column) {
+        if !field.sortable() {
+            return;
+        }
+        let same = self.ext_sort.is_none()
+            && match field.sort_mode() {
+                Some(mode) => self.column_sort.is_none() && self.sort == mode,
+                None => self.column_sort.as_ref() == Some(&field),
+            };
+        self.sort_descending = same && !self.sort_descending;
+        self.set_sort(field.sort_mode().unwrap_or(SortMode::Title));
+        if field.sort_mode().is_none() {
+            self.column_sort = Some(field);
+        }
+    }
+
+    pub fn forget_column(&mut self, id: &str) -> bool {
+        let field = Column::Custom(id.to_owned());
+        let before = self.list_columns.0.len();
+        self.list_columns.0.retain(|c| c.field != field);
+        let mut changed = self.list_columns.0.len() != before;
+        if self.list_columns.0.is_empty() {
+            self.list_columns = ListColumns::default();
+        }
+        for sort in std::iter::once(&mut self.column_sort).chain(self.saved_views.iter_mut().map(|v| &mut v.filters.column_sort)) {
+            if sort.as_ref() == Some(&field) {
+                *sort = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Sets the extension's sort order `id` (`None`: the built-in sort,
     /// [`Self::sort`]). "As listed" keeps the one it takes the place of
     /// ([`Self::sort_as_listed`]); another forgets it.
@@ -887,6 +975,9 @@ impl UiState {
         if id == Some(EXT_SORT_LISTED) {
             self.sort_as_listed();
         } else {
+            if id.is_some() {
+                self.column_sort = None;
+            }
             self.ext_sort = id.map(str::to_owned);
             self.ext_sort_before_listed = None;
         }
@@ -939,12 +1030,17 @@ impl UiState {
         toggle_name(&mut self.emulators, name);
     }
 
+    pub fn toggle_protondb(&mut self, value: &str) {
+        toggle_name(&mut self.protondb, value);
+    }
+
     /// Everything a view stores: the filters, the sort, the grouping and
     /// "Show hidden games".
     pub fn view_filters(&self) -> ViewFilters {
         ViewFilters {
             install_filter: self.install_filter,
             sort: self.sort,
+            column_sort: self.column_sort.clone(),
             sort_descending: self.sort_descending,
             only: self.only,
             age: self.age,
@@ -955,6 +1051,7 @@ impl UiState {
             smart_groups: self.smart_groups.clone(),
             systems: self.systems.clone(),
             emulators: self.emulators.clone(),
+            protondb: self.protondb.clone(),
             ext_filters: self.ext_filters.clone(),
             ext_sort: self.ext_sort.clone(),
             group_by: Some(self.group_by),
@@ -967,6 +1064,7 @@ impl UiState {
     pub fn apply_view(&mut self, view: &ViewFilters) {
         self.install_filter = view.install_filter;
         self.sort = view.sort;
+        self.column_sort = view.column_sort.clone();
         self.sort_descending = view.sort_descending;
         self.only = view.only;
         self.age = view.age;
@@ -977,6 +1075,7 @@ impl UiState {
         self.smart_groups = view.smart_groups.clone();
         self.systems = view.systems.clone();
         self.emulators = view.emulators.clone();
+        self.protondb = view.protondb.clone();
         self.ext_filters = view.ext_filters.clone();
         self.ext_sort = view.ext_sort.clone();
         self.ext_sort_before_listed = None;
@@ -992,6 +1091,7 @@ impl UiState {
     pub fn shows_view(&self, view: &ViewFilters) -> bool {
         self.install_filter == view.install_filter
             && self.sort == view.sort
+            && self.column_sort == view.column_sort
             && self.sort_descending == view.sort_descending
             && self.only == view.only
             && self.age == view.age
@@ -1002,6 +1102,7 @@ impl UiState {
             && self.ext_sort == view.ext_sort
             && same_names(&self.systems, &view.systems)
             && same_names(&self.emulators, &view.emulators)
+            && same_names(&self.protondb, &view.protondb)
             && self.facet_filters.same_as(&view.facet_filters)
             && view.group_by.is_none_or(|by| by == self.group_by)
             && view.show_hidden.is_none_or(|on| on == self.show_hidden)
@@ -1009,8 +1110,8 @@ impl UiState {
 
     /// Filters that hide games (install, "Only" switches, categories,
     /// statuses, smart groups and the extensions' collections, systems,
-    /// emulators, facet values and the extensions' filters), counted one per
-    /// value.
+    /// emulators, ProtonDB ratings, facet values and the extensions' filters),
+    /// counted one per value.
     pub fn active_filters(&self) -> usize {
         usize::from(self.install_filter != InstallFilter::All)
             + usize::from(self.only.favourites)
@@ -1022,6 +1123,7 @@ impl UiState {
             + self.smart_groups.len()
             + self.systems.len()
             + self.emulators.len()
+            + self.protondb.len()
             + self.facet_filters.len()
             + self.ext_filters.len()
     }
@@ -1038,6 +1140,7 @@ impl UiState {
         self.smart_groups.clear();
         self.systems.clear();
         self.emulators.clear();
+        self.protondb.clear();
         self.ext_filters.clear();
     }
 }
@@ -1047,6 +1150,8 @@ impl UiState {
 pub struct ViewFilters {
     pub install_filter: InstallFilter,
     pub sort: SortMode,
+    /// An order picked in a List column with no equivalent in the Sort menu.
+    pub column_sort: Option<Column>,
     pub sort_descending: bool,
     pub only: OnlyFilters,
     pub age: AgeFilter,
@@ -1057,6 +1162,7 @@ pub struct ViewFilters {
     pub smart_groups: BTreeSet<String>,
     pub systems: Vec<String>,
     pub emulators: Vec<String>,
+    pub protondb: Vec<String>,
     pub ext_filters: BTreeMap<String, String>,
     pub ext_sort: Option<String>,
     /// `None`: the view leaves it as it is.
@@ -1092,6 +1198,7 @@ impl ViewFilters {
             }
         }
         let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+        v.column_sort = value.get(COLUMN_SORT_KEY).and_then(Column::extra_sort);
         v.sort_descending = flag("sortDescending");
         v.only = OnlyFilters { favourites: flag("onlyFavourites"), updates: flag("onlyUpdates"), offline: flag("onlyOffline") };
         v.age =
@@ -1118,6 +1225,7 @@ impl ViewFilters {
         };
         v.systems = picked(SYSTEMS_KEY);
         v.emulators = picked(EMULATORS_KEY);
+        v.protondb = picked(PROTONDB_KEY);
         if let Some(obj) = value.get(EXT_FILTERS_KEY).and_then(Value::as_object) {
             v.ext_filters = obj
                 .iter()
@@ -1165,8 +1273,14 @@ impl ViewFilters {
         if !self.emulators.is_empty() {
             doc[EMULATORS_KEY] = json!(self.emulators);
         }
+        if !self.protondb.is_empty() {
+            doc[PROTONDB_KEY] = json!(self.protondb);
+        }
         if !self.ext_filters.is_empty() {
             doc[EXT_FILTERS_KEY] = json!(self.ext_filters);
+        }
+        if let Some(column) = &self.column_sort {
+            doc[COLUMN_SORT_KEY] = json!(column);
         }
         if let Some(sort) = &self.ext_sort {
             doc[EXT_SORT_KEY] = json!(sort);
@@ -1178,7 +1292,9 @@ impl ViewFilters {
 const SMART_GROUPS_KEY: &str = "smartGroups";
 const SYSTEMS_KEY: &str = "systems";
 const EMULATORS_KEY: &str = "emulators";
+const PROTONDB_KEY: &str = "protonDb";
 const EXT_FILTERS_KEY: &str = "extFilters";
+const COLUMN_SORT_KEY: &str = "columnSort";
 const EXT_SORT_KEY: &str = "extSort";
 const EXT_SORT_BEFORE_LISTED_KEY: &str = "extSortBeforeListed";
 /// [`UiState::ext_sort`] of "As listed": the order of the list of the one
@@ -1238,11 +1354,12 @@ pub struct SavedView {
     pub extra: Map<String, Value>,
 }
 
-const VIEW_KEYS: [&str; 20] = [
+const VIEW_KEYS: [&str; 22] = [
     "name",
     "installFilter",
     "facetFilters",
     "sort",
+    COLUMN_SORT_KEY,
     "sortDescending",
     "onlyFavourites",
     "onlyUpdates",
@@ -1254,6 +1371,7 @@ const VIEW_KEYS: [&str; 20] = [
     SMART_GROUPS_KEY,
     SYSTEMS_KEY,
     EMULATORS_KEY,
+    PROTONDB_KEY,
     EXT_FILTERS_KEY,
     EXT_SORT_KEY,
     "groupBy",
@@ -1471,6 +1589,39 @@ mod tests {
     }
 
     #[test]
+    fn protondb_selections_round_trip_and_disappear_when_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = app_paths(dir.path());
+        let mut state = UiState { sort: SortMode::ProtonDb, group_by: GroupBy::ProtonDb, ..Default::default() };
+        assert!(state.view_filters().to_value().get("protonDb").is_none());
+        state.toggle_protondb("gold");
+        state.toggle_protondb("unrated");
+        assert_eq!(state.active_filters(), 2);
+        let view = state.view_filters();
+        assert_eq!(ViewFilters::from_value(&view.to_value()), view);
+        state.saved_views.push(SavedView::new("Compatibility", view.clone()));
+        state.save(&paths).unwrap();
+        let doc = json_store::read_value(&paths.ui_state()).unwrap();
+        assert_eq!(doc["protonDb"], json!(["gold", "unrated"]));
+        assert_eq!(doc["savedViews"][0]["protonDb"], doc["protonDb"]);
+        let mut loaded = UiState::load(&paths);
+        assert_eq!(loaded, state);
+        loaded.toggle_protondb("GOLD");
+        assert_eq!(loaded.protondb, ["unrated"]);
+        assert!(!loaded.shows_view(&view));
+        loaded.apply_view(&view);
+        assert!(loaded.shows_view(&view));
+        loaded.clear_filters();
+        assert_eq!(loaded.active_filters(), 0);
+        loaded.saved_views[0].filters.protondb.clear();
+        loaded.save(&paths).unwrap();
+        let doc = json_store::read_value(&paths.ui_state()).unwrap();
+        assert!(doc.get("protonDb").is_none());
+        assert!(doc["savedViews"][0].get("protonDb").is_none());
+        assert_eq!(UiState::load(&paths), loaded);
+    }
+
+    #[test]
     fn renaming_a_category_follows_into_saved_views_and_merges() {
         let mut ui = UiState::default();
         ui.categories.insert("Old".into());
@@ -1515,7 +1666,7 @@ mod tests {
             sort_descending: true,
             only: OnlyFilters { favourites: true, updates: false, offline: true },
             age: AgeFilter { max: Some(12), unrated: true },
-            grid_view: false,
+            mode: CollectionMode::Focus,
             grid_cover_w: 180.,
             grid_label: GridLabel::Title,
             grid_open_on_select: false,
@@ -1710,6 +1861,33 @@ mod tests {
         assert_eq!(on_disk["groupBy"], "genre");
         assert_eq!(on_disk["savedViews"][0]["groupBy"], "developer");
         assert_eq!(UiState::load(&paths), state);
+    }
+
+    #[test]
+    fn supported_language_ids_round_trip_in_current_and_saved_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = app_paths(dir.path());
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let old = json!({
+            "facetFilters": { "genre": ["RPG"], "custom": ["mode:favourite"] },
+            "savedViews": [{ "name": "Before languages", "facetFilters": { "genre": ["RPG"] } }],
+        });
+        std::fs::write(paths.ui_state(), serde_json::to_string(&old).unwrap()).unwrap();
+        let mut state = UiState::load(&paths);
+        assert!(state.facet_filters.language.is_empty());
+        assert!(state.saved_views[0].filters.facet_filters.language.is_empty());
+        assert_eq!(state.facet_filters.custom, ["mode:favourite"]);
+        state.toggle_facet(FacetKind::Language, "japanese");
+        state.toggle_facet(FacetKind::Language, "tchinese");
+        state.saved_views.push(SavedView::new("With languages", state.view_filters()));
+        state.save(&paths).unwrap();
+        let loaded = UiState::load(&paths);
+        assert_eq!(loaded.facet_filters.language, ["japanese", "tchinese"]);
+        assert_eq!(loaded.facet_filters.custom, ["mode:favourite"]);
+        assert!(loaded.saved_views[0].filters.facet_filters.language.is_empty());
+        assert_eq!(loaded.saved_views[1].filters.facet_filters.language, ["japanese", "tchinese"]);
+        assert_eq!(json_store::read_value(&paths.ui_state()).unwrap()["facetFilters"]["language"], json!(["japanese", "tchinese"]));
+        assert_eq!(loaded, state);
     }
 
     #[test]

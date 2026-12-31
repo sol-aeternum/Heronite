@@ -3,6 +3,8 @@ use std::rc::Rc;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::categories::UNCATEGORIZED;
+use heronite_data::organize::Organize;
+use heronite_data::protondb::ProtonDbTier;
 use heronite_data::smart_groups::{self, Cond, Field, Op, ValueKind};
 use heronite_data::status::status_label;
 use heronite_data::FacetKind;
@@ -46,25 +48,14 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::Added => tr!("Date added"),
         Field::ReleaseYear => tr!("Release year"),
         Field::Rating => tr!("Your rating"),
+        Field::ProtonDb => tr!("ProtonDB"),
         Field::CriticScore => tr!("Critic score"),
         Field::InstallSize => tr!("Size on disk"),
-        Field::Facet(kind) => match kind {
-            FacetKind::Series => tr!("Series"),
-            FacetKind::Developer => tr!("Developer"),
-            FacetKind::Publisher => tr!("Publisher"),
-            FacetKind::Genre => tr!("Genre"),
-            FacetKind::Platform => tr!("Platform"),
-            FacetKind::Store => tr!("Store"),
-            FacetKind::Theme => tr!("Theme"),
-            FacetKind::Feature => tr!("Feature"),
-            FacetKind::GameMode => tr!("Game mode"),
-            FacetKind::Tag => tr!("Steam tag"),
-            FacetKind::Custom => tr!("Custom field"),
-        },
+        Field::Facet(kind) => kind.label(),
     }
 }
 
-fn field_menu() -> Vec<(Field, &'static str)> {
+fn field_menu(protondb_on: bool) -> Vec<(Field, &'static str)> {
     let game = tr!("The game");
     let play = tr!("How you play it");
     let details = tr!("Details");
@@ -98,6 +89,9 @@ fn field_menu() -> Vec<(Field, &'static str)> {
         (Field::System, details),
         (Field::Emulator, details),
     ];
+    if protondb_on {
+        out.push((Field::ProtonDb, details));
+    }
     out.extend(heronite_data::collection::FACET_KINDS.map(|k| (Field::Facet(k), fields)));
     out
 }
@@ -176,13 +170,20 @@ impl SmartGroupDialog {
                 .map(|n| (n.to_owned(), n.to_owned(), None))
                 .chain([(UNCATEGORIZED.to_owned(), tr!("Uncategorized").to_owned(), None)])
                 .collect(),
-            Field::Facet(FacetKind::Custom) => {
-                let label = |v: &str| self.ctx.lib.custom_fields.filter_label(v);
-                self.options.get(FacetKind::Custom).iter().map(|o| (o.value.clone(), label(&o.value), Some(o.count))).collect()
+            Field::Facet(kind) => {
+                self.options.get(kind).iter().map(|o| (o.value.clone(), self.value_label(field, &o.value), Some(o.count))).collect()
             }
-            Field::Facet(kind) => self.options.get(kind).iter().map(|o| (o.value.clone(), o.value.clone(), Some(o.count))).collect(),
             Field::System => counted(self.facts.extras.systems.values()),
             Field::Emulator => counted(self.facts.extras.emulators.values()),
+            Field::ProtonDb => {
+                let org = Organize { extras: Some(&self.facts.extras), ..Default::default() };
+                crate::collection::organize::protondb_counts(&self.ctx.lib, &org)
+                    .map(|(tier, count)| {
+                        let value = tier.map_or("unrated", ProtonDbTier::as_str);
+                        (value.to_owned(), self.value_label(field, value), Some(count))
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -191,6 +192,9 @@ impl SmartGroupDialog {
         match field {
             Field::Status => self.ctx.lib.statuses.iter().find(|s| s.id == value).map_or(value, |s| status_label(&s.name)).to_string(),
             Field::Facet(FacetKind::Custom) => self.ctx.lib.custom_fields.filter_label(value),
+            Field::Facet(FacetKind::Language) => heronite_data::collection::language_facet_label(value).to_owned(),
+            Field::ProtonDb if value.eq_ignore_ascii_case("unrated") => tr!("No ProtonDB rating").to_owned(),
+            Field::ProtonDb => ProtonDbTier::parse(value).map(ProtonDbTier::label).unwrap_or(value).to_owned(),
             Field::Category if value == UNCATEGORIZED => tr!("Uncategorized").to_string(),
             _ => value.to_owned(),
         }
@@ -204,7 +208,7 @@ impl SmartGroupDialog {
         let id = |part: &str| format!("sg-{key}-{i}-{part}");
         let is_open = |part: Part| self.open == Some((list, i, part));
         let cond = &r.cond;
-        let fields = field_menu();
+        let fields = field_menu(self.facts.extras.protondb.is_enabled() || cond.field == Field::ProtonDb);
         let field_options = fields
             .iter()
             .map(|(f, group)| SelectOption {
@@ -226,7 +230,7 @@ impl SmartGroupDialog {
             cx,
             move |this, w, cx| this.toggle_menu(list, i, Part::Field, w, cx),
             move |this, at, w, cx| {
-                if let Some((f, _)) = field_menu().get(at) {
+                if let Some((f, _)) = fields.get(at) {
                     this.set_field(list, i, *f, w, cx);
                 }
             },

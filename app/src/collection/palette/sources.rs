@@ -2,7 +2,7 @@ use gpui_kit::SharedString;
 use heronite_data::categories::{Categories, UNCATEGORIZED};
 use heronite_data::collection::{contains_name, FacetOption, FacetOptions, FACET_KINDS};
 use heronite_data::custom_fields::CustomFields;
-use heronite_data::ui_state::UiState;
+use heronite_data::ui_state::{CollectionMode, UiState};
 use heronite_data::{FacetKind, GroupBy, InstallFilter, SortMode};
 use heronite_i18n::{tr, trn};
 
@@ -10,6 +10,7 @@ use super::matching::{fold, Haystack};
 use super::random::RandomScope;
 use crate::collection::game_actions::{GameAction, GameActionItem};
 use crate::collection::view_filters::{category_label, Only};
+use crate::collection::vm::{GroupFold, GroupVm};
 use crate::icons::Icon;
 use crate::pages::commands::PageCommand;
 use crate::pages::settings::Section;
@@ -39,6 +40,8 @@ pub(crate) enum Act {
     YearReview,
     Onboarding,
     Shortcuts,
+    /// "What's new", on the version running.
+    ReleaseNotes,
     ManageStatuses,
     /// The library fields manager (genres, companies...).
     ManageFields,
@@ -112,7 +115,9 @@ pub(crate) enum ViewCmd {
     Sort(SortMode),
     Show(InstallFilter),
     Group(GroupBy),
-    GridView,
+    Fold(GroupFold),
+    Mode(CollectionMode),
+    Columns,
     /// The Focus list as rows or as covers (in the grid, Focus with it).
     FocusList,
     ShowHidden,
@@ -147,7 +152,7 @@ pub(crate) struct GameCard {
     pub playtime: SharedString,
     /// "3 days ago"; `None` = never played.
     pub last_played: Option<SharedString>,
-    /// The status shown (its name) and its slug (its colour).
+    /// The status shown (its name) and its `#rrggbb` colour.
     pub status: Option<(SharedString, String)>,
 }
 
@@ -243,11 +248,11 @@ fn section_help(s: Section) -> &'static str {
         Section::ConsoleMode => tr!("Themes, tabs, covers and controls of the TV mode"),
         Section::Hooks => tr!("Your scripts when Heronite or a game opens or closes"),
         Section::Advanced => tr!("Folders, cache, copy settings"),
-        Section::GameDefaults => tr!("Values new games start with"),
+        Section::GameDefaults => tr!("Default settings for games"),
         Section::Downloads => tr!("Store downloads and updates"),
         Section::Library => tr!("Hidden games, ratings, favourites, recent games"),
-        Section::Launchers if cfg!(windows) => tr!("Bring in games from Heroic and Playnite"),
-        Section::Launchers => tr!("Bring in games from Heroic, Lutris, Bottles and Faugus"),
+        Section::Launchers if cfg!(windows) => tr!("Bring in games from Heroic, GOG Galaxy and Playnite"),
+        Section::Launchers => tr!("Bring in games from Heroic, Playnite, Lutris, Bottles and Faugus"),
         Section::Integrations => tr!("Sunshine or Apollo, so Moonlight can start your games"),
         Section::Storage if !heronite_platform::supported(heronite_platform::Feature::Wine) => {
             tr!("Disk space of games, store tools, caches")
@@ -467,6 +472,14 @@ pub(super) fn static_entries() -> Vec<Entry> {
         "keyboard shortcuts keys hotkeys help atalhos teclado teclas ajuda",
     ));
     v.push(action(
+        Act::ReleaseNotes,
+        "release-notes",
+        tr!("Release notes"),
+        tr!("What changed in each version of Heronite"),
+        Icon::AutoAwesome,
+        "whats new changelog changes version update history star github novidades notas da versao mudancas atualizacao historico novedades",
+    ));
+    v.push(action(
         Act::ManageStatuses,
         "statuses",
         tr!("Manage statuses\u{2026}"),
@@ -542,22 +555,6 @@ pub(super) fn static_entries() -> Vec<Entry> {
     v
 }
 
-fn facet_label(k: FacetKind) -> &'static str {
-    match k {
-        FacetKind::Series => tr!("Series"),
-        FacetKind::Developer => tr!("Developer"),
-        FacetKind::Publisher => tr!("Publisher"),
-        FacetKind::Genre => tr!("Genre"),
-        FacetKind::Platform => tr!("Platform"),
-        FacetKind::Store => tr!("Store"),
-        FacetKind::Theme => tr!("Theme"),
-        FacetKind::Feature => tr!("Feature"),
-        FacetKind::GameMode => tr!("Game mode"),
-        FacetKind::Tag => tr!("Steam tag"),
-        FacetKind::Custom => tr!("Custom field"),
-    }
-}
-
 /// What the facet filters are also found by, in both languages.
 fn facet_keywords(k: FacetKind) -> &'static str {
     match k {
@@ -572,7 +569,31 @@ fn facet_keywords(k: FacetKind) -> &'static str {
         FacetKind::GameMode => "game mode modes co-op coop multiplayer split screen modo jogo multijogador cooperativo",
         FacetKind::Tag => "steam tag tags user tags popular etiqueta etiquetas marcador marcadores schlagwort",
         FacetKind::Custom => "custom field own campo personalizado proprio",
+        FacetKind::Language => "supported language idioma linguas 対応言語",
     }
+}
+
+pub(super) fn fold_entries(groups: &[GroupVm]) -> [Entry; 2] {
+    GroupFold::ALL.map(|action| {
+        let (id, reason, keywords) = match action {
+            GroupFold::ExpandAll => ("expand", tr!("All groups are expanded"), "unfold open expandir abrir"),
+            GroupFold::CollapseAll => ("collapse", tr!("All groups are collapsed"), "fold close recolher fechar"),
+        };
+        let mut entry = Entry::new(
+            Kind::Action,
+            Act::View(ViewCmd::Fold(action)),
+            format!("view:groups:{id}"),
+            action.name(),
+            tr!("Collection list"),
+            action.icon(),
+            keywords,
+        )
+        .shortcut(action.shortcut());
+        if !action.enabled(groups) {
+            entry.disable(reason);
+        }
+        entry
+    })
 }
 
 pub(super) fn view_entries(
@@ -581,6 +602,7 @@ pub(super) fn view_entries(
     custom: &CustomFields,
     categories: &Categories,
     smart: &[(String, String)],
+    protondb_on: bool,
 ) -> Vec<Entry> {
     let mut v = Vec::new();
     let cmd = |c: ViewCmd, id: String, title: &str, sub: &str, icon: Icon, kw: &str| {
@@ -597,26 +619,43 @@ pub(super) fn view_entries(
         (SortMode::ReleaseDate, "release-date", tr!("Sort by release date")),
         (SortMode::Rating, "rating", tr!("Sort by your rating")),
         (SortMode::CriticScore, "critic-score", tr!("Sort by critic score")),
+        (SortMode::ProtonDb, "protondb", tr!("Sort by ProtonDB")),
     ] {
+        if mode == SortMode::ProtonDb && !protondb_on {
+            continue;
+        }
         let mut e = cmd(
             ViewCmd::Sort(mode),
             format!("view:sort:{id}"),
             title,
             tr!("Order of the Collection list"),
-            Icon::Tune,
-            "order view list sort ordenar visualizacao lista",
+            if mode == SortMode::ProtonDb { Icon::BrandProtonDb } else { Icon::Tune },
+            if mode == SortMode::ProtonDb {
+                "order view list sort ordenar visualizacao lista protondb linux compatibility compatibilidade"
+            } else {
+                "order view list sort ordenar visualizacao lista"
+            },
         );
-        if ui.sort == mode {
+        if ui.builtin_sort() == Some(mode) {
             e.disable(tr!("Current order"));
         }
         v.push(e);
     }
+    // The saved flag reverses the natural order. Dates and scores start
+    // high-to-low, while titles, text columns and extension ranks start low.
+    let descending = if ui.ext_sort.is_some() {
+        ui.sort_descending
+    } else if let Some(field) = ui.column_sort.as_ref().filter(|field| field.available(custom, protondb_on)) {
+        field.descending(ui.sort_descending)
+    } else {
+        (ui.sort != SortMode::Title) != ui.sort_descending
+    };
     v.push(cmd(
         ViewCmd::SortDirection,
         "view:sort:direction".into(),
-        if ui.sort_descending { tr!("Sort ascending") } else { tr!("Sort descending") },
+        if descending { tr!("Sort ascending") } else { tr!("Sort descending") },
         tr!("Order of the Collection list"),
-        if ui.sort_descending { Icon::ArrowUpward } else { Icon::ArrowDownward },
+        if descending { Icon::ArrowUpward } else { Icon::ArrowDownward },
         "order reverse direction ascending descending ordem inverter crescente decrescente",
     ));
     for (only, on_title, off_title, kw) in [
@@ -736,19 +775,24 @@ pub(super) fn view_entries(
         (GroupBy::InstallSize, tr!("Group by install size")),
         (GroupBy::Installed, tr!("Group by installation")),
         (GroupBy::Rating, tr!("Group by your rating")),
+        (GroupBy::ProtonDb, tr!("Group by ProtonDB")),
         (GroupBy::None, tr!("Stop grouping")),
     ] {
+        if by == GroupBy::ProtonDb && !protondb_on {
+            continue;
+        }
         let mut e = cmd(
             ViewCmd::Group(by),
             format!("view:group:{}", by.as_str()),
             title,
             tr!("Collection list"),
-            if by == GroupBy::Status { Icon::Flag } else { super::super::data::group_icon(by).unwrap_or(Icon::Tune) },
+            super::super::view_menu::organize::group_menu_icon(by).unwrap_or(Icon::Tune),
             // "platform": the system grouping's old name, still its saved key.
             match by {
                 GroupBy::Platform => "view groups sections agrupar grupos secoes platform plataforma sistema",
                 GroupBy::Emulator => "view groups sections agrupar grupos secoes emulador",
                 GroupBy::Installed => "view groups sections agrupar grupos secoes installed not installed instalados instalacao",
+                GroupBy::ProtonDb => "view groups sections agrupar grupos secoes protondb linux compatibility compatibilidade",
                 _ => "view groups sections agrupar grupos secoes",
             },
         );
@@ -757,18 +801,43 @@ pub(super) fn view_entries(
         }
         v.push(e);
     }
-    let (grid, grid_sub, grid_icon) = if ui.grid_view {
-        (tr!("Show as list with details"), tr!("The list next to the selected game's page"), Icon::ViewSidebar)
-    } else {
-        (tr!("Show as grid"), tr!("Covers across the window, the game in a side panel"), Icon::GridView)
-    };
+    for (mode, id, label, description, glyph, aliases) in [
+        (
+            CollectionMode::Focus,
+            "view:focus",
+            tr!("Show as list with details"),
+            tr!("The list next to the selected game's page"),
+            Icon::ViewSidebar,
+            "focus foco",
+        ),
+        (
+            CollectionMode::Grid,
+            "view:grid",
+            tr!("Show as grid"),
+            tr!("Covers across the window, the game in a side panel"),
+            Icon::GridView,
+            "grid covers grade capas",
+        ),
+        (
+            CollectionMode::List,
+            "view:list",
+            tr!("Show as list"),
+            tr!("Compare games in columns"),
+            Icon::ViewList,
+            "list table columns lista tabela colunas",
+        ),
+    ] {
+        if ui.mode != mode {
+            v.push(cmd(ViewCmd::Mode(mode), id.into(), label, description, glyph, aliases));
+        }
+    }
     v.push(cmd(
-        ViewCmd::GridView,
-        "view:grid".into(),
-        grid,
-        grid_sub,
-        grid_icon,
-        "view grid layout covers focus list mode visualizacao grade capas lista modo foco",
+        ViewCmd::Columns,
+        "view:columns".into(),
+        tr!("Choose columns…"),
+        tr!("List"),
+        Icon::Tune,
+        "list table columns lista tabela colunas",
     ));
     let (list, list_icon) =
         if ui.focus_list { (tr!("Show the list as covers"), Icon::ViewCovers) } else { (tr!("Show the list as rows"), Icon::ViewList) };
@@ -804,15 +873,20 @@ pub(super) fn view_entries(
         && ui.smart_groups.is_empty()
         && ui.systems.is_empty()
         && ui.emulators.is_empty()
+        && ui.protondb.is_empty()
     {
         clear.disable(tr!("No filter is active"));
     }
     v.push(clear);
     for kind in FACET_KINDS {
-        let label = facet_label(kind);
+        let label = kind.label();
         for o in facets.get(kind) {
             let on = ui.facet_filters.contains(kind, &o.value);
-            let value = if kind == FacetKind::Custom { custom.filter_label(&o.value) } else { o.value.clone() };
+            let value = match kind {
+                FacetKind::Custom => custom.filter_label(&o.value),
+                FacetKind::Language => heronite_data::collection::language_facet_label(&o.value).to_owned(),
+                _ => o.value.clone(),
+            };
             let title = if on {
                 tr!("Remove filter {kind}: {value}", kind = label, value)
             } else {
@@ -1103,9 +1177,49 @@ mod tests {
         assert!(ids.contains(&"go:Downloads".to_string()));
         assert!(ids.contains(&"section:Appearance".to_string()));
         assert!(ids.contains(&"act:quit".to_string()));
+        assert!(ids.contains(&"act:release-notes".to_string()));
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), v.len());
+    }
+
+    #[test]
+    fn group_commands_offer_only_changes_the_current_groups_can_make() {
+        use crate::collection::vm::test_group;
+        let mut groups = [test_group("one", &["a"], false), test_group("two", &["b"], false)];
+        let [open, close] = fold_entries(&groups);
+        assert_eq!(open.act, Act::View(ViewCmd::Fold(GroupFold::ExpandAll)));
+        assert_eq!(close.act, Act::View(ViewCmd::Fold(GroupFold::CollapseAll)));
+        assert_eq!(open.shortcut.as_deref(), Some("Ctrl ↓"));
+        assert_eq!(close.shortcut.as_deref(), Some("Ctrl ↑"));
+        assert!(open.disabled.is_some() && close.disabled.is_none());
+        groups[0].collapsed = true;
+        assert!(fold_entries(&groups).iter().all(|e| e.disabled.is_none()));
+        groups[1].collapsed = true;
+        let [open, close] = fold_entries(&groups);
+        assert!(open.disabled.is_none() && close.disabled.is_some());
+    }
+
+    #[test]
+    fn list_commands_keep_the_active_mode_and_sort_direction_clear() {
+        use heronite_data::table::Column;
+        let entries =
+            |ui: &UiState| view_entries(ui, &FacetOptions::default(), &CustomFields::default(), &Categories::default(), &[], false);
+        let direction = |ui: &UiState| entries(ui).into_iter().find(|e| e.id.as_ref() == "view:sort:direction").unwrap().title;
+        let mut ui = UiState::default();
+        assert!(entries(&ui).iter().any(|e| e.id.as_ref() == "view:list"));
+        ui.mode = CollectionMode::List;
+        let list = entries(&ui);
+        for id in ["view:grid", "view:focus", "view:columns"] {
+            assert!(list.iter().any(|e| e.id.as_ref() == id));
+        }
+        assert!(list.iter().all(|e| e.id.as_ref() != "view:list"));
+        ui.sort_by_column(Column::Playtime);
+        assert_eq!(direction(&ui).as_ref(), "Sort ascending");
+        ui.sort_by_column(Column::Store);
+        assert_eq!(direction(&ui).as_ref(), "Sort descending");
+        ui.sort_by_column(Column::Store);
+        assert_eq!(direction(&ui).as_ref(), "Sort ascending");
     }
 
     #[test]
@@ -1152,6 +1266,23 @@ mod tests {
     }
 
     #[test]
+    fn protondb_commands_require_opt_in_and_its_filter_can_be_cleared() {
+        let mut ui = UiState::default();
+        ui.toggle_protondb("silver");
+        let entries = |on| view_entries(&ui, &FacetOptions::default(), &CustomFields::default(), &Categories::default(), &[], on);
+        let sort = Act::View(ViewCmd::Sort(SortMode::ProtonDb));
+        let group = Act::View(ViewCmd::Group(GroupBy::ProtonDb));
+        assert!(!entries(false).iter().any(|e| e.act == sort || e.act == group));
+        let enabled = entries(true);
+        for command in [sort, group] {
+            let entry = enabled.iter().find(|e| e.act == command).unwrap();
+            assert_eq!(entry.icon, Icon::BrandProtonDb);
+            assert!(entry.f_keywords.contains("compatibilidade"));
+        }
+        assert!(enabled.iter().find(|e| e.act == Act::View(ViewCmd::ClearFilters)).unwrap().disabled.is_none());
+    }
+
+    #[test]
     fn system_and_emulator_filters_are_commands() {
         let option = |value: &str, count| FacetOption { value: value.into(), count };
         let ui = UiState { systems: vec!["playstation".into()], ..Default::default() };
@@ -1162,7 +1293,7 @@ mod tests {
         assert_eq!(get("view:emulator:RetroArch").act, Act::View(ViewCmd::Emulator("RetroArch".into())));
         assert_eq!(get("view:emulator:RetroArch").subtitle.as_ref(), "3 games");
         assert!(v.iter().all(|e| e.search_only));
-        let clear = view_entries(&ui, &FacetOptions::default(), &CustomFields::default(), &Categories::default(), &[]);
+        let clear = view_entries(&ui, &FacetOptions::default(), &CustomFields::default(), &Categories::default(), &[], false);
         assert!(clear.iter().find(|e| e.id.as_ref() == "view:clear").unwrap().disabled.is_none(), "a system filters");
     }
 

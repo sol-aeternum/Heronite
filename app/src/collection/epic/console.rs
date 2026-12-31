@@ -41,6 +41,21 @@ impl CollectionView {
         if busy || queued {
             return rows;
         }
+        let uninstall = || Row::action("epic:uninstall", tr!("Uninstall\u{2026}")).icon(Icon::DeleteForever).danger();
+        if game.runner == "legendary" && svc.read(cx).epic_launcher_manages(&game.app_name) {
+            rows.push(Row::action("epic:manage-in-launcher", tr!("Manage in Epic Games Launcher")).icon(Icon::OpenInNew));
+            if flags.uninstall_in_epic() {
+                rows.push(uninstall());
+            }
+            return rows;
+        }
+        if itch {
+            rows.push(
+                Row::action("epic:files", tr!("Files and versions\u{2026}"))
+                    .icon(Icon::Folder)
+                    .desc(tr!("Play another file of the game, or install one more")),
+            );
+        }
         match crate::services::launch_blocker::game_presence(cx, game) {
             heronite_data::install_health::InstallPresence::StorageUnavailable { .. } => {
                 if !itch {
@@ -65,14 +80,16 @@ impl CollectionView {
                 return rows;
             }
             heronite_data::install_health::InstallPresence::Missing(heronite_data::install_health::MissingReason::Incomplete) => {
-                if !flags.third_party && !playing {
-                    rows.push(Row::action("epic:verify", tr!("Verify and repair")).icon(Icon::Build));
+                if !itch {
+                    if !flags.third_party && !playing {
+                        rows.push(Row::action("epic:verify", tr!("Verify and repair")).icon(Icon::Build));
+                    }
+                    rows.push(
+                        Row::action("epic:relocate", tr!("Change install location\u{2026}"))
+                            .icon(Icon::FolderOpen)
+                            .desc(tr!("The game's files were not found")),
+                    );
                 }
-                rows.push(
-                    Row::action("epic:relocate", tr!("Change install location\u{2026}"))
-                        .icon(Icon::FolderOpen)
-                        .desc(tr!("The game's files were not found")),
-                );
                 rows.push(Row::action("epic:forget", tr!("Remove from installed games\u{2026}")).icon(Icon::DeleteOutline).danger());
                 return rows;
             }
@@ -95,13 +112,6 @@ impl CollectionView {
                 rows.push(Row::action("epic:relocate", tr!("Change install location\u{2026}")).icon(Icon::FolderOpen));
             }
         }
-        if itch {
-            rows.push(
-                Row::action("epic:files", tr!("Files and versions\u{2026}"))
-                    .icon(Icon::Folder)
-                    .desc(tr!("Play another file of the game, or install one more")),
-            );
-        }
         if flags.has_dlcs && !flags.third_party {
             rows.push(
                 Row::action("epic:modify", tr!("Modify installation")).icon(Icon::Tune).desc(tr!("Choose the DLCs to keep installed")),
@@ -117,7 +127,13 @@ impl CollectionView {
         if cloud {
             rows.push(Row::action("epic:sync", tr!("Sync cloud saves")).icon(Icon::CloudSync));
         }
-        rows.push(Row::action("epic:uninstall", tr!("Uninstall\u{2026}")).icon(Icon::DeleteForever).danger());
+        if heronite_itch::itch_app::has_links(&game.game) {
+            if game.game.other_installs().is_empty() && !playing {
+                rows.push(Row::action("epic:forget", tr!("Unlink")).icon(Icon::Close));
+            }
+            return rows;
+        }
+        rows.push(uninstall());
         rows
     }
 
@@ -125,6 +141,10 @@ impl CollectionView {
     pub(in crate::collection) fn epic_console_activate(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
         let k = key.to_string();
         self.epic.pending = match id {
+            "epic:manage-in-launcher" => {
+                self.manage_in_epic_launcher(cx);
+                None
+            }
             "epic:downloads" => Some(Request::OpenDownloads),
             "epic:import" => Some(Request::Install { key: k, import: true }),
             "epic:verify" => Some(Request::Verify(k)),

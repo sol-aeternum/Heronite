@@ -39,11 +39,11 @@ pub use mako::quality_label;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::game_config::{self, Settings};
-use heronite_data::DataPaths;
+use heronite_data::{store_folders, DataPaths};
 use heronite_i18n::{n_, tr};
 use heronite_wine::WineInstallation;
 use serde_json::{json, Value};
@@ -254,7 +254,7 @@ pub struct SettingsPanel {
     pub(super) presets: Vec<heronite_data::launch_presets::Preset>,
     pub(super) env_error: String,
     /// The environment variables edited as text (`NAME=value` lines), while open.
-    pub(super) env_text: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    pub(super) env_text: Option<Entity<gpui_kit::base::input::TextareaState>>,
     pub(super) saves: SavesState,
     steam: Option<steam::SteamState>,
     protondb: protondb::ProtonDb,
@@ -665,6 +665,18 @@ impl SettingsPanel {
         if self.settings.get(key) == Some(&value) {
             return;
         }
+        // The two launch actions are mutually exclusive. Save both switches together.
+        if value == true {
+            use crate::system::settings::{KEY_CLOSE_ON_LAUNCH, KEY_MINIMIZE_ON_LAUNCH};
+            let other = match key {
+                KEY_CLOSE_ON_LAUNCH => Some(KEY_MINIMIZE_ON_LAUNCH),
+                KEY_MINIMIZE_ON_LAUNCH => Some(KEY_CLOSE_ON_LAUNCH),
+                _ => None,
+            };
+            if let Some(other) = other.filter(|k| self.flag(k, false)) {
+                return self.set_all(vec![(other, Value::Bool(false)), (key, value)], cx);
+            }
+        }
         if self.is_steam() {
             // Not in Steam's line but in the game's config here: its
             // overrides are written into the line on their own.
@@ -755,10 +767,20 @@ impl SettingsPanel {
             return;
         }
         self.writing = true;
-        let batch = std::mem::take(&mut self.queue);
+        let mut batch = std::mem::take(&mut self.queue);
+        if self.is_game() && !self.is_steam() {
+            if let Some(base) = &self.inherited {
+                changes::game_edits(&mut batch, &self.settings, base);
+            }
+        }
         let (paths, home) = (self.paths.clone(), self.home.clone());
         let app = self.facts().map(|f| (f.app_name.clone(), f.client));
-        let outside_games = batch.iter().any(|(key, _)| key == heronite_launch::KEY_OUTSIDE_GAMES);
+        let itch_folder_changed = app.is_none()
+            && batch.iter().any(|(key, _)| key == "defaultInstallPath")
+            && store_folders::own(&self.settings, store_folders::ITCH, &home).is_none();
+        let outside_games = batch
+            .iter()
+            .any(|(key, _)| matches!(key.as_str(), heronite_launch::KEY_OUTSIDE_GAMES | heronite_launch::outside::KEY_OUTSIDE_PROGRAMS));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
@@ -769,13 +791,17 @@ impl SettingsPanel {
                     }
                 })
                 .await;
+            if itch_folder_changed && res.is_ok() {
+                cx.update(|cx| crate::services::downloads(cx).update(cx, |s, cx| s.itch_scan_folder(true, cx)));
+            }
+            if outside_games && res.is_ok() {
+                cx.update(crate::services::outside_games::apply);
+            }
             this.update(cx, |this, cx| {
                 this.writing = false;
                 if let Err(err) = res {
                     this.notice =
                         Some(Notice { text: tr!("Could not save settings: {err}", err = format!("{err:#}")).into(), error: true });
-                } else if outside_games {
-                    crate::services::outside_games::apply(cx);
                 }
                 this.flush(cx);
                 cx.notify();

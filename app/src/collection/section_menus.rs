@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
-use super::focus::TitleAction;
+use super::focus::{TitleAction, TitleMenu};
 use super::vm::{custom_row_key, DetailField};
 use super::CollectionView;
 use crate::dialogs::custom_fields::OfGame;
@@ -11,6 +11,21 @@ use crate::dialogs::detail_rows::DetailRowsDialog;
 use crate::dialogs::edit_description::EditDescriptionDialog;
 
 impl CollectionView {
+    pub(super) fn sync_section_titles(&mut self, cx: &mut App) {
+        let titles = self.facts.titles;
+        if titles == Default::default() {
+            return;
+        }
+        // Shortcuts can leave the page without a pointer event. A store lookup
+        // can also remove the Achievements section when it returns no list.
+        let visible = self.list_free() && (!self.ui.mode.uses_drawer() || self.drawer_open());
+        if !visible
+            || (titles.open == Some(TitleMenu::Achievements) && !self.selected.as_deref().is_some_and(|key| self.has_achievements(key, cx)))
+        {
+            self.facts.titles = Default::default();
+        }
+    }
+
     pub(super) fn on_title_action(&mut self, action: TitleAction, window: &mut Window, cx: &mut Context<Self>) {
         let titles = self.facts.titles;
         self.facts.titles = match action {
@@ -48,7 +63,7 @@ impl CollectionView {
         let Some(vm) = self.focus.clone() else { return };
         let Some(game) = self.lib.as_ref().and_then(|l| l.get(&vm.key)).cloned() else { return };
         // What was fetched or written, else what the page shows of the store's own.
-        let own = game.metadata.as_ref().and_then(|m| m.description.clone()).filter(|d| !d.trim().is_empty());
+        let own = game.metadata.as_ref().and_then(|m| m.editable_description()).filter(|d| !d.trim().is_empty());
         let shown = || match &vm.overview_html {
             Some(blocks) => heronite_data::rich_text::to_text(blocks),
             None => vm.overview.clone().unwrap_or_default().to_string(),

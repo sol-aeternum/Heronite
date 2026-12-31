@@ -13,9 +13,11 @@ mod job_run;
 mod launchbox_art;
 mod picture_sizes;
 mod playnite_seed;
+mod protondb_fill;
 mod record_edits;
 mod review;
 mod rom_series;
+mod rom_titles;
 mod source_settings;
 mod store_media;
 mod tag_fill;
@@ -55,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use anyhow::Result;
-use heronite_data::models::{CollectionGameArt, CollectionGameMetadata, MetadataSettings};
+use heronite_data::models::{CollectionGameArt, CollectionGameMetadata, GameOverridesFile, LocalMetaFile, MetadataSettings};
 use heronite_data::paths::DataPaths;
 use heronite_i18n::tr;
 use parking_lot::{Mutex, RwLock};
@@ -91,9 +93,12 @@ pub struct MetadataService {
     undo_gate: Mutex<()>,
     filling: AtomicBool,
     rating_fill: AtomicBool,
+    protondb_progress: Mutex<crate::protondb::ProtonDbProgress>,
+    protondb_cancel: AtomicBool,
     review_revision: AtomicU64,
     steam_tags: gather::SteamTagsCache,
-    local_meta: gather::LocalMetaCache,
+    local_meta: gather::LibraryCache<LocalMetaFile>,
+    overrides: gather::LibraryCache<GameOverridesFile>,
     downloads: source_settings::Downloads,
     launchbox: Arc<crate::launchbox::LaunchBox>,
     sizes: picture_sizes::Sizes,
@@ -136,9 +141,12 @@ impl MetadataService {
             undo_gate: Mutex::new(()),
             filling: AtomicBool::new(false),
             rating_fill: AtomicBool::new(false),
+            protondb_progress: Mutex::default(),
+            protondb_cancel: AtomicBool::new(false),
             review_revision: AtomicU64::new(0),
             steam_tags: Default::default(),
             local_meta: Default::default(),
+            overrides: Default::default(),
             downloads: Default::default(),
             launchbox,
             sizes: Default::default(),
@@ -151,6 +159,7 @@ impl MetadataService {
         self.stores.clear();
         *self.steam_tags.lock() = None;
         *self.local_meta.lock() = None;
+        *self.overrides.lock() = None;
         self.gamedb.clear_cache();
     }
 

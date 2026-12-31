@@ -203,7 +203,7 @@ impl CollectionView {
 
     /// Only inspect metadata across the whole Showcase selection. Resolve files lazily.
     fn idle_keys(&self, games: IdleGames, layout: IdleLayout) -> Vec<SharedString> {
-        self.console_games(games.as_str())
+        self.idle_games(games.as_str())
             .iter()
             .filter(|g| match layout {
                 IdleLayout::Classic => self.art.has_stage(&g.key),
@@ -273,7 +273,12 @@ impl CollectionView {
             .inset_0()
             .occlude()
             .bg(theme::black_a(if mode == IdleMode::Dim || waiting { 0.92 } else { 1. }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.console_pointer_used(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.console_activity(cx);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| this.console_pointer_moved(e.position, cx)));
         let layer = match mode {
             IdleMode::Attract => layer.child(Self::slide(idle, window)),

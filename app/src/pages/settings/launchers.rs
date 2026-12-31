@@ -1,3 +1,6 @@
+mod backup;
+mod galaxy;
+
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use heronite_data::collection::playtime_label;
@@ -16,18 +19,20 @@ use crate::ui::icon;
 pub struct State {
     svc: Entity<LauncherImports>,
     confirm: Option<Launcher>,
+    backup: backup::State,
 }
 
 impl State {
     pub fn new(cx: &mut Context<SettingsPage>) -> Self {
         let svc = crate::services::launcher_imports(cx);
         cx.observe(&svc, |_, _, cx| cx.notify()).detach();
-        Self { svc, confirm: None }
+        Self { svc, confirm: None, backup: backup::State::default() }
     }
 
-    /// Drops the question about removing games; true when there was one.
+    /// Closing a preview also releases the open ZIP.
     pub(super) fn dismiss(&mut self) -> bool {
-        self.confirm.take().is_some()
+        let confirming = self.confirm.take().is_some();
+        self.backup.dismiss() || confirming
     }
 
     /// `ask:<launcher id>` of `HERONITE_DEBUG_SETTINGS_ACTION`: its "Remove
@@ -43,6 +48,11 @@ impl State {
             self.svc.update(cx, |s, cx| s.import(l, cx));
         }
     }
+}
+
+/// `HERONITE_DEBUG_SETTINGS_ACTION=playnite-zip:<path>` opens the preview.
+pub(super) fn debug_zip(d: &mut SettingsPage, path: &str, cx: &mut Context<SettingsPage>) {
+    backup::open(d, path.into(), cx);
 }
 
 /// Looks for the launchers again when the section shows.
@@ -71,13 +81,19 @@ pub fn what(launcher: Launcher, start_here: bool) -> &'static str {
         ),
         Launcher::Faugus => tr!("Its games, with their covers and play time. Faugus keeps starting them, with the settings you gave them there."),
         Launcher::Playnite => tr!(
-            "Its installed games start here, without Playnite, with their details, play time, rating, status and categories. A game only Playnite can start keeps starting through it."
+            "Import installed games directly from Playnite with their details, play time, ratings, status and categories. Only games that require Playnite launch through it."
+        ),
+        Launcher::Galaxy => tr!(
+            "Import installed games from this PC with their covers, play time, ratings and tags. GOG Galaxy starts them. No need to sign in to GOG here."
         ),
     }
 }
 
 /// "23 games · Flatpak", or that it is not on this PC.
 fn found_line(s: &LauncherImports, launcher: Launcher) -> (String, bool) {
+    if launcher == Launcher::Galaxy {
+        return galaxy::status(s);
+    }
     match (s.found.as_ref(), s.summary(launcher)) {
         (None, _) => (tr!("Looking\u{2026}").into(), true),
         (Some(_), None) => (tr!("Not found on this PC").into(), false),
@@ -105,12 +121,19 @@ fn sync_line(s: &LauncherImports, launcher: Launcher) -> Option<String> {
 
 fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<SettingsPage>) -> Div {
     let s = d.launchers.svc.read(cx);
-    let on = s.prefs.enabled.contains(&launcher);
+    let playnite = launcher == Launcher::Playnite;
+    let preview = playnite && d.launchers.backup.previewing();
+    let on = !preview && launcher.can_sync() && s.prefs.enabled.contains(&launcher);
     let busy = s.busy.contains(&launcher);
     let (found, here) = found_line(s, launcher);
+    let live = !playnite || (!preview && launcher.can_sync() && (here || on));
+    let title = if live { launcher.name() } else { backup::title() };
     // Only the entries that came in can be taken out: never a store game.
     let removable = s.removable.get(&launcher).copied().unwrap_or(0);
-    let error = s.errors.get(&launcher).cloned();
+    let galaxy = launcher == Launcher::Galaxy;
+    let error = s.errors.get(&launcher).or(if galaxy { s.galaxy_error.as_ref() } else { None }).cloned();
+    let choices = if galaxy { galaxy::choices(s, on) } else { &[] };
+    let pick = !choices.is_empty() || (galaxy && s.galaxy_error.is_some());
     let id = launcher.id();
     let svc = d.launchers.svc.clone();
     let switch = toggle(SharedString::from(format!("launchers-{id}-sw")), on, !here && !on).when(here || on, |t| {
@@ -128,16 +151,24 @@ fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<Settings
             .child(
                 div()
                     .relative()
-                    .children(crate::ui::find::flash(launcher.name(), 6.))
+                    .children(crate::ui::find::flash(title, 6.))
                     .font_family(theme::font_heading())
                     .font_weight(theme::W_BOLD)
                     .text_size(px(16.))
-                    .child(launcher.name()),
+                    .child(title),
             )
-            .child(div().text_size(px(12.5)).text_color(if here { theme::text_muted() } else { theme::text_dim() }).child(found)),
+            .when(live, |d| {
+                d.child(div().text_size(px(12.5)).text_color(if here { theme::text_muted() } else { theme::text_dim() }).child(found))
+            }),
     );
     let start_here = s.prefs.start_here.contains(&launcher);
-    details = details.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(theme::text_dim()).child(what(launcher, start_here)));
+    if live {
+        details =
+            details.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(theme::text_dim()).child(what(launcher, start_here)));
+    }
+    if pick {
+        details = details.child(galaxy::buttons(&svc, choices, cx));
+    }
     if on && launcher.can_start_here() {
         let svc = svc.clone();
         let click = move |cx: &mut App| svc.update(cx, |s, cx| s.set_start_here(launcher, !start_here, cx));
@@ -165,7 +196,7 @@ fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<Settings
         details = details.child(option_row(
             format!("launchers-{id}-store-games"),
             store_games,
-            store_games_label().into(),
+            store_games_label(launcher).into(),
             store_games_desc(launcher),
             click,
         ));
@@ -188,7 +219,11 @@ fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<Settings
                     .when(!busy, |b| b.on_click(move |_, _, cx| svc.update(cx, |s, cx| s.import(launcher, cx)))),
                 ),
         );
-    } else if removable > 0 {
+    }
+    if playnite {
+        details = details.child(backup::render(d, live, busy, cx));
+    }
+    if !on && removable > 0 && !preview {
         let asking = d.launchers.confirm == Some(launcher) && !busy;
         let mut line = div().mt(px(4.)).flex().items_center().gap(px(12.));
         if asking {
@@ -216,29 +251,31 @@ fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<Settings
                     ),
                 );
         } else {
-            line = line
-                .child(div().flex_1().text_size(px(12.5)).text_color(theme::text_muted()).child(trn!(
+            let remaining = if live {
+                trn!(
                     removable,
                     "{n} game from {launcher} is still in your Collection, no longer kept in sync.",
                     "{n} games from {launcher} are still in your Collection, no longer kept in sync.",
                     launcher = launcher.name()
-                )))
-                .child(button_sm(SharedString::from(format!("launchers-{id}-remove")), ButtonKind::Danger, tr!("Remove them")).when(
-                    !busy,
-                    |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.launchers.confirm = Some(launcher);
-                            cx.notify();
-                        }))
-                    },
-                ));
+                )
+            } else {
+                trn!(removable, "{n} game in your Collection", "{n} games in your Collection")
+            };
+            line = line.child(div().flex_1().text_size(px(12.5)).text_color(theme::text_muted()).child(remaining)).child(
+                button_sm(SharedString::from(format!("launchers-{id}-remove")), ButtonKind::Danger, tr!("Remove them")).when(!busy, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.launchers.confirm = Some(launcher);
+                        cx.notify();
+                    }))
+                }),
+            );
         }
         details = details.child(line);
     }
     if let Some(e) = error {
         details = details.child(div().text_size(px(12.5)).text_color(theme::danger_text()).child(e));
     }
-    card_box().py(px(16.)).when(!here && !on, |c| c.opacity(0.6)).child(
+    card_box().py(px(16.)).when(!here && !on && !playnite && !pick, |c| c.opacity(0.6)).child(
         div()
             .flex()
             .items_start()
@@ -255,7 +292,7 @@ fn launcher_card(d: &SettingsPage, launcher: Launcher, cx: &mut Context<Settings
                     .child(icon(launcher_icon(launcher), px(22.), theme::accent())),
             )
             .child(details)
-            .child(div().flex_none().pt(px(2.)).child(switch)),
+            .when(live, |d| d.child(div().flex_none().pt(px(2.)).child(switch))),
     )
 }
 
@@ -288,11 +325,18 @@ fn not_installed_desc() -> &'static str {
     tr!("They show as not installed, with their details, covers, status, play time and rating.")
 }
 
-fn store_games_label() -> &'static str {
-    tr!("Bring in its Steam, Epic, GOG and other store games")
+fn store_games_label(launcher: Launcher) -> &'static str {
+    if launcher == Launcher::Galaxy {
+        tr!("Include games from linked platforms")
+    } else {
+        tr!("Bring in its Steam, Epic, GOG and other store games")
+    }
 }
 
 fn store_games_desc(launcher: Launcher) -> String {
+    if launcher == Launcher::Galaxy {
+        return tr!("Also import games from Steam, Epic and other platforms connected to GOG Galaxy.").into();
+    }
     tr!(
         "Their store's app starts them, or {launcher} when it is the only way. A game you also have from its store here shows twice.",
         launcher = launcher.name()
@@ -314,6 +358,7 @@ pub fn launcher_icon(launcher: Launcher) -> Icon {
         Launcher::Bottles => Icon::Inbox,
         Launcher::Faugus => Icon::WineBar,
         Launcher::Playnite => Icon::Collections,
+        Launcher::Galaxy => Icon::BrandGog,
     }
 }
 
@@ -439,7 +484,11 @@ fn duplicates_card(d: &SettingsPage, cx: &mut Context<SettingsPage>) -> Option<D
 
 pub fn render(d: &mut SettingsPage, cx: &mut Context<SettingsPage>) -> AnyElement {
     let duplicates = duplicates_card(d, cx);
-    let cards: Vec<Div> = Launcher::here().iter().map(|l| launcher_card(d, *l, cx)).collect();
+    let reveal = std::mem::take(&mut d.launchers.backup.reveal);
+    let cards: Vec<Div> = Launcher::here()
+        .iter()
+        .map(|l| launcher_card(d, *l, cx).when(reveal && *l == Launcher::Playnite, |card| backup::reveal(card, d.content_scroll.clone())))
+        .collect();
     div()
         .flex()
         .flex_col()
@@ -485,6 +534,14 @@ pub fn console_rows(d: &SettingsPage, cx: &App) -> Vec<Row> {
         let (found, here) = found_line(s, launcher);
         let on = s.prefs.enabled.contains(&launcher);
         rows.push(Row::header(launcher.name()));
+        if launcher == Launcher::Galaxy {
+            galaxy::rows(s, on, &mut rows);
+        }
+        let playnite = launcher == Launcher::Playnite;
+        if playnite && (d.launchers.backup.previewing() || !launcher.can_sync() || (!here && !on)) {
+            backup::rows(d, false, cx, &mut rows);
+            continue;
+        }
         if !here && !on {
             rows.push(Row::info(SharedString::from(format!("{}-none", launcher.id())), launcher.name(), found));
             continue;
@@ -507,7 +564,7 @@ pub fn console_rows(d: &SettingsPage, cx: &App) -> Vec<Row> {
             );
             let picked = s.prefs.store_games.contains(&launcher);
             rows.push(
-                Row::toggle(SharedString::from(format!("{}-store-games", launcher.id())), store_games_label(), picked)
+                Row::toggle(SharedString::from(format!("{}-store-games", launcher.id())), store_games_label(launcher), picked)
                     .desc(store_games_desc(launcher))
                     .child_of(launcher.id()),
             );
@@ -525,13 +582,17 @@ pub fn console_rows(d: &SettingsPage, cx: &App) -> Vec<Row> {
                 .child_of(launcher.id()),
             );
         }
+        if playnite {
+            backup::rows(d, true, cx, &mut rows);
+        }
     }
     rows
 }
 
-pub fn console_apply(d: &mut SettingsPage, outcome: Outcome, cx: &mut Context<SettingsPage>) {
+pub fn console_apply(d: &mut SettingsPage, outcome: Outcome, window: &mut Window, cx: &mut Context<SettingsPage>) {
     let svc = d.launchers.svc.clone();
     match outcome {
+        Outcome::Changed(id, Value::Toggle(_)) | Outcome::Activate(id) if id.starts_with("zip-") => backup::apply(d, &id, window, cx),
         Outcome::Changed(id, Value::Toggle(on)) => {
             if let Some(l) = id.strip_suffix("-here").and_then(Launcher::from_source) {
                 svc.update(cx, |s, cx| s.set_start_here(l, on, cx));
@@ -554,6 +615,10 @@ pub fn console_apply(d: &mut SettingsPage, outcome: Outcome, cx: &mut Context<Se
                 if let Some(dup) = dup {
                     svc.update(cx, |s, cx| s.resolve(dup, how, cx));
                 }
+            } else if id == "galaxy-retry" {
+                svc.update(cx, |s, cx| s.look(cx));
+            } else if let Some(user) = id.strip_prefix("galaxy-user-").and_then(|id| id.parse().ok()) {
+                svc.update(cx, |s, cx| s.select_galaxy_user(user, cx));
             } else if let Some(l) = id.strip_suffix("-now").and_then(Launcher::from_source) {
                 svc.update(cx, |s, cx| s.import(l, cx));
             }

@@ -158,7 +158,7 @@ choice! {
 }
 
 choice! {
-    /// How a cover fills its place in the grid and the Focus view.
+    /// How a cover fills its place on the desktop or in a Console theme.
     CoverFit {
         /// Cropped to the Cover aspect, filling the place.
         Crop = "crop",
@@ -231,7 +231,20 @@ choice! {
         Last = "last",
         Focus = "focus",
         Grid = "grid",
+        List = "list",
     } default Last
+}
+
+impl StartView {
+    pub fn resolve(self, last: crate::ui_state::CollectionMode) -> crate::ui_state::CollectionMode {
+        use crate::ui_state::CollectionMode;
+        match self {
+            Self::Last => last,
+            Self::Focus => CollectionMode::Focus,
+            Self::Grid => CollectionMode::Grid,
+            Self::List => CollectionMode::List,
+        }
+    }
 }
 
 choice! {
